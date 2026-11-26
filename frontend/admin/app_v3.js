@@ -8003,6 +8003,8 @@ async function atualizarStatus(id, status) {
           ? "Deseja realmente CANCELAR este pedido de Balcão? O balcão será liberado."
           : "Deseja realmente CANCELAR este pedido? A mesa será liberada.");
     if (!await mostrarConfirmacao(confirmPrompt, isBalcao ? "Cancelar Pedido Balcão" : "Cancelar Pedido", "Confirmar", "Cancelar", "🗑️")) return;
+    window.ultimoCancelamentoComToastLocalId = id;
+    setTimeout(() => { if (String(window.ultimoCancelamentoComToastLocalId) === String(id)) window.ultimoCancelamentoComToastLocalId = null; }, 10000);
     pedidosCanceladosRecentemente.add(Number(id));
     setTimeout(() => pedidosCanceladosRecentemente.delete(Number(id)), 20000);
     fecharModalOpcoes();
@@ -8025,6 +8027,7 @@ async function atualizarStatus(id, status) {
     mostrarToast(status === 'cancelado' ? "❌ Pedido Cancelado" : "Atualizado!");
     carregarPedidos();
   } else {
+    if (isCancel && String(window.ultimoCancelamentoComToastLocalId) === String(id)) window.ultimoCancelamentoComToastLocalId = null;
     const err = await res.json();
     const msg = err.error || "Erro ao atualizar status";
     if (msg.includes("⚠️")) {
@@ -8043,6 +8046,8 @@ async function confirmarEntregaDelivery(id) {
   const icon = isRetirada ? "🛍️" : "🛵";
 
   if (await mostrarConfirmacao(promptMsg, isRetirada ? "Confirmação de Retirada" : "Confirmação de Entrega", confirmBtn, "Não", icon)) {
+    window.adminMarcandoEntregaDeliveryId = id;
+    setTimeout(() => { if (String(window.adminMarcandoEntregaDeliveryId) === String(id)) window.adminMarcandoEntregaDeliveryId = null; }, 7000);
     try {
       // Move para aguardando_fechamento, que no Delivery/Retirada indica que o produto já está com o cliente
       const res = await fetch(`/api/pedidos/${id}/status`, {
@@ -8051,10 +8056,18 @@ async function confirmarEntregaDelivery(id) {
         body: JSON.stringify({ status: 'aguardando_fechamento' })
       });
       if (res.ok) {
-        mostrarToast(isRetirada ? "✅ Pedido marcado como RETIRADO!" : "✅ Pedido marcado como ENTREGUE!");
+        mostrarToast(isRetirada ? `🛍️ Retirada #${id} confirmada no balcão!` : `📦 Delivery #${id} marcado como entregue!`);
+        adicionarNotificacao(
+          isRetirada ? '🛍️ RETIRADA CONFIRMADA' : '📦 PEDIDO ENTREGUE',
+          isRetirada ? `Retirada #${id} retirada no balcão pelo cliente.` : `DELIVERY #${id} marcado como entregue ao cliente.`,
+          isRetirada ? '🛍️' : '📦'
+        );
         carregarPedidos();
+      } else {
+        if (String(window.adminMarcandoEntregaDeliveryId) === String(id)) window.adminMarcandoEntregaDeliveryId = null;
       }
     } catch (e) {
+      if (String(window.adminMarcandoEntregaDeliveryId) === String(id)) window.adminMarcandoEntregaDeliveryId = null;
       console.error("Erro ao confirmar entrega:", e);
       mostrarAlerta("Erro ao confirmar entrega.");
     }
@@ -9737,6 +9750,21 @@ async function confirmarPagamentoAdmin(modo = 'tudo') {
   }
 
   try {
+    const isDeliveryModal = pedidoParaFecharAdmin && pedidoParaFecharAdmin.garcom_id === 'DELIVERY';
+    const isRetiradaModal = isDeliveryModal && isPedidoRetiradaLocal(pedidoParaFecharAdmin);
+    const isComandaModal = pedidoParaFecharAdmin && !isDeliveryModal && isPedidoOuMesaComanda(pedidoParaFecharAdmin);
+    const isBalcaoModal = pedidoParaFecharAdmin && !isDeliveryModal && (
+      window.isFechamentoImediatoBalcao ||
+      isPedidoBalcao(pedidoParaFecharAdmin)
+    );
+    const localNomeModal = isFuncionario
+      ? `Funcionário: ${funcNome}`
+      : (isDeliveryModal
+          ? (isRetiradaModal ? `Retirada #${idPedido}` : `DELIVERY #${idPedido}`)
+          : (isBalcaoModal
+              ? formatarNomeLimpoMesaOuComanda(pedidoParaFecharAdmin?.mesa_numero || 'Balcão', false)
+              : formatarNomeLimpoMesaOuComanda(pedidoParaFecharAdmin?.mesa_numero || (idMesa ? String(idMesa) : ''), isComandaModal, pedidoParaFecharAdmin)));
+
     // MODO: PAGAR APENAS UMA COTA (FRAÇÃO)
     if (modo === 'cota') {
       let historicoAtual = [];
@@ -9746,6 +9774,9 @@ async function confirmarPagamentoAdmin(modo = 'tudo') {
       } catch(e) {}
       
       const proximaParte = historicoAtual.length + 1;
+
+      window.adminPagamentoParcialPedidoId = idPedido;
+      setTimeout(() => { if (String(window.adminPagamentoParcialPedidoId) === String(idPedido)) window.adminPagamentoParcialPedidoId = null; }, 7000);
       
       const resFracao = await fetch(`/api/pedidos/${idPedido}/pagamento-fracao`, {
         method: 'POST',
@@ -9761,7 +9792,10 @@ async function confirmarPagamentoAdmin(modo = 'tudo') {
       });
 
       if (resFracao.ok) {
-        mostrarToast(`✅ Parte ${proximaParte} paga com sucesso!`);
+        const valorCotaFmt = formatarValorNotificacaoBR(valor_por_pessoa);
+        const formaCotaTxt = forma_pagamento ? ` (${forma_pagamento})` : '';
+        mostrarToast(`✅ Parte ${proximaParte} paga • R$ ${valorCotaFmt}${formaCotaTxt}`);
+        adicionarNotificacao('💳 PAGAMENTO PARCIAL', `${localNomeModal} (#${idPedido}) • Parte ${proximaParte}: R$ ${valorCotaFmt}${formaCotaTxt}`, '💳');
         const pedidoMock = {
           ...pedidoParaFecharAdmin,
           num_pessoas: num_pessoas,
@@ -9792,6 +9826,13 @@ async function confirmarPagamentoAdmin(modo = 'tudo') {
 
     // MODO: FECHAMENTO TOTAL OU PARCIAL POR ITENS
     if (!todosItensSelecionados) {
+      window.adminPagamentoParcialPedidoId = idPedido;
+      window.ultimaMesaLiberadaPeloAdmin = idMesa;
+      setTimeout(() => {
+        if (String(window.adminPagamentoParcialPedidoId) === String(idPedido)) window.adminPagamentoParcialPedidoId = null;
+        if (String(window.ultimaMesaLiberadaPeloAdmin) === String(idMesa)) window.ultimaMesaLiberadaPeloAdmin = null;
+      }, 7000);
+
       // PAGAMENTO PARCIAL POR ITENS
       const resParcial = await fetch(`/api/pedidos/${idPedido}/pagamento-parcial`, {
         method: 'POST',
@@ -9811,8 +9852,11 @@ async function confirmarPagamentoAdmin(modo = 'tudo') {
       });
 
       if (!resParcial.ok) throw new Error("Erro no pagamento parcial");
-      
-      mostrarToast("✅ Pagamento parcial (itens) registrado!");
+
+      const valorParcialFmt = formatarValorNotificacaoBR(total);
+      const formaParcialTxt = forma_pagamento ? ` (${forma_pagamento})` : '';
+      mostrarToast(`✅ Pagamento parcial pago • R$ ${valorParcialFmt}${formaParcialTxt}`);
+      adicionarNotificacao('💳 PAGAMENTO PARCIAL', `${localNomeModal} (#${idPedido}) • Itens: R$ ${valorParcialFmt}${formaParcialTxt}`, '💳');
       imprimirCupomParcialItens(pedidoParaFecharAdmin, selecionados, total, cobrarTaxa);
     } else {
       // FECHAMENTO TOTAL DA MESA
@@ -9840,22 +9884,27 @@ async function confirmarPagamentoAdmin(modo = 'tudo') {
         finalFormaPagamento = 'Múltiplas';
       }
 
+      const isDelivery = isDeliveryModal;
+      const isRetirada = isRetiradaModal;
+      const isComanda = isComandaModal;
+      const isBalcao = isBalcaoModal;
+      const isFuncFechamento = isFuncionario;
+
       window.ultimoPedidoFinalizadoPeloAdmin = idPedido;
       window.ultimaMesaLiberadaPeloAdmin = idMesa;
       window.adminFinalizandoPedidoId = idPedido;
+      window.ultimoFechamentoAdminResumo = {
+        pedidoId: idPedido,
+        total: total,
+        formaPagamento: isFuncFechamento ? 'Acerto de Diária' : finalFormaPagamento
+      };
       setTimeout(() => {
-        window.ultimoPedidoFinalizadoPeloAdmin = null;
-        window.ultimaMesaLiberadaPeloAdmin = null;
-        window.adminFinalizandoPedidoId = null;
+        if (String(window.ultimoPedidoFinalizadoPeloAdmin) === String(idPedido)) window.ultimoPedidoFinalizadoPeloAdmin = null;
+        if (String(window.ultimaMesaLiberadaPeloAdmin) === String(idMesa)) window.ultimaMesaLiberadaPeloAdmin = null;
+        if (String(window.adminFinalizandoPedidoId) === String(idPedido)) window.adminFinalizandoPedidoId = null;
+        if (window.ultimoFechamentoAdminResumo && String(window.ultimoFechamentoAdminResumo.pedidoId) === String(idPedido)) window.ultimoFechamentoAdminResumo = null;
       }, 7000);
 
-      const isDelivery = pedidoParaFecharAdmin && pedidoParaFecharAdmin.garcom_id === 'DELIVERY';
-      const isMesaAdmin = pedidoParaFecharAdmin && (pedidoParaFecharAdmin.mesa_id !== null && pedidoParaFecharAdmin.mesa_id !== undefined && pedidoParaFecharAdmin.mesa_id !== '') && (pedidoParaFecharAdmin.mesa_tipo !== 'balcao');
-      const isBalcao = pedidoParaFecharAdmin && !isDelivery && (
-        window.isFechamentoImediatoBalcao ||
-        isPedidoBalcao(pedidoParaFecharAdmin)
-      );
-      const isFuncFechamento = isPedidoFuncionario(pedidoParaFecharAdmin);
       const loadingTitle = isDelivery ? "Finalizando Delivery..." : (isBalcao ? "Finalizando Balcão..." : (isFuncFechamento ? "Finalizando Acerto de Diária..." : "Finalizando Conta..."));
       const loadingMsg = isDelivery 
         ? "Processando fechamento do delivery e registrando o pagamento, aguarde..." 
@@ -9891,20 +9940,32 @@ async function confirmarPagamentoAdmin(modo = 'tudo') {
 
         if (!resStatus.ok) throw new Error("Erro ao finalizar pedido");
         if (idMesa) await fetch(`/api/mesas/${idMesa}/liberar`, { method: 'PUT', showLoading: false });
+      } catch (errFinal) {
+        window.ultimoPedidoFinalizadoPeloAdmin = null;
+        window.ultimaMesaLiberadaPeloAdmin = null;
+        window.adminFinalizandoPedidoId = null;
+        window.ultimoFechamentoAdminResumo = null;
+        throw errFinal;
       } finally {
         ocultarLoading();
       }
-      
-      if (pedidoParaFecharAdmin && (pedidoParaFecharAdmin.garcom_id === 'DELIVERY' || (pedidoParaFecharAdmin.mesa_numero && String(pedidoParaFecharAdmin.mesa_numero).toUpperCase().includes('DELIVERY')))) {
-        mostrarToast(`✅ DELIVERY #${idPedido} Concluído e Pago!`);
-      } else if (isBalcao || window.isFechamentoImediatoBalcao) {
-        mostrarToast(`✅ Pedido de Balcão #${idPedido} Concluído e Pago!`);
-      } else if (isFuncFechamento) {
-        mostrarToast(`💼 Acerto de Diária: Funcionário: ${funcNome} Concluído!`);
-        adicionarNotificacao('💼 ACERTO CONCLUÍDO', `Funcionário: ${funcNome} teve o acerto de diária concluído.`, '💼');
-      } else {
-        const localNome = typeof formatarNomeMesaHistorico === 'function' ? formatarNomeMesaHistorico(pedidoParaFecharAdmin) : (pedidoParaFecharAdmin && pedidoParaFecharAdmin.mesa_numero ? `Mesa ${pedidoParaFecharAdmin.mesa_numero}` : `Mesa`);
-        mostrarToast(`✅ ${localNome} Finalizada e Liberada!`);
+
+      const msgFechamentoLimpa = montarDadosNotificacaoFechamento({
+        pedidoId: idPedido,
+        localNome: localNomeModal,
+        valor: total,
+        formaPagamento: isFuncFechamento ? 'Acerto de Diária' : finalFormaPagamento,
+        isDelivery: isDelivery,
+        isRetirada: isRetirada,
+        isBalcao: isBalcao,
+        isComanda: isComanda,
+        isFuncionario: isFuncFechamento
+      });
+
+      mostrarToast(msgFechamentoLimpa.toastMsg, msgFechamentoLimpa.tipoToast);
+      if (!window._ultimosFechamentosNoSino || !window._ultimosFechamentosNoSino.has(String(idPedido))) {
+        marcarFechamentoNotificadoNoSino(idPedido, idMesa);
+        adicionarNotificacao(msgFechamentoLimpa.sinoTitulo, msgFechamentoLimpa.sinoDesc, msgFechamentoLimpa.sinoIcone);
       }
       const novosPagamentosCount = (formasPagamentoPessoas && formasPagamentoPessoas.length) ? formasPagamentoPessoas.length : 1;
       
@@ -10192,6 +10253,8 @@ async function tratarSaidaFechamentoBalcao() {
     await irParaEdicaoDestePedido();
   } else if (acaoEscolhida === 'cancelar') {
     window.isFechamentoImediatoBalcao = false;
+    window.ultimoCancelamentoComToastLocalId = idPedido;
+    setTimeout(() => { if (String(window.ultimoCancelamentoComToastLocalId) === String(idPedido)) window.ultimoCancelamentoComToastLocalId = null; }, 10000);
     pedidosCanceladosRecentemente.add(Number(idPedido));
     setTimeout(() => pedidosCanceladosRecentemente.delete(Number(idPedido)), 20000);
     fecharModalFechamentoAdmin(true);
@@ -10664,6 +10727,87 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
   return str;
 }
 
+window._ultimosFechamentosNoSino = window._ultimosFechamentosNoSino || new Set();
+window._ultimasMesasFechadasNoSino = window._ultimasMesasFechadasNoSino || new Set();
+
+function marcarFechamentoNotificadoNoSino(pedidoId, mesaId) {
+  if (pedidoId !== null && pedidoId !== undefined && pedidoId !== '') {
+    const kPed = String(pedidoId);
+    window._ultimosFechamentosNoSino.add(kPed);
+    setTimeout(() => window._ultimosFechamentosNoSino.delete(kPed), 12000);
+  }
+  if (mesaId !== null && mesaId !== undefined && mesaId !== '') {
+    const kMesa = String(mesaId);
+    window._ultimasMesasFechadasNoSino.add(kMesa);
+    setTimeout(() => window._ultimasMesasFechadasNoSino.delete(kMesa), 12000);
+  }
+}
+
+function formatarValorNotificacaoBR(valor) {
+  const num = Number(valor || 0);
+  return isNaN(num) ? '0,00' : num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function formatarNomeLimpoMesaOuComanda(numero, isComanda, pObj) {
+  let nome = formatarNomeMesaNotificacao(numero, isComanda, pObj);
+  return String(nome)
+    .replace(/^mesa\s+/i, 'Mesa ')
+    .replace(/^comanda\s+/i, 'Comanda ')
+    .replace(/^balc[aã]o\b/i, 'Balcão');
+}
+
+function montarDadosNotificacaoFechamento({ pedidoId, localNome, valor, formaPagamento, isDelivery, isRetirada, isBalcao, isComanda, isFuncionario }) {
+  const temValor = valor !== null && valor !== undefined && !isNaN(Number(valor));
+  const valorFmt = formatarValorNotificacaoBR(valor);
+  const formaStr = formaPagamento && !String(formaPagamento).toLowerCase().includes('diária') ? ` (${formaPagamento})` : '';
+  const resumoFinanceiro = temValor ? ` • R$ ${valorFmt}${formaStr}` : (formaPagamento ? ` (${formaPagamento})` : '');
+  const idStr = pedidoId ? ` (#${pedidoId})` : '';
+
+  if (isFuncionario) {
+    const fn = extrairNomeLimpoFuncionario(localNome);
+    const resumoFunc = temValor ? ` • R$ ${valorFmt}` : '';
+    const descFunc = `Funcionário: ${fn}${idStr}${temValor ? ` • Consumo: R$ ${valorFmt}` : ''}`;
+    return {
+      toastMsg: `💼 Acerto: Funcionário: ${fn}${resumoFunc}`,
+      sinoTitulo: '💼 ACERTO CONCLUÍDO',
+      sinoDesc: descFunc,
+      sinoIcone: '💼',
+      tipoToast: 'success'
+    };
+  }
+  if (isDelivery) {
+    const labelDel = isRetirada ? 'Retirada' : 'Delivery';
+    const iconeDel = isRetirada ? '🛍️' : '🛵';
+    return {
+      toastMsg: `${iconeDel} ${labelDel} #${pedidoId} concluíd${isRetirada ? 'a' : 'o'}${resumoFinanceiro}`,
+      sinoTitulo: isRetirada ? '🛍️ RETIRADA CONCLUÍDA' : '🛵 DELIVERY CONCLUÍDO',
+      sinoDesc: `${isRetirada ? 'Retirada' : 'DELIVERY'} #${pedidoId}${resumoFinanceiro}`,
+      sinoIcone: iconeDel,
+      tipoToast: 'success'
+    };
+  }
+  if (isBalcao) {
+    const baseBalcao = /^balc[aã]o\s*$/i.test(localNome || '') ? 'Balcão' : (localNome || 'Balcão');
+    const labelBalcaoToast = baseBalcao === 'Balcão' && pedidoId ? `Balcão #${pedidoId}` : baseBalcao;
+    return {
+      toastMsg: `🏪 ${labelBalcaoToast} fechado${resumoFinanceiro}`,
+      sinoTitulo: '🏪 BALCÃO FINALIZADO',
+      sinoDesc: `${baseBalcao}${idStr}${resumoFinanceiro}`,
+      sinoIcone: '🏪',
+      tipoToast: 'success'
+    };
+  }
+
+  const tituloFechada = isComanda ? '✅ COMANDA FECHADA' : '✅ MESA FECHADA';
+  return {
+    toastMsg: `✅ ${localNome} fechada e liberada${resumoFinanceiro}`,
+    sinoTitulo: tituloFechada,
+    sinoDesc: `${localNome}${idStr}${resumoFinanceiro}`,
+    sinoIcone: '✅',
+    tipoToast: 'success'
+  };
+}
+
     // EVENTO: NOVO PEDIDO
     channel.bind('novo-pedido', (data) => {
       console.log('📢 Admin: Novo pedido recebido!', data);
@@ -10874,16 +11018,57 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
       }
 
       if (data.status === 'liberada') {
+        const isPropriaLiberacao = (window.ultimaMesaLiberadaPeloAdmin !== null && window.ultimaMesaLiberadaPeloAdmin !== undefined) && (
+          String(data.mesa_id) === String(window.ultimaMesaLiberadaPeloAdmin) ||
+          String(data.mesa_numero) === String(window.ultimaMesaLiberadaPeloAdmin)
+        );
+        const mesaFechadaPorPagamento = data.mesa_id !== null && data.mesa_id !== undefined && window._ultimasMesasFechadasNoSino && window._ultimasMesasFechadasNoSino.has(String(data.mesa_id));
+
+        if (data.origem_atualizacao === 'pagamento_parcial_total') {
+          const isProprioParcial = (window.adminPagamentoParcialPedidoId !== null && window.adminPagamentoParcialPedidoId !== undefined) && (
+            String(data.pedido_id) === String(window.adminPagamentoParcialPedidoId)
+          );
+          if (isProprioParcial || isPropriaLiberacao) {
+            clearTimeout(timeoutPusher);
+            timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+            return;
+          }
+          const isComParc = (data.is_comanda == 1 || data.is_comanda === true || /^comanda\b/i.test(nMesa));
+          const isBalcaoParc = !isFunc && (data.mesa_tipo === 'balcao' || /^balc[aã]o\b/i.test(nMesa));
+          const localSemIdParc = formatarNomeLimpoMesaOuComanda(nMesa.replace(/\s*\(#\d+\)\s*$/, '').trim(), isComParc, isFunc ? { is_funcionario: true, funcionario_nome: data.funcionario_nome || nMesa } : null);
+          const msgParcFinal = montarDadosNotificacaoFechamento({
+            pedidoId: data.pedido_id,
+            localNome: localSemIdParc,
+            valor: data.valor_fechamento,
+            formaPagamento: data.forma_pagamento,
+            isDelivery: false,
+            isRetirada: false,
+            isBalcao: isBalcaoParc,
+            isComanda: isComParc,
+            isFuncionario: isFunc
+          });
+          adicionarNotificacao(msgParcFinal.sinoTitulo, msgParcFinal.sinoDesc, msgParcFinal.sinoIcone);
+          tocarNotificacao();
+          exibirNotificacaoNativa(msgParcFinal.sinoTitulo, msgParcFinal.sinoDesc, tagMesa);
+          mostrarToast(msgParcFinal.toastMsg, msgParcFinal.tipoToast);
+          clearTimeout(timeoutPusher);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          return;
+        }
+
+        // Quando a mesa acabou de ser fechada pelo fluxo de pagamento ('entregue'), evita duplicar 'MESA LIBERADA' no Sininho
+        if (mesaFechadaPorPagamento) {
+          clearTimeout(timeoutPusher);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          return;
+        }
+
         if (isFunc) {
           adicionarNotificacao('💼 CONSUMO ENCERRADO', `${nMesa} teve o consumo de turno finalizado.`, '💼');
         } else {
           adicionarNotificacao('🔓 MESA LIBERADA', `${nMesa} está livre para o próximo cliente.`, '🔓');
         }
 
-        const isPropriaLiberacao = (window.ultimaMesaLiberadaPeloAdmin !== null && window.ultimaMesaLiberadaPeloAdmin !== undefined) && (
-          String(data.mesa_id) === String(window.ultimaMesaLiberadaPeloAdmin) ||
-          String(data.mesa_numero) === String(window.ultimaMesaLiberadaPeloAdmin)
-        );
         if (isPropriaLiberacao) {
           clearTimeout(timeoutPusher);
           timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
@@ -10907,6 +11092,14 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
       else if (data.status === 'aguardando_fechamento') {
         const isDelivery = data.garcom_id === 'DELIVERY' || (nMesa && nMesa.toUpperCase().includes('DELIVERY'));
         if (isDelivery) {
+          const isPropriaEntregaDelivery = (window.adminMarcandoEntregaDeliveryId !== null && window.adminMarcandoEntregaDeliveryId !== undefined) && (
+            String(data.pedido_id) === String(window.adminMarcandoEntregaDeliveryId)
+          );
+          if (isPropriaEntregaDelivery) {
+            clearTimeout(timeoutPusher);
+            timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+            return;
+          }
           adicionarNotificacao('📦 PEDIDO ENTREGUE', `📍 Local: ${nMesa}\n✓ O motoboy confirmou a entrega ao cliente.`, '📦');
           mostrarToast(`📦 Pedido Entregue: ${nMesa}`);
           return;
@@ -10941,6 +11134,9 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
         }
       }
       else if (data.status === 'cancelado') {
+        const isProprioCancelamentoToastLocal = (window.ultimoCancelamentoComToastLocalId !== null && window.ultimoCancelamentoComToastLocalId !== undefined) && (
+          String(data.pedido_id) === String(window.ultimoCancelamentoComToastLocalId)
+        );
         if (data.pedido_id) {
           pedidosCanceladosRecentemente.add(Number(data.pedido_id));
           setTimeout(() => pedidosCanceladosRecentemente.delete(Number(data.pedido_id)), 20000);
@@ -10956,12 +11152,19 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
         }
         if (isFunc) {
           adicionarNotificacao('❌ CONSUMO CANCELADO', `${nMesa}: Consumo cancelado.`, '❌');
-          tocarNotificacao();
+        } else {
+          adicionarNotificacao('❌ PEDIDO CANCELADO', `${nMesa}: Pedido cancelado.`, '❌');
+        }
+        if (isProprioCancelamentoToastLocal) {
+          clearTimeout(timeoutPusher);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          return;
+        }
+        tocarNotificacao();
+        if (isFunc) {
           exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Consumo cancelado.`, tagMesa);
           mostrarToast(`❌ ${nMesa}: Consumo cancelado`);
         } else {
-          adicionarNotificacao('❌ PEDIDO CANCELADO', `${nMesa}: Pedido cancelado.`, '❌');
-          tocarNotificacao();
           exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Pedido cancelado.`, tagMesa);
           mostrarToast(`❌ ${nMesa} cancelado`);
         }
@@ -11001,31 +11204,56 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
         const isPropriaFinalizacao = (window.ultimoPedidoFinalizadoPeloAdmin !== null && window.ultimoPedidoFinalizadoPeloAdmin !== undefined) && (
           String(data.pedido_id) === String(window.ultimoPedidoFinalizadoPeloAdmin)
         );
+        const jaNoSino = data.pedido_id !== null && data.pedido_id !== undefined && window._ultimosFechamentosNoSino && window._ultimosFechamentosNoSino.has(String(data.pedido_id));
+
+        const pedMemoria = (Array.isArray(pedidos) && data.pedido_id) ? pedidos.find(x => x && String(x.id) === String(data.pedido_id)) : null;
+        const isDeliveryEvt = data.garcom_id === 'DELIVERY' || (nMesa && nMesa.toUpperCase().includes('DELIVERY'));
+        const isRetiradaEvt = isDeliveryEvt && pedMemoria && isPedidoRetiradaLocal(pedMemoria);
+        const isComEvt = (data.is_comanda == 1 || data.is_comanda === true || /^comanda\b/i.test(nMesa));
+        const isBalcaoEvt = !isFunc && !isDeliveryEvt && (
+          data.mesa_tipo === 'balcao' ||
+          data.balcao_imediato == 1 ||
+          /^balc[aã]o\b/i.test(nMesa) ||
+          (pedMemoria && isPedidoBalcao(pedMemoria))
+        );
+        const localSemId = formatarNomeLimpoMesaOuComanda(nMesa.replace(/\s*\(#\d+\)\s*$/, '').trim(), isComEvt, isFunc ? { is_funcionario: true, funcionario_nome: data.funcionario_nome || nMesa } : null);
+
+        const dadosLocalFallback = (window.ultimoFechamentoAdminResumo && String(window.ultimoFechamentoAdminResumo.pedidoId) === String(data.pedido_id))
+          ? window.ultimoFechamentoAdminResumo
+          : null;
+        const valorFinalEvt = (data.valor_fechamento !== undefined && data.valor_fechamento !== null)
+          ? data.valor_fechamento
+          : (dadosLocalFallback ? dadosLocalFallback.total : null);
+        const formaFinalEvt = data.forma_pagamento || (dadosLocalFallback ? dadosLocalFallback.formaPagamento : null);
+
+        const msgLimpa = montarDadosNotificacaoFechamento({
+          pedidoId: data.pedido_id,
+          localNome: localSemId,
+          valor: valorFinalEvt,
+          formaPagamento: formaFinalEvt,
+          isDelivery: isDeliveryEvt,
+          isRetirada: isRetiradaEvt,
+          isBalcao: isBalcaoEvt,
+          isComanda: isComEvt,
+          isFuncionario: isFunc
+        });
+
+        // Marca a mesa como recém-fechada pelo pagamento para o evento /liberar subsequente não duplicar no Sininho
+        marcarFechamentoNotificadoNoSino(data.pedido_id, data.mesa_id);
+
+        if (!jaNoSino) {
+          adicionarNotificacao(msgLimpa.sinoTitulo, msgLimpa.sinoDesc, msgLimpa.sinoIcone);
+        }
+
         if (isPropriaFinalizacao) {
-          if (isFunc) {
-            adicionarNotificacao('💼 ACERTO CONCLUÍDO', `${nMesa}: Acerto de diária realizado com sucesso.`, '💼');
-          } else if (data.garcom_id === 'DELIVERY' || (nMesa && nMesa.toUpperCase().includes('DELIVERY'))) {
-            adicionarNotificacao('✅ Concluído', `${nMesa}: Pagamento registrado e delivery concluído.`, '🛵');
-          } else {
-            adicionarNotificacao('✅ Concluído', `${nMesa} foi finalizado e concluído com sucesso.`, '✅');
-          }
           clearTimeout(timeoutPusher);
           timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
           return; // Suprime toast redundante pois o admin já viu a confirmação da sua ação
         }
 
-        if (isFunc) {
-          tocarNotificacao();
-          exibirNotificacaoNativa('💼 Acerto Concluído', `${nMesa} finalizado com sucesso!`, tagMesa);
-          mostrarToast(`💼 Acerto Concluído: ${nMesa}`);
-        } else if (data.garcom_id === 'DELIVERY' || (nMesa && nMesa.toUpperCase().includes('DELIVERY'))) {
-          exibirNotificacaoNativa('✅ Concluído', `${nMesa}: Pagamento registrado e delivery concluído.`, tagMesa);
-          mostrarToast(`✅ ${nMesa} Concluído e Pago!`);
-        } else {
-          tocarNotificacao();
-          exibirNotificacaoNativa('✅ Concluído', `${nMesa} foi finalizado e concluído com sucesso.`, tagMesa);
-          mostrarToast(`✅ Concluído: ${nMesa}`);
-        }
+        if (!isDeliveryEvt) tocarNotificacao();
+        exibirNotificacaoNativa(msgLimpa.sinoTitulo, msgLimpa.sinoDesc, tagMesa);
+        mostrarToast(msgLimpa.toastMsg, msgLimpa.tipoToast);
       }
       else if (data.cobrar_taxa !== undefined) {
         mostrarToast(`ℹ️ ${nMesa}: Taxa de 10% ${data.cobrar_taxa ? 'ativada' : 'desativada'}`);
@@ -11085,6 +11313,21 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
         mostrarToast(descCompleta, 'info', titulo);
       }
       else if (data.status === 'itens_atualizados') {
+        if (data.origem_atualizacao === 'pagamento_fracao' || data.origem_atualizacao === 'pagamento_parcial') {
+          const isProprioParcial = (window.adminPagamentoParcialPedidoId !== null && window.adminPagamentoParcialPedidoId !== undefined) && (
+            String(data.pedido_id) === String(window.adminPagamentoParcialPedidoId)
+          );
+          if (!isProprioParcial) {
+            const valorParcialFmt = formatarValorNotificacaoBR(data.valor_pago);
+            const formaParc = data.forma_pagamento ? ` (${data.forma_pagamento})` : '';
+            const msgParc = `${nMesa}: R$ ${valorParcialFmt}${formaParc}`;
+            adicionarNotificacao('💳 PAGAMENTO PARCIAL', msgParc, '💳');
+            mostrarToast(`💳 Pagamento parcial: ${msgParc}`, 'info');
+          }
+          clearTimeout(timeoutPusher);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          return;
+        }
         const isPropriaEdicaoAdmin = (ultimoPedidoEditadoPeloAdmin !== null) && (
           String(data.pedido_id) === String(ultimoPedidoEditadoPeloAdmin)
         );
@@ -14047,6 +14290,12 @@ async function liberarMesaSemPedido(mesaId, mesaNumero) {
   if (!confirmado) return;
   
   try {
+    window.ultimaMesaLiberadaPeloAdmin = mesaId;
+    setTimeout(() => {
+      if (String(window.ultimaMesaLiberadaPeloAdmin) === String(mesaId)) {
+        window.ultimaMesaLiberadaPeloAdmin = null;
+      }
+    }, 7000);
     const res = await fetch(`/api/mesas/${mesaId}/liberar`, { method: 'PUT' });
     if (res.ok) {
       mostrarToast(`🚫 Código da Mesa ${mesaNumero} cancelado!`);

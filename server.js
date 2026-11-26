@@ -2785,20 +2785,22 @@ function formatarNomeMesaOuComanda(numero, isComanda = 0) {
 
 const recentAdminWhatsAppMap = new Map();
 
-async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null, detalhesEdicao = null, paraCozinha = null, paraChurrasco = null) {
+async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null, detalhesEdicao = null, paraCozinha = null, paraChurrasco = null, extraPayload = null) {
   try {
     let mesaNum = mesaNumPredefined;
     let finalMesaId = mesaDbId;
     let garcomId = null;
     let isFuncionarioFlag = false;
     let funcionarioNomeFlag = null;
+    let isComandaFlag = 0;
 
     // Prioridade: Se temos o ID do pedido, buscamos os dados reais para evitar rotular Delivery como Balcão
     if (pedidoId) {
-      const res = await query("SELECT m.id as mesa_id, m.numero as mesa_numero, m.is_comanda, m.is_funcionario as m_is_funcionario, m.funcionario_nome as m_funcionario_nome, p.garcom_id, p.is_funcionario as p_is_funcionario, p.funcionario_nome as p_funcionario_nome, p.mesa_numero as p_mesa_numero FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [pedidoId]);
+      const res = await query("SELECT m.id as mesa_id, m.numero as mesa_numero, m.is_comanda, m.is_funcionario as m_is_funcionario, m.funcionario_nome as m_funcionario_nome, p.garcom_id, p.is_comanda as p_is_comanda, p.is_funcionario as p_is_funcionario, p.funcionario_nome as p_funcionario_nome, p.mesa_numero as p_mesa_numero FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [pedidoId]);
       if (res.rows[0]) {
         garcomId = res.rows[0].garcom_id;
         finalMesaId = finalMesaId || res.rows[0].mesa_id;
+        isComandaFlag = (res.rows[0].is_comanda == 1 || res.rows[0].is_comanda === true || res.rows[0].p_is_comanda == 1 || res.rows[0].p_is_comanda === true) ? 1 : 0;
         
         isFuncionarioFlag = !!(res.rows[0].p_is_funcionario || res.rows[0].m_is_funcionario || /^(func|staff|f-)/i.test(res.rows[0].mesa_numero || '') || /^(func|staff|f-)/i.test(res.rows[0].p_mesa_numero || ''));
         if (isFuncionarioFlag) {
@@ -2808,16 +2810,17 @@ async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null
         } else if (garcomId === 'DELIVERY') {
           mesaNum = `DELIVERY #${pedidoId}`;
         } else if (!mesaNum || mesaNum === 'BALCÃO' || mesaNum.startsWith('Mesa ')) {
-          mesaNum = formatarNomeMesaOuComanda(res.rows[0].mesa_numero, res.rows[0].is_comanda);
+          mesaNum = formatarNomeMesaOuComanda(res.rows[0].mesa_numero || res.rows[0].p_mesa_numero, isComandaFlag);
         }
       }
     }
 
     // Caso não tenha pedidoId ou a busca falhou, tenta buscar pela mesaDbId
-    if ((!mesaNum || mesaNum === 'BALCÃO' || !isFuncionarioFlag) && finalMesaId) {
+    if ((!mesaNum || mesaNum === 'BALCÃO' || !isFuncionarioFlag || !isComandaFlag) && finalMesaId) {
       const res = await query("SELECT numero, is_comanda, garcom_id, is_funcionario, funcionario_nome FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [finalMesaId, finalMesaId]);
       if (res.rows[0]) {
         garcomId = garcomId || res.rows[0].garcom_id;
+        if (!isComandaFlag && res.rows[0].is_comanda) isComandaFlag = 1;
         const isFunc = !!(res.rows[0].is_funcionario || /^(func|staff|f-)/i.test(res.rows[0].numero || ''));
         if (isFunc) {
           isFuncionarioFlag = true;
@@ -2832,15 +2835,6 @@ async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null
 
     // Fallback final
     if (!mesaNum) mesaNum = 'BALCÃO';
-    
-    let isComandaFlag = 0;
-    if (pedidoId) {
-      const cRes = await query("SELECT m.is_comanda FROM pedidos p JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [pedidoId]);
-      if (cRes.rows[0]) isComandaFlag = cRes.rows[0].is_comanda ? 1 : 0;
-    } else if (finalMesaId) {
-      const cRes = await query("SELECT is_comanda FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [finalMesaId, finalMesaId]);
-      if (cRes.rows[0]) isComandaFlag = cRes.rows[0].is_comanda ? 1 : 0;
-    }
 
     const payload = { 
       pedido_id: pedidoId, 
@@ -2855,6 +2849,9 @@ async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null
     };
     if (paraCozinha !== null && paraCozinha !== undefined) payload.para_cozinha = paraCozinha;
     if (paraChurrasco !== null && paraChurrasco !== undefined) payload.para_churrasco = paraChurrasco;
+    if (extraPayload && typeof extraPayload === 'object') {
+      Object.assign(payload, extraPayload);
+    }
     console.log(`🔔 [Notificação] ${status.toUpperCase()}: ${mesaNum} (ID Pedido: ${pedidoId || 'N/A'}) | para_cozinha=${payload.para_cozinha} | para_churrasco=${payload.para_churrasco}`);
 
     // Dispara Pusher IMEDIATAMENTE (Prioridade)
@@ -6401,7 +6398,11 @@ app.post('/api/pedidos/:id/pagamento-fracao', isAuthenticated, async (req, res) 
 
     if (txRes.error) return res.status(txRes.code).json({ error: txRes.error });
 
-    await notifyStatus(id, mesa_id, 'itens_atualizados');
+    await notifyStatus(id, mesa_id, 'itens_atualizados', null, null, null, null, {
+      origem_atualizacao: 'pagamento_fracao',
+      valor_pago: valor_pago,
+      forma_pagamento: forma_pagamento
+    });
     
     res.json({ 
       success: true, 
@@ -6434,12 +6435,23 @@ app.post('/api/pedidos/:id/pagamento-parcial', isAuthenticated, async (req, res)
       const rest = restRes.rows;
       if (rest.length === 0) { 
         const mInfo = (await tx("SELECT numero, is_comanda, tipo, is_funcionario, funcionario_nome FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id])).rows[0];
+        const pOrigMeta = (await tx("SELECT mesa_numero, is_comanda, is_funcionario, funcionario_nome, garcom_id FROM pedidos WHERE id = ?", [id])).rows[0];
+        let mesaNumResolvido = 'BALCÃO';
+        let isComResolvido = 0;
+        let isFuncResolvido = false;
+        let funcNomeResolvido = null;
+        let mesaTipoResolvido = mInfo?.tipo || null;
+
         if (mInfo) {
           const isFuncM = (Number(mInfo.is_funcionario) === 1) || (mInfo.tipo === 'funcionario') || /^(func|staff|f-)/i.test(mInfo.numero || '');
           const rawMNum = mInfo.funcionario_nome || mInfo.numero || '';
           const funcNomeLimpoM = String(rawMNum).replace(/^((funcion[aá]rio|func|staff|f-|comanda\s*mesa|comanda\s*balc[aã]o|comanda|mesa|balc[aã]o)\s*:?\s*)+/gi, '').trim();
           const finalMesaNumero = isFuncM ? `FUNC: ${funcNomeLimpoM || 'Colaborador'}` : mInfo.numero;
           const valFuncParam = isPostgres ? (isFuncM ? true : false) : (isFuncM ? 1 : 0);
+          isComResolvido = (Number(mInfo.is_comanda) === 1 || mInfo.tipo === 'comanda' || mInfo.tipo === 'balcao') ? 1 : 0;
+          isFuncResolvido = isFuncM;
+          funcNomeResolvido = isFuncM ? (funcNomeLimpoM || 'Colaborador') : null;
+          mesaNumResolvido = isFuncM ? `Funcionário: ${funcNomeResolvido}` : formatarNomeMesaOuComanda(mInfo.numero, isComResolvido);
           await tx("UPDATE pedidos SET mesa_numero = ?, is_comanda = ?, is_funcionario = COALESCE(is_funcionario, ?), funcionario_nome = COALESCE(funcionario_nome, ?) WHERE id = ?", [finalMesaNumero, mInfo.is_comanda ? 1 : 0, valFuncParam, isFuncM ? (funcNomeLimpoM || null) : null, id]).catch(() => {});
           if (Number(mInfo.is_comanda) === 1) {
             await tx("DELETE FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id]).catch(() => {});
@@ -6447,11 +6459,17 @@ app.post('/api/pedidos/:id/pagamento-parcial', isAuthenticated, async (req, res)
             await tx("UPDATE mesas SET status = 'livre' WHERE id = ?", [mesa_id]);
           }
         } else {
+          if (pOrigMeta) {
+            isFuncResolvido = !!(pOrigMeta.is_funcionario || /^(func|staff|f-)/i.test(pOrigMeta.mesa_numero || ''));
+            isComResolvido = pOrigMeta.is_comanda ? 1 : 0;
+            funcNomeResolvido = pOrigMeta.funcionario_nome || null;
+            mesaNumResolvido = pOrigMeta.garcom_id === 'DELIVERY' ? `DELIVERY #${id}` : formatarNomeMesaOuComanda(pOrigMeta.mesa_numero, isComResolvido);
+          }
           await tx("UPDATE mesas SET status = 'livre' WHERE id = ?", [mesa_id]);
         }
         await tx("UPDATE pedidos SET status = 'entregue', pago_parcial = pago_parcial + ?, total = 0 WHERE id = ?", [total, id]); 
         await tx("UPDATE codigos_acesso SET status = 'expirado' WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR mesa_id = ?) AND status = 'ativo'", [mesa_id, mesa_id]);
-        return { code: 200, deslogarMesa: true };
+        return { code: 200, deslogarMesa: true, mesaNumResolvido, isComResolvido, isFuncResolvido, funcNomeResolvido, mesaTipoResolvido };
       } else { 
         const pDataRes = await tx("SELECT total, pago_parcial FROM pedidos WHERE id = ?", [id]);
         const pData = pDataRes.rows[0];
@@ -6468,9 +6486,21 @@ app.post('/api/pedidos/:id/pagamento-parcial', isAuthenticated, async (req, res)
       await safePusherTrigger('garconnexpress', `deslogar-mesa-${mesa_id}`, { 
         mensagem: "Sua conta foi finalizada. Obrigado pela preferência!" 
       });
-      await notifyStatus(null, mesa_id, 'liberada'); 
+      await notifyStatus(id, mesa_id, 'liberada', txRes.mesaNumResolvido || null, null, null, null, {
+        origem_atualizacao: 'pagamento_parcial_total',
+        valor_fechamento: total,
+        forma_pagamento: forma_pagamento,
+        is_comanda: txRes.isComResolvido ? 1 : 0,
+        is_funcionario: !!txRes.isFuncResolvido,
+        funcionario_nome: txRes.funcNomeResolvido || null,
+        mesa_tipo: txRes.mesaTipoResolvido || null
+      }); 
     } else {
-      await notifyStatus(id, mesa_id, 'itens_atualizados'); 
+      await notifyStatus(id, mesa_id, 'itens_atualizados', null, null, null, null, {
+        origem_atualizacao: 'pagamento_parcial',
+        valor_pago: total,
+        forma_pagamento: forma_pagamento
+      }); 
     }
 
     res.json({ success: true });
@@ -6770,12 +6800,16 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         return { code: 409, error: 'Transição inválida: o pedido já foi finalizado ou cancelado e não pode voltar para um estado ativo.' };
       }
 
+      let valorFechamento = 0;
+      let formaPagamentoFinal = p.forma_pagamento || 'Dinheiro';
+
       if (status === 'entregue') {
         const cxRes = await tx("SELECT id FROM fluxo_caixa WHERE status = 'aberto'", []);
         const cx = cxRes.rows[0];
         if (!cx) return { code: 400, error: 'CAIXA FECHADO' };
 
         if (Array.isArray(pagamentos_detalhados) && pagamentos_detalhados.length > 0) {
+          formaPagamentoFinal = 'Múltiplas';
           for (const pag of pagamentos_detalhados) {
             let forma = (pag && typeof pag === 'object') ? pag.forma_pagamento : pag;
             let valorParte = (pag && typeof pag === 'object') ? pag.valor : (p.total / pagamentos_detalhados.length);
@@ -6786,6 +6820,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
             if (!valorParte || isNaN(valorParte)) valorParte = 0;
             if (valorParte < 0) return { code: 400, error: 'Valor fracionado negativo detectado' };
 
+            valorFechamento += Number(valorParte) || 0;
             const col = getColPagamento(forma);
             await tx(`UPDATE fluxo_caixa SET ${col} = ${col} + ?, total_vendas = total_vendas + ? WHERE id = ?`, [valorParte, valorParte, cx.id]);
             await tx("INSERT INTO pagamentos (pedido_id, valor, forma_pagamento, recebido, troco) VALUES (?, ?, ?, ?, ?)", [id, valorParte, forma, recebido, troco]);
@@ -6793,6 +6828,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         } else {
           const col = getColPagamento(p.forma_pagamento);
           const valorFinal = p.total;
+          valorFechamento = Number(valorFinal) || 0;
           const pDetalhesRes = await tx("SELECT valor_recebido, troco FROM pedidos WHERE id = ?", [id]);
           const pDetalhes = pDetalhesRes.rows[0];
           const rec = pDetalhes ? pDetalhes.valor_recebido : valorFinal;
@@ -6830,7 +6866,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         await tx("UPDATE pedido_itens SET status = 'cancelado' WHERE pedido_id = ?", [id]);
       }
 
-      return { code: 200, prevStatus, temCozinhaPendente, temChurrascoPendente };
+      return { code: 200, prevStatus, temCozinhaPendente, temChurrascoPendente, valorFechamento, formaPagamentoFinal };
     });
 
     if (txResult.error) {
@@ -6841,7 +6877,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
       return res.json({ success: true, already: true });
     }
     const prevStatus = txResult.prevStatus;
-    const pm = (await query("SELECT m.id as mesa_id, p.garcom_id, m.numero, m.is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
+    const pm = (await query("SELECT m.id as mesa_id, m.tipo as mesa_tipo, p.garcom_id, p.balcao_imediato, m.numero, COALESCE(m.is_comanda, p.is_comanda) as is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
     const numRaw = pm ? (pm.numero || 'BALCÃO') : 'BALCÃO';
     const isCom = pm ? (pm.is_comanda ? 1 : 0) : 0;
     const mesaNum = pm ? (pm.garcom_id === 'DELIVERY' ? `DELIVERY #${id}` : formatarNomeMesaOuComanda(numRaw, isCom)) : 'BALCÃO';
@@ -6885,7 +6921,19 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
     }
     
     // Sempre notifica a alteração de status (inclusive cancelado, para o painel admin atualizar a tela)
-    await notifyStatus(id, pm ? pm.mesa_id : null, status, mesaNum);
+    const extraStatusPayload = status === 'entregue'
+      ? {
+          valor_fechamento: txResult.valorFechamento,
+          forma_pagamento: txResult.formaPagamentoFinal,
+          mesa_tipo: pm ? (pm.mesa_tipo || null) : null,
+          balcao_imediato: pm ? (pm.balcao_imediato || 0) : 0,
+          is_comanda: isCom
+        }
+      : {
+          mesa_tipo: pm ? (pm.mesa_tipo || null) : null,
+          is_comanda: isCom
+        };
+    await notifyStatus(id, pm ? pm.mesa_id : null, status, mesaNum, null, null, null, extraStatusPayload);
     
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });

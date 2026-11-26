@@ -87,6 +87,17 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
                       (m.tipo === 'balcao') ||
                       String(m.numero || '').toLowerCase().startsWith('comanda');
 
+        const funcNomePre = isFunc
+          ? (String(m.funcionario_nome || m.numero || '').replace(/^((funcion[aá]rio|func|staff|f-|comanda\s*mesa|comanda\s*balc[aã]o|comanda|mesa|balc[aã]o)\s*:?\s*)+/gi, '').trim() || 'Colaborador')
+          : null;
+        const mesaNumPre = isFunc
+          ? `Funcionário: ${funcNomePre}`
+          : (m.tipo === 'balcao'
+              ? (/^balc/i.test(String(m.numero || '').trim()) ? String(m.numero).trim() : (m.numero ? `Balcão ${m.numero}` : 'Balcão'))
+              : (isCom
+                  ? (/^comanda\b/i.test(String(m.numero || '').trim()) ? String(m.numero).trim() : `Comanda ${m.numero}`)
+                  : m.numero));
+
         if (isCom) {
           await query("DELETE FROM mesas WHERE id = ?", [m.id]);
         } else {
@@ -116,7 +127,12 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
           });
         }
 
-        await notifyStatus(null, m.id, 'liberada'); 
+        await notifyStatus(null, m.id, 'liberada', mesaNumPre, null, null, null, {
+          is_comanda: isCom ? 1 : 0,
+          is_funcionario: !!isFunc,
+          funcionario_nome: funcNomePre,
+          mesa_tipo: m.tipo || null
+        }); 
       } else {
         await query("UPDATE codigos_acesso SET status = 'expirado' WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status = 'ativo'", [paramId]);
       }
