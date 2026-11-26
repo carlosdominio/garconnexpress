@@ -3778,7 +3778,19 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
       // Salva a escolha da taxa para este pedido
       pedidosStatusTaxa[novoPedidoId] = cobrarTaxa;
 
-      const nomeMesa = textoMesaOriginal.replace('Mesa ', '').split(' ')[0] || '';
+      const textoSelectLimpo = String(textoMesaOriginal || '')
+        .replace(/^[\s🪑🍽️🏪🛵💼🚀]+/gu, '')
+        .replace(/\([^)]*\)\s*$/, '')
+        .trim();
+      const rawNomeDestino = (mesaObj && mesaObj.numero) ? String(mesaObj.numero).trim() : textoSelectLimpo;
+      const isComandaMesa = !isBalcao && !isFuncionarioMesa && !isDelivery && (
+        tipoMesaSelecionada === 'comanda' ||
+        (mesaObj && (Number(mesaObj.is_comanda) === 1 || mesaObj.tipo === 'comanda' || /^comanda\b/i.test(mesaObj.numero || ''))) ||
+        /comanda/i.test(textoSelectLimpo)
+      );
+      const nomeLimpoDestino = rawNomeDestino
+        .replace(/^((comanda\s*mesa|comanda\s*balc[aã]o|comanda|mesa|balc[aã]o)\s*:?\s*)+/gi, '')
+        .trim();
 
       // Otimização Balcão Direto: pré-monta os dados do pedido recém-criado em memória para abrir o modal instantaneamente
       let dadosPrecarregadosBalcao = null;
@@ -3839,13 +3851,23 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
         await aprovarFechamento(novoPedidoId, mesaId, 'BALCÃO', dadosPrecarregadosBalcao);
       } else if (isComandaBalcao) {
         window.isFechamentoImediatoBalcao = false;
-        const labelNome = nomeMesa ? ` (${nomeMesa})` : '';
-        mostrarToast(`🚀 Pedido lançado com sucesso no Balcão${labelNome}!`);
+        mostrarToast(nomeLimpoDestino ? `🚀 Pedido lançado com sucesso na Comanda Balcão ${nomeLimpoDestino}!` : "🚀 Pedido lançado com sucesso no Balcão!");
         switchTab('ativos');
         switchSubTab('balcao');
+      } else if (isFuncionarioMesa) {
+        window.isFechamentoImediatoBalcao = false;
+        const nomeFuncToast = funcionarioNomeMesa || nomeLimpoDestino || 'Colaborador';
+        mostrarToast(`💼 Pedido lançado com sucesso para Funcionário: ${nomeFuncToast}!`);
+        switchTab('ativos');
+        switchSubTab('garcom');
+      } else if (isComandaMesa) {
+        window.isFechamentoImediatoBalcao = false;
+        mostrarToast(nomeLimpoDestino ? `🚀 Pedido lançado com sucesso na Comanda ${nomeLimpoDestino}!` : "🚀 Pedido lançado com sucesso na Comanda!");
+        switchTab('ativos');
+        switchSubTab('garcom');
       } else {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast(`🚀 Pedido lançado com sucesso na Mesa ${nomeMesa}!`);
+        mostrarToast(nomeLimpoDestino ? `🚀 Pedido lançado com sucesso na Mesa ${nomeLimpoDestino}!` : "🚀 Pedido lançado com sucesso na Mesa!");
         switchTab('ativos');
         switchSubTab('garcom');
       }
@@ -5922,6 +5944,11 @@ function formatarNomeMesaHistorico(p) {
   let str = String(numRaw).trim();
   if (!str) return `BALCÃO #${p.id}`;
 
+  if (p.mesa_tipo === 'balcao' && !/balc[aã]o|balcao/i.test(str)) {
+    const cleanB = str.replace(/^((comanda\s*mesa|comanda|mesa)\s*:?\s*)+/gi, '').trim();
+    return cleanB ? `COMANDA BALCÃO ${cleanB.toUpperCase()}` : `BALCÃO #${p.id}`;
+  }
+
   const isCom = (p.is_comanda == 1 || p.is_comanda === true || (p.mesa_tipo && p.mesa_tipo.includes('comanda')));
 
   if (/^mesa\b/i.test(str)) {
@@ -6108,9 +6135,10 @@ function renderizarColunaHistorico(tipo, lista, pagina, container) {
     card.style.minHeight = '65px';
     
     const rawMesa = formatarNomeMesaHistorico(p);
+    const isBalcHist = !isFunc && p.garcom_id !== 'DELIVERY' && (isPedidoBalcao(p) || /balc[aã]o|balcao/i.test(rawMesa));
     const mesaIcon = p.garcom_id === 'DELIVERY' 
       ? (isPedidoRetiradaLocal(p) ? '🛍️' : '🚚') 
-      : (isFunc ? '👤' : (rawMesa.includes('BALCÃO') ? '🏪' : '🍽️'));
+      : (isFunc ? '👤' : (isBalcHist ? '🏪' : '🍽️'));
     const mesaNome = `${mesaIcon} ${rawMesa}`;
     const valor = (p.total || 0) + (p.pago_parcial || 0);
     const horaAberturaCard = formatarData(p.abertura_mesa || p.created_at).split(' ')[1] || '--:--';
@@ -6304,8 +6332,12 @@ function abrirModalDetalheHistorico(p) {
   const isFunc = isPedidoFuncionario(p);
   const isCanc = p.status === 'cancelado';
   const mesaLabel = formatarNomeMesaHistorico(p);
+  const isBalcModalHist = !isFunc && p.garcom_id !== 'DELIVERY' && (isPedidoBalcao(p) || /balc[aã]o|balcao/i.test(mesaLabel));
+  const iconModalHist = p.garcom_id === 'DELIVERY'
+    ? (isPedidoRetiradaLocal(p) ? '🛍️ ' : '🚚 ')
+    : (isFunc ? '👤 ' : (isBalcModalHist ? '🏪 ' : '🍽️ '));
   if (header) header.style.background = isCanc ? '#e74c3c' : (isFunc ? '#8e44ad' : '#27ae60');
-  if (titulo) titulo.innerText = `${isFunc ? '👤 ' : ''}${mesaLabel} (#${p.id || '---'})`;
+  if (titulo) titulo.innerText = `${iconModalHist}${mesaLabel} (#${p.id || '---'})`;
   const dataFormatada = p.created_at ? formatarData(p.created_at).split(' ')[0].replace(',', '').trim() : '--/--/----';
   if (info) {
     info.innerHTML = `
@@ -11034,7 +11066,7 @@ async function configurarPusher() {
             return;
           }
           const isComParc = (data.is_comanda == 1 || data.is_comanda === true || /^comanda\b/i.test(nMesa));
-          const isBalcaoParc = !isFunc && (data.mesa_tipo === 'balcao' || /^balc[aã]o\b/i.test(nMesa));
+          const isBalcaoParc = !isFunc && (data.mesa_tipo === 'balcao' || /balc[aã]o|balcao/i.test(nMesa) || /balc[aã]o|balcao/i.test(String(data.mesa_numero || '')));
           const localSemIdParc = formatarNomeLimpoMesaOuComanda(nMesa.replace(/\s*\(#\d+\)\s*$/, '').trim(), isComParc, isFunc ? { is_funcionario: true, funcionario_nome: data.funcionario_nome || nMesa } : null);
           const msgParcFinal = montarDadosNotificacaoFechamento({
             pedidoId: data.pedido_id,
@@ -11213,7 +11245,8 @@ async function configurarPusher() {
         const isBalcaoEvt = !isFunc && !isDeliveryEvt && (
           data.mesa_tipo === 'balcao' ||
           data.balcao_imediato == 1 ||
-          /^balc[aã]o\b/i.test(nMesa) ||
+          /balc[aã]o|balcao/i.test(nMesa) ||
+          /balc[aã]o|balcao/i.test(String(data.mesa_numero || '')) ||
           (pedMemoria && isPedidoBalcao(pedMemoria))
         );
         const localSemId = formatarNomeLimpoMesaOuComanda(nMesa.replace(/\s*\(#\d+\)\s*$/, '').trim(), isComEvt, isFunc ? { is_funcionario: true, funcionario_nome: data.funcionario_nome || nMesa } : null);

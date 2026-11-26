@@ -2765,6 +2765,11 @@ async function sendPushToGarcons(title, body, event = 'geral', dataExtra = {}, t
   }
 }
 
+function formatarNumeroBalcaoComanda(numero) {
+  const cleanBalc = String(numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').trim();
+  return cleanBalc ? `Comanda Balcão ${cleanBalc}` : 'BALCÃO';
+}
+
 function formatarNomeMesaOuComanda(numero, isComanda = 0) {
   if (!numero) return 'BALCÃO';
   const str = String(numero).trim();
@@ -5185,7 +5190,7 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
           COALESCE(p.is_comanda, m.is_comanda) as is_comanda, 
           (CASE WHEN p.is_funcionario IS TRUE OR m.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN TRUE ELSE FALSE END) as is_funcionario,
           COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome,
-          COALESCE(m.tipo, CASE WHEN p.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN 'funcionario' ELSE NULL END) as mesa_tipo,
+          COALESCE(m.tipo, CASE WHEN p.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN 'funcionario' WHEN p.mesa_id IS NULL AND (p.garcom_id IS NULL OR p.garcom_id != 'DELIVERY') THEN 'balcao' WHEN UPPER(COALESCE(p.mesa_numero, '')) LIKE '%BALC%' THEN 'balcao' ELSE NULL END) as mesa_tipo,
           g.nome as garcom_nome 
         FROM pedidos p 
         LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) 
@@ -5206,7 +5211,7 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
           m.is_comanda as is_comanda, 
           (CASE WHEN p.is_funcionario IS TRUE OR m.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN TRUE ELSE FALSE END) as is_funcionario,
           COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome,
-          COALESCE(m.tipo, CASE WHEN p.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN 'funcionario' ELSE NULL END) as mesa_tipo,
+          COALESCE(m.tipo, CASE WHEN p.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN 'funcionario' WHEN p.mesa_id IS NULL AND (p.garcom_id IS NULL OR p.garcom_id != 'DELIVERY') THEN 'balcao' ELSE NULL END) as mesa_tipo,
           g.nome as garcom_nome 
         FROM pedidos p 
         LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) 
@@ -5792,10 +5797,14 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     let mesaNum = 'BALCÃO';
     let isComVal = 0;
     if (mesa_id) { 
-      const rm = await query("SELECT numero, is_comanda FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id]); 
+      const rm = await query("SELECT numero, is_comanda, tipo FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id]); 
       if (rm.rows[0]) {
-        mesaNum = rm.rows[0].numero || 'BALCÃO';
         isComVal = rm.rows[0].is_comanda ? 1 : 0;
+        if (rm.rows[0].tipo === 'balcao') {
+          mesaNum = formatarNumeroBalcaoComanda(rm.rows[0].numero);
+        } else {
+          mesaNum = rm.rows[0].numero || 'BALCÃO';
+        }
       }
     } else if (garcom_id === 'DELIVERY') {
       mesaNum = `DELIVERY #${pedidoId}`;
@@ -6446,12 +6455,17 @@ app.post('/api/pedidos/:id/pagamento-parcial', isAuthenticated, async (req, res)
           const isFuncM = (Number(mInfo.is_funcionario) === 1) || (mInfo.tipo === 'funcionario') || /^(func|staff|f-)/i.test(mInfo.numero || '');
           const rawMNum = mInfo.funcionario_nome || mInfo.numero || '';
           const funcNomeLimpoM = String(rawMNum).replace(/^((funcion[aá]rio|func|staff|f-|comanda\s*mesa|comanda\s*balc[aã]o|comanda|mesa|balc[aã]o)\s*:?\s*)+/gi, '').trim();
-          const finalMesaNumero = isFuncM ? `FUNC: ${funcNomeLimpoM || 'Colaborador'}` : mInfo.numero;
+          const isBalcM = (mInfo.tipo === 'balcao');
+          const finalMesaNumero = isFuncM
+            ? `FUNC: ${funcNomeLimpoM || 'Colaborador'}`
+            : (isBalcM ? formatarNumeroBalcaoComanda(mInfo.numero) : mInfo.numero);
           const valFuncParam = isPostgres ? (isFuncM ? true : false) : (isFuncM ? 1 : 0);
           isComResolvido = (Number(mInfo.is_comanda) === 1 || mInfo.tipo === 'comanda' || mInfo.tipo === 'balcao') ? 1 : 0;
           isFuncResolvido = isFuncM;
           funcNomeResolvido = isFuncM ? (funcNomeLimpoM || 'Colaborador') : null;
-          mesaNumResolvido = isFuncM ? `Funcionário: ${funcNomeResolvido}` : formatarNomeMesaOuComanda(mInfo.numero, isComResolvido);
+          mesaNumResolvido = isFuncM
+            ? `Funcionário: ${funcNomeResolvido}`
+            : (isBalcM ? formatarNumeroBalcaoComanda(mInfo.numero) : formatarNomeMesaOuComanda(mInfo.numero, isComResolvido));
           await tx("UPDATE pedidos SET mesa_numero = ?, is_comanda = ?, is_funcionario = COALESCE(is_funcionario, ?), funcionario_nome = COALESCE(funcionario_nome, ?) WHERE id = ?", [finalMesaNumero, mInfo.is_comanda ? 1 : 0, valFuncParam, isFuncM ? (funcNomeLimpoM || null) : null, id]).catch(() => {});
           if (Number(mInfo.is_comanda) === 1) {
             await tx("DELETE FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id]).catch(() => {});
@@ -6877,10 +6891,15 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
       return res.json({ success: true, already: true });
     }
     const prevStatus = txResult.prevStatus;
-    const pm = (await query("SELECT m.id as mesa_id, m.tipo as mesa_tipo, p.garcom_id, p.balcao_imediato, m.numero, COALESCE(m.is_comanda, p.is_comanda) as is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
+    const pm = (await query("SELECT COALESCE(m.id, p.mesa_id) as mesa_id, m.tipo as mesa_tipo, p.garcom_id, p.balcao_imediato, COALESCE(m.numero, p.mesa_numero) as numero, COALESCE(m.is_comanda, p.is_comanda) as is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
     const numRaw = pm ? (pm.numero || 'BALCÃO') : 'BALCÃO';
     const isCom = pm ? (pm.is_comanda ? 1 : 0) : 0;
-    const mesaNum = pm ? (pm.garcom_id === 'DELIVERY' ? `DELIVERY #${id}` : formatarNomeMesaOuComanda(numRaw, isCom)) : 'BALCÃO';
+    const isBalcPm = pm && (pm.mesa_tipo === 'balcao' || /balc[aã]o|balcao/i.test(String(pm.numero || '')));
+    const mesaNum = pm
+      ? (pm.garcom_id === 'DELIVERY'
+          ? `DELIVERY #${id}`
+          : (isBalcPm ? formatarNumeroBalcaoComanda(numRaw) : formatarNomeMesaOuComanda(numRaw, isCom)))
+      : 'BALCÃO';
     const localStr = mesaNum;
 
     // Se o status for cancelado ou entregue, libera a mesa e o código, e deleta a mesa se estiver vazia
