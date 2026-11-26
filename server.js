@@ -6891,10 +6891,17 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
       return res.json({ success: true, already: true });
     }
     const prevStatus = txResult.prevStatus;
-    const pm = (await query("SELECT COALESCE(m.id, p.mesa_id) as mesa_id, m.tipo as mesa_tipo, p.garcom_id, p.balcao_imediato, COALESCE(m.numero, p.mesa_numero) as numero, COALESCE(m.is_comanda, p.is_comanda) as is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
+    const pmRow = (await query("SELECT m.id as m_mesa_id, p.mesa_id as p_mesa_id, m.tipo as mesa_tipo, p.garcom_id, p.balcao_imediato, m.numero as m_numero, p.mesa_numero as p_mesa_numero, m.is_comanda as m_is_comanda, p.is_comanda as p_is_comanda, p.is_funcionario as p_is_func, m.is_funcionario as m_is_func FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
+    const pm = pmRow ? {
+      ...pmRow,
+      mesa_id: (pmRow.m_mesa_id !== null && pmRow.m_mesa_id !== undefined) ? pmRow.m_mesa_id : pmRow.p_mesa_id,
+      numero: pmRow.m_numero || pmRow.p_mesa_numero || null,
+      is_comanda: (pmRow.m_is_comanda == 1 || pmRow.m_is_comanda === true || pmRow.p_is_comanda == 1 || pmRow.p_is_comanda === true) ? 1 : 0,
+      is_func: !!(pmRow.p_is_func || pmRow.m_is_func)
+    } : null;
     const numRaw = pm ? (pm.numero || 'BALCÃO') : 'BALCÃO';
-    const isCom = pm ? (pm.is_comanda ? 1 : 0) : 0;
-    const isBalcPm = pm && (pm.mesa_tipo === 'balcao' || /balc[aã]o|balcao/i.test(String(pm.numero || '')));
+    const isCom = pm ? pm.is_comanda : 0;
+    const isBalcPm = pm && !pm.is_func && pm.garcom_id !== 'DELIVERY' && (pm.mesa_tipo === 'balcao' || /balc[aã]o|balcao/i.test(String(pm.numero || '')));
     const mesaNum = pm
       ? (pm.garcom_id === 'DELIVERY'
           ? `DELIVERY #${id}`
@@ -6907,8 +6914,8 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         const checkAtivos = await query("SELECT id FROM pedidos WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_id AS TEXT) = CAST(? AS TEXT)) AND status NOT IN ('entregue', 'cancelado', 'rascunho') AND id != ?", [pm.mesa_id, pm.numero, id]);
         if (checkAtivos.rows.length === 0) {
             await query("UPDATE pedidos SET mesa_numero = ?, is_comanda = ? WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_id AS TEXT) = CAST(? AS TEXT))", [mesaNum, isCom, pm.mesa_id, pm.numero]).catch(() => {});
-            await query("DELETE FROM mesas WHERE (id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)) AND COALESCE(is_comanda, 0) = 1", [pm.mesa_id, pm.numero]);
-            await query("UPDATE mesas SET status = 'livre' WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [pm.mesa_id, pm.numero]);
+            await query("DELETE FROM mesas WHERE (CAST(id AS TEXT) = CAST(? AS TEXT) OR CAST(numero AS TEXT) = CAST(? AS TEXT)) AND COALESCE(is_comanda, 0) = 1", [pm.mesa_id, pm.numero]);
+            await query("UPDATE mesas SET status = 'livre' WHERE CAST(id AS TEXT) = CAST(? AS TEXT) OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [pm.mesa_id, pm.numero]);
         }
         await query("UPDATE codigos_acesso SET status = 'expirado' WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_id AS TEXT) = CAST(? AS TEXT)) AND status = 'ativo'", [pm.mesa_id, pm.numero]);
 
