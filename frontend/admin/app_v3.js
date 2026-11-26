@@ -10578,6 +10578,114 @@ function initNativeSSEAdmin() {
   }
 }
 
+function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
+  if (!numero && !pObj) return 'Balcão';
+  if (pObj && typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(pObj)) {
+    const fn = extrairNomeLimpoFuncionario(pObj);
+    return `Funcionário: ${fn}`;
+  }
+  let str = String(numero || '').trim();
+  if (!str || str === 'X') return 'Balcão';
+  if (/^((funcion[aá]rio|func|staff|f-)\s*:?\s*)/i.test(str)) {
+    const fn = extrairNomeLimpoFuncionario(str);
+    return `Funcionário: ${fn}`;
+  }
+  const isCom = (isComanda == 1 || isComanda === true);
+  if (/^mesa\b/i.test(str)) {
+    if (isCom) str = str.replace(/^mesa\b/i, 'Comanda');
+    return str;
+  }
+  if (/^(comanda|delivery|balcão|balcao)\b/i.test(str)) {
+    return str;
+  }
+  const isNum = /^\d+$/.test(str);
+  if (isNum) {
+    return isCom ? `Comanda ${str}` : `Mesa ${str}`;
+  }
+  return str;
+}
+
+window._ultimosFechamentosNoSino = window._ultimosFechamentosNoSino || new Set();
+window._ultimasMesasFechadasNoSino = window._ultimasMesasFechadasNoSino || new Set();
+
+function marcarFechamentoNotificadoNoSino(pedidoId, mesaId) {
+  if (pedidoId !== null && pedidoId !== undefined && pedidoId !== '') {
+    const kPed = String(pedidoId);
+    window._ultimosFechamentosNoSino.add(kPed);
+    setTimeout(() => window._ultimosFechamentosNoSino.delete(kPed), 12000);
+  }
+  if (mesaId !== null && mesaId !== undefined && mesaId !== '') {
+    const kMesa = String(mesaId);
+    window._ultimasMesasFechadasNoSino.add(kMesa);
+    setTimeout(() => window._ultimasMesasFechadasNoSino.delete(kMesa), 12000);
+  }
+}
+
+function formatarValorNotificacaoBR(valor) {
+  const num = Number(valor || 0);
+  return isNaN(num) ? '0,00' : num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function formatarNomeLimpoMesaOuComanda(numero, isComanda, pObj) {
+  let nome = formatarNomeMesaNotificacao(numero, isComanda, pObj);
+  return String(nome)
+    .replace(/^mesa\s+/i, 'Mesa ')
+    .replace(/^comanda\s+/i, 'Comanda ')
+    .replace(/^balc[aã]o\b/i, 'Balcão');
+}
+
+function montarDadosNotificacaoFechamento({ pedidoId, localNome, valor, formaPagamento, isDelivery, isRetirada, isBalcao, isComanda, isFuncionario }) {
+  const temValor = valor !== null && valor !== undefined && !isNaN(Number(valor));
+  const valorFmt = formatarValorNotificacaoBR(valor);
+  const formaStr = formaPagamento && !String(formaPagamento).toLowerCase().includes('diária') ? ` (${formaPagamento})` : '';
+  const resumoFinanceiro = temValor ? ` • R$ ${valorFmt}${formaStr}` : (formaPagamento ? ` (${formaPagamento})` : '');
+  const idStr = pedidoId ? ` (#${pedidoId})` : '';
+
+  if (isFuncionario) {
+    const fn = extrairNomeLimpoFuncionario(localNome);
+    const resumoFunc = temValor ? ` • R$ ${valorFmt}` : '';
+    const descFunc = `Funcionário: ${fn}${idStr}${temValor ? ` • Consumo: R$ ${valorFmt}` : ''}`;
+    return {
+      toastMsg: `💼 Acerto: Funcionário: ${fn}${resumoFunc}`,
+      sinoTitulo: '💼 ACERTO CONCLUÍDO',
+      sinoDesc: descFunc,
+      sinoIcone: '💼',
+      tipoToast: 'success'
+    };
+  }
+  if (isDelivery) {
+    const labelDel = isRetirada ? 'Retirada' : 'Delivery';
+    const iconeDel = isRetirada ? '🛍️' : '🛵';
+    return {
+      toastMsg: `${iconeDel} ${labelDel} #${pedidoId} concluíd${isRetirada ? 'a' : 'o'}${resumoFinanceiro}`,
+      sinoTitulo: isRetirada ? '🛍️ RETIRADA CONCLUÍDA' : '🛵 DELIVERY CONCLUÍDO',
+      sinoDesc: `${isRetirada ? 'Retirada' : 'DELIVERY'} #${pedidoId}${resumoFinanceiro}`,
+      sinoIcone: iconeDel,
+      tipoToast: 'success'
+    };
+  }
+  if (isBalcao) {
+    const baseBalcao = /^balc[aã]o\s*$/i.test(localNome || '') ? 'Balcão' : (localNome || 'Balcão');
+    const labelBalcaoToast = baseBalcao === 'Balcão' && pedidoId ? `Balcão #${pedidoId}` : baseBalcao;
+    return {
+      toastMsg: `🏪 ${labelBalcaoToast} fechado${resumoFinanceiro}`,
+      sinoTitulo: '🏪 BALCÃO FINALIZADO',
+      sinoDesc: `${baseBalcao}${idStr}${resumoFinanceiro}`,
+      sinoIcone: '🏪',
+      tipoToast: 'success'
+    };
+  }
+
+  const tituloFechada = isComanda ? '✅ COMANDA FECHADA' : '✅ MESA FECHADA';
+  return {
+    toastMsg: `✅ ${localNome} fechada e liberada${resumoFinanceiro}`,
+    sinoTitulo: tituloFechada,
+    sinoDesc: `${localNome}${idStr}${resumoFinanceiro}`,
+    sinoIcone: '✅',
+    tipoToast: 'success'
+  };
+}
+
 async function configurarPusher() {
   if (pusherInstancia) return;
 
@@ -10699,114 +10807,6 @@ async function configurarPusher() {
         if (abaAtiva === 'lancar') carregarMesasLancar();
       });
     });
-
-function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
-  if (!numero && !pObj) return 'Balcão';
-  if (pObj && typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(pObj)) {
-    const fn = extrairNomeLimpoFuncionario(pObj);
-    return `Funcionário: ${fn}`;
-  }
-  let str = String(numero || '').trim();
-  if (!str || str === 'X') return 'Balcão';
-  if (/^((funcion[aá]rio|func|staff|f-)\s*:?\s*)/i.test(str)) {
-    const fn = extrairNomeLimpoFuncionario(str);
-    return `Funcionário: ${fn}`;
-  }
-  const isCom = (isComanda == 1 || isComanda === true);
-  if (/^mesa\b/i.test(str)) {
-    if (isCom) str = str.replace(/^mesa\b/i, 'Comanda');
-    return str;
-  }
-  if (/^(comanda|delivery|balcão|balcao)\b/i.test(str)) {
-    return str;
-  }
-  const isNum = /^\d+$/.test(str);
-  if (isNum) {
-    return isCom ? `Comanda ${str}` : `Mesa ${str}`;
-  }
-  return str;
-}
-
-window._ultimosFechamentosNoSino = window._ultimosFechamentosNoSino || new Set();
-window._ultimasMesasFechadasNoSino = window._ultimasMesasFechadasNoSino || new Set();
-
-function marcarFechamentoNotificadoNoSino(pedidoId, mesaId) {
-  if (pedidoId !== null && pedidoId !== undefined && pedidoId !== '') {
-    const kPed = String(pedidoId);
-    window._ultimosFechamentosNoSino.add(kPed);
-    setTimeout(() => window._ultimosFechamentosNoSino.delete(kPed), 12000);
-  }
-  if (mesaId !== null && mesaId !== undefined && mesaId !== '') {
-    const kMesa = String(mesaId);
-    window._ultimasMesasFechadasNoSino.add(kMesa);
-    setTimeout(() => window._ultimasMesasFechadasNoSino.delete(kMesa), 12000);
-  }
-}
-
-function formatarValorNotificacaoBR(valor) {
-  const num = Number(valor || 0);
-  return isNaN(num) ? '0,00' : num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-function formatarNomeLimpoMesaOuComanda(numero, isComanda, pObj) {
-  let nome = formatarNomeMesaNotificacao(numero, isComanda, pObj);
-  return String(nome)
-    .replace(/^mesa\s+/i, 'Mesa ')
-    .replace(/^comanda\s+/i, 'Comanda ')
-    .replace(/^balc[aã]o\b/i, 'Balcão');
-}
-
-function montarDadosNotificacaoFechamento({ pedidoId, localNome, valor, formaPagamento, isDelivery, isRetirada, isBalcao, isComanda, isFuncionario }) {
-  const temValor = valor !== null && valor !== undefined && !isNaN(Number(valor));
-  const valorFmt = formatarValorNotificacaoBR(valor);
-  const formaStr = formaPagamento && !String(formaPagamento).toLowerCase().includes('diária') ? ` (${formaPagamento})` : '';
-  const resumoFinanceiro = temValor ? ` • R$ ${valorFmt}${formaStr}` : (formaPagamento ? ` (${formaPagamento})` : '');
-  const idStr = pedidoId ? ` (#${pedidoId})` : '';
-
-  if (isFuncionario) {
-    const fn = extrairNomeLimpoFuncionario(localNome);
-    const resumoFunc = temValor ? ` • R$ ${valorFmt}` : '';
-    const descFunc = `Funcionário: ${fn}${idStr}${temValor ? ` • Consumo: R$ ${valorFmt}` : ''}`;
-    return {
-      toastMsg: `💼 Acerto: Funcionário: ${fn}${resumoFunc}`,
-      sinoTitulo: '💼 ACERTO CONCLUÍDO',
-      sinoDesc: descFunc,
-      sinoIcone: '💼',
-      tipoToast: 'success'
-    };
-  }
-  if (isDelivery) {
-    const labelDel = isRetirada ? 'Retirada' : 'Delivery';
-    const iconeDel = isRetirada ? '🛍️' : '🛵';
-    return {
-      toastMsg: `${iconeDel} ${labelDel} #${pedidoId} concluíd${isRetirada ? 'a' : 'o'}${resumoFinanceiro}`,
-      sinoTitulo: isRetirada ? '🛍️ RETIRADA CONCLUÍDA' : '🛵 DELIVERY CONCLUÍDO',
-      sinoDesc: `${isRetirada ? 'Retirada' : 'DELIVERY'} #${pedidoId}${resumoFinanceiro}`,
-      sinoIcone: iconeDel,
-      tipoToast: 'success'
-    };
-  }
-  if (isBalcao) {
-    const baseBalcao = /^balc[aã]o\s*$/i.test(localNome || '') ? 'Balcão' : (localNome || 'Balcão');
-    const labelBalcaoToast = baseBalcao === 'Balcão' && pedidoId ? `Balcão #${pedidoId}` : baseBalcao;
-    return {
-      toastMsg: `🏪 ${labelBalcaoToast} fechado${resumoFinanceiro}`,
-      sinoTitulo: '🏪 BALCÃO FINALIZADO',
-      sinoDesc: `${baseBalcao}${idStr}${resumoFinanceiro}`,
-      sinoIcone: '🏪',
-      tipoToast: 'success'
-    };
-  }
-
-  const tituloFechada = isComanda ? '✅ COMANDA FECHADA' : '✅ MESA FECHADA';
-  return {
-    toastMsg: `✅ ${localNome} fechada e liberada${resumoFinanceiro}`,
-    sinoTitulo: tituloFechada,
-    sinoDesc: `${localNome}${idStr}${resumoFinanceiro}`,
-    sinoIcone: '✅',
-    tipoToast: 'success'
-  };
-}
 
     // EVENTO: NOVO PEDIDO
     channel.bind('novo-pedido', (data) => {
