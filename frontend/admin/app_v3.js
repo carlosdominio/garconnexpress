@@ -10930,12 +10930,12 @@ function montarDadosNotificacaoFechamento({ pedidoId, localNome, valor, formaPag
     };
   }
 
-  const tituloFechada = isComanda ? '✅ COMANDA FECHADA' : '✅ MESA FECHADA';
+  const tituloFechada = isComanda ? '🍽️ COMANDA FECHADA' : '🍽️ MESA FECHADA';
   return {
-    toastMsg: `✅ ${localNome} fechada e liberada${resumoFinanceiro}`,
+    toastMsg: `🍽️ ${localNome} fechada e liberada${resumoFinanceiro}`,
     sinoTitulo: tituloFechada,
     sinoDesc: `${localNome}${idStr} liberada${resumoFinanceiro}`,
-    sinoIcone: '✅',
+    sinoIcone: '🍽️',
     tipoToast: 'success'
   };
 }
