@@ -3047,12 +3047,14 @@ async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null
     } else if (status === 'pronto') {
       adminMsg = `✅ *PEDIDO PRONTO*\n📍 Local: ${mesaNum}\n🆔 Pedido: #${pedidoId}\n🔔 O pedido está pronto para ser servido/entregue.`;
     } else if (status === 'servido') {
-      const isDeliv = mesaNum && mesaNum.toString().toUpperCase().startsWith('DELIVERY');
-      const isBalcao = !isDeliv && (!finalMesaId || mesaNum === 'BALCÃO' || mesaNum.toString().toUpperCase().includes('BALCÃO') || mesaNum.toString().toUpperCase().includes('BALCAO'));
-      if (isDeliv) {
+      const isDeliv = garcomId === 'DELIVERY' || (mesaNum && mesaNum.toString().toUpperCase().startsWith('DELIVERY'));
+      const isBalcao = !isDeliv && !isFuncionarioFlag && (mesaTipoFlag === 'balcao' || !finalMesaId || mesaNum === 'BALCÃO' || mesaNum.toString().toUpperCase().includes('BALCÃO') || mesaNum.toString().toUpperCase().includes('BALCAO'));
+      if (isFuncionarioFlag) {
+        adminMsg = `💼 *CONSUMO ENTREGUE*\n📍 Local: ${mesaNum}\n🆔 Pedido: #${pedidoId}\n✓ O consumo foi entregue ao colaborador.`;
+      } else if (isDeliv) {
         adminMsg = `🛵 *SAIU PARA ENTREGA*\n📍 Local: ${mesaNum}\n🆔 Pedido: #${pedidoId}\n📦 O motoboy saiu para a entrega.`;
       } else if (isBalcao) {
-        adminMsg = `🍽️ *PEDIDO ENTREGUE NO BALCÃO*\n📍 Local: BALCÃO\n🆔 Pedido: #${pedidoId}\n✓ O pedido foi entregue ao cliente no balcão.`;
+        adminMsg = `🏪 *PEDIDO ENTREGUE NO BALCÃO*\n📍 Local: ${mesaNum}\n🆔 Pedido: #${pedidoId}\n✓ O pedido foi entregue ao cliente no balcão.`;
       } else {
         adminMsg = `🍽️ *PEDIDO SERVIDO*\n📍 Local: ${mesaNum}\n🆔 Pedido: #${pedidoId}\n✓ O pedido foi entregue à mesa.`;
       }
@@ -5966,11 +5968,19 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     let mesaNum = 'BALCÃO';
     let isComVal = 0;
     let mesaTipoVal = null;
+    let isFuncVal = Boolean(req.body && (req.body.is_funcionario === 1 || req.body.is_funcionario === true || req.body.is_funcionario === '1' || req.body.tipo === 'funcionario'));
+    let funcNomeVal = (req.body && req.body.funcionario_nome) ? String(req.body.funcionario_nome).trim() : null;
     if (mesa_id) { 
-      const rm = await query("SELECT numero, is_comanda, tipo FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id]); 
+      const rm = await query("SELECT numero, is_comanda, tipo, is_funcionario, funcionario_nome FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id]); 
       if (rm.rows[0]) {
         isComVal = rm.rows[0].is_comanda ? 1 : 0;
         mesaTipoVal = rm.rows[0].tipo || null;
+        if (rm.rows[0].is_funcionario || mesaTipoVal === 'funcionario' || /^(func|staff|f-)/i.test(rm.rows[0].numero || '')) {
+          isFuncVal = true;
+          if (!funcNomeVal) {
+            funcNomeVal = String(rm.rows[0].funcionario_nome || rm.rows[0].numero || '').replace(/^((funcion[aá]rio|func|staff|f-|comanda\s*mesa|comanda\s*balc[aã]o|comanda|mesa|balc[aã]o)\s*:?\s*)+/gi, '').trim() || 'Colaborador';
+          }
+        }
         if (mesaTipoVal === 'balcao') {
           mesaNum = formatarNumeroBalcaoComanda(rm.rows[0].numero);
         } else {
@@ -6006,9 +6016,11 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     });
     const itensNomes = itensCompletos.map(i => `${i.qtd}x ${i.nome}`);
     const mesaNumStr = String(mesaNum || 'BALCÃO');
-    const isDeliv = mesaNumStr.toUpperCase().startsWith('DELIVERY');
-    const isBalcao = !isDeliv && (!mesa_id || mesaNumStr === 'BALCÃO' || mesaNumStr.toUpperCase().includes('BALCÃO') || mesaNumStr.toUpperCase().includes('BALCAO') || mesaTipoVal === 'balcao');
-    const localLabel = isDeliv ? mesaNumStr : (isBalcao ? (mesaNumStr.toUpperCase().includes('COMANDA') ? mesaNumStr : 'BALCÃO') : (mesaNumStr.startsWith('Mesa ') || mesaNumStr.startsWith('Comanda ') ? mesaNumStr : `Mesa ${mesaNumStr}`));
+    const isDeliv = garcom_id === 'DELIVERY' || mesaNumStr.toUpperCase().startsWith('DELIVERY');
+    const isBalcao = !isDeliv && !isFuncVal && (!mesa_id || mesaNumStr === 'BALCÃO' || mesaNumStr.toUpperCase().includes('BALCÃO') || mesaNumStr.toUpperCase().includes('BALCAO') || mesaTipoVal === 'balcao');
+    const localLabel = isFuncVal
+      ? `Funcionário: ${funcNomeVal || 'Colaborador'}`
+      : (isDeliv ? mesaNumStr : (isBalcao ? (mesaNumStr.toUpperCase().includes('BALC') ? mesaNumStr : `Balcão ${mesaNumStr}`) : (mesaNumStr.startsWith('Mesa ') || mesaNumStr.startsWith('Comanda ') ? mesaNumStr : `Mesa ${mesaNumStr}`)));
     const msgWpp = `🚀 *NOVO PEDIDO #${pedidoId}*\n📍 Local: ${localLabel}\n📝 Itens:\n${itensNomes.join('\n')}\n💰 Total: R$ ${total.toFixed(2)}`;
     // 2. Verifica se o pedido tem itens para a cozinha ou churrasqueiro
     const temItemCozinha = await checkTemItemCozinha(menuIds);
@@ -6029,7 +6041,9 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
         itens: itensCompletos,
         mesa_tipo: mesaTipoVal,
         is_comanda: isComVal,
-        pedido: { id: pedidoId, mesa_id, mesa_numero: mesaNumStr, mesa_tipo: mesaTipoVal, is_comanda: isComVal, status: 'recebido', garcom_id: garcom_id }
+        is_funcionario: isFuncVal ? 1 : 0,
+        funcionario_nome: funcNomeVal,
+        pedido: { id: pedidoId, mesa_id, mesa_numero: mesaNumStr, mesa_tipo: mesaTipoVal, is_comanda: isComVal, is_funcionario: isFuncVal ? 1 : 0, funcionario_nome: funcNomeVal, observacao: observacao || '', status: 'recebido', garcom_id: garcom_id }
       })
     ]);
     // WhatsApp (não-bloqueante: remove await para responder instantaneamente ao cliente)

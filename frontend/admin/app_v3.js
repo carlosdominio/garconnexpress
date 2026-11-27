@@ -10702,21 +10702,28 @@ function pararPiscarTitulo() {
   document.title = obterTituloNotificacaoAdmin(naoLidas);
 }
 function solicitarPermissaoNotificacao() { if ("Notification" in window) Notification.requestPermission(); }
-function exibirNotificacaoNativa(tit, msg, tagId = 'geral') { 
+function exibirNotificacaoNativa(tit, msg, tagId = 'geral', customIcone = null) { 
   const somWindows = localStorage.getItem('admin_som_windows') === 'true';
   
-  let icone = '🔔';
-  if (tit.includes('CHAMADO')) icone = '🛎️';
-  else if (tit.includes('CONTA')) icone = '💰';
-  else if (tit.includes('DELIVERY')) icone = tit.includes('DESATIVADO') ? '🛑' : '🛵';
-  else if (tit.includes('ENTREGUE')) icone = '✅';
-  else if (tit.includes('SUBSTITU')) icone = '🔄';
-  else if (tit.includes('REMOVID')) icone = '🗑️';
-  else if (tit.includes('ATUALIZADO')) icone = '✏️';
-  else if (tit.includes('ADICIONADO')) icone = '➕';
-  else if (tit.includes('PEDIDO')) icone = '🚀';
-  else if (tit.includes('PRONTO')) icone = '🍳';
-  else if (tit.includes('ESTOQUE')) icone = '⚠️';
+  let icone = customIcone;
+  if (!icone) {
+    const titStr = String(tit || '').trim();
+    const emojiMatch = titStr.match(/^(🛎️|💰|🛵|🛍️|🏪|🍽️|💼|🚀|📦|🔓|✅|❌|🔄|🗑️|✏️|➕|🍳|🍢|⚠️|🛑|🏷️|💳|🔀|👥|🔒|👤)/);
+    if (emojiMatch) {
+      icone = emojiMatch[1];
+    } else if (titStr.includes('CHAMADO')) icone = '🛎️';
+    else if (titStr.includes('CONTA')) icone = '💰';
+    else if (titStr.includes('DELIVERY')) icone = titStr.includes('DESATIVADO') ? '🛑' : '🛵';
+    else if (titStr.includes('ENTREGUE')) icone = '✅';
+    else if (titStr.includes('SUBSTITU')) icone = '🔄';
+    else if (titStr.includes('REMOVID')) icone = '🗑️';
+    else if (titStr.includes('ATUALIZADO')) icone = '✏️';
+    else if (titStr.includes('ADICIONADO')) icone = '➕';
+    else if (titStr.includes('PEDIDO')) icone = '🚀';
+    else if (titStr.includes('PRONTO')) icone = '🍳';
+    else if (titStr.includes('ESTOQUE')) icone = '⚠️';
+    else icone = '🔔';
+  }
   adicionarNotificacao(tit, msg, icone);
 
   // Evita duplicar notificações enviando para o WhatsApp do Admin apenas o que o backend não envia de forma nativa.
@@ -10933,6 +10940,161 @@ function montarDadosNotificacaoFechamento({ pedidoId, localNome, valor, formaPag
   };
 }
 
+function obterCategoriaNotificacaoPedido(entityOrData, labelFallback = '') {
+  const obj = entityOrData || {};
+  const labelStr = String(labelFallback || obj.mesa_numero || obj.numero || '').trim();
+  const isFunc = Boolean(
+    obj.is_funcionario == 1 ||
+    obj.is_funcionario === true ||
+    obj.tipo === 'funcionario' ||
+    obj.mesa_tipo === 'funcionario' ||
+    (typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(obj)) ||
+    /^(funcion[aá]rio:|func|staff|f-)/i.test(labelStr)
+  );
+  if (isFunc) {
+    return { categoria: 'funcionario', icone: '💼', isFuncionario: true, isDelivery: false, isRetirada: false, isBalcao: false };
+  }
+
+  const isDelivery = Boolean(
+    obj.garcom_id === 'DELIVERY' ||
+    /\b(delivery|retirada)\b/i.test(labelStr)
+  );
+  if (isDelivery) {
+    const isRetirada = Boolean(
+      (typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal(obj)) ||
+      /\bretirad/i.test(labelStr) ||
+      obj.tipo_entrega === 'retirada' ||
+      obj.is_retirada
+    );
+    return {
+      categoria: isRetirada ? 'retirada' : 'delivery',
+      icone: isRetirada ? '🛍️' : '🛵',
+      isFuncionario: false,
+      isDelivery: true,
+      isRetirada,
+      isBalcao: false
+    };
+  }
+
+  const temCamposMesa = Boolean(
+    obj.mesa_id !== undefined ||
+    obj.id !== undefined ||
+    obj.mesa_numero !== undefined ||
+    obj.numero !== undefined ||
+    obj.mesa_tipo ||
+    obj.tipo ||
+    obj.balcao_imediato !== undefined
+  );
+  const isBalcao = Boolean(
+    obj.mesa_tipo === 'balcao' ||
+    obj.tipo === 'balcao' ||
+    obj.balcao_imediato == 1 ||
+    (temCamposMesa && typeof isPedidoBalcao === 'function' && isPedidoBalcao(obj)) ||
+    /\bbalc[aã]o\b|\bbalcao\b/i.test(labelStr)
+  );
+  if (isBalcao) {
+    return { categoria: 'balcao', icone: '🏪', isFuncionario: false, isDelivery: false, isRetirada: false, isBalcao: true };
+  }
+
+  return { categoria: 'mesa', icone: '🍽️', isFuncionario: false, isDelivery: false, isRetirada: false, isBalcao: false };
+}
+window.obterCategoriaNotificacaoPedido = obterCategoriaNotificacaoPedido;
+
+function montarDadosNotificacaoNovoPedido(data, p, nomeExibicao) {
+  const merged = Object.assign({}, data || {}, p || {});
+  if (!merged.mesa_tipo && data && data.mesa_tipo) merged.mesa_tipo = data.mesa_tipo;
+  if (!merged.observacao && data && data.observacao) merged.observacao = data.observacao;
+  const cat = obterCategoriaNotificacaoPedido(merged, nomeExibicao);
+
+  if (cat.isFuncionario) {
+    return {
+      sinoTitulo: '💼 CONSUMO DE FUNCIONÁRIO',
+      sinoDesc: `${nomeExibicao} acabou de lançar um consumo.`,
+      sinoIcone: '💼',
+      toastMsg: `💼 Consumo: ${nomeExibicao}`
+    };
+  }
+  if (cat.isRetirada) {
+    return {
+      sinoTitulo: '🛍️ NOVO PEDIDO',
+      sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+      sinoIcone: '🛍️',
+      toastMsg: `🛍️ Nova Retirada: ${nomeExibicao}`
+    };
+  }
+  if (cat.isDelivery) {
+    return {
+      sinoTitulo: '🛵 NOVO PEDIDO',
+      sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+      sinoIcone: '🛵',
+      toastMsg: `🛵 Novo Delivery: ${nomeExibicao}`
+    };
+  }
+  if (cat.isBalcao) {
+    return {
+      sinoTitulo: '🏪 NOVO PEDIDO',
+      sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+      sinoIcone: '🏪',
+      toastMsg: `🏪 Novo Pedido: ${nomeExibicao}`
+    };
+  }
+  return {
+    sinoTitulo: '🍽️ NOVO PEDIDO',
+    sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+    sinoIcone: '🍽️',
+    toastMsg: `🍽️ Novo Pedido: ${nomeExibicao}`
+  };
+}
+window.montarDadosNotificacaoNovoPedido = montarDadosNotificacaoNovoPedido;
+
+function montarDadosNotificacaoServido(data, nMesa, pedMemoria) {
+  const merged = Object.assign({}, pedMemoria || {}, data || {});
+  if (!merged.mesa_tipo && pedMemoria && pedMemoria.mesa_tipo) merged.mesa_tipo = pedMemoria.mesa_tipo;
+  if (!merged.observacao && pedMemoria && pedMemoria.observacao) merged.observacao = pedMemoria.observacao;
+  if (!merged.garcom_id && pedMemoria && pedMemoria.garcom_id) merged.garcom_id = pedMemoria.garcom_id;
+  const cat = obterCategoriaNotificacaoPedido(merged, nMesa);
+
+  if (cat.isFuncionario) {
+    return {
+      titulo: '💼 Consumo Entregue',
+      desc: `${nMesa} foi entregue ao colaborador!`,
+      icone: '💼',
+      toast: `💼 Entregue: ${nMesa}`
+    };
+  }
+  if (cat.isRetirada) {
+    return {
+      titulo: '🛍️ Pronto para Retirada',
+      desc: `${nMesa} está pronto para retirada no balcão!`,
+      icone: '🛍️',
+      toast: `🛍️ Pronto para Retirada: ${nMesa}`
+    };
+  }
+  if (cat.isDelivery) {
+    return {
+      titulo: '🛵 Saiu para Entrega',
+      desc: `${nMesa} está a caminho do cliente!`,
+      icone: '🛵',
+      toast: `🛵 Saiu para Entrega: ${nMesa}`
+    };
+  }
+  if (cat.isBalcao) {
+    return {
+      titulo: '🏪 Pedido Servido',
+      desc: `${nMesa} foi entregue no balcão!`,
+      icone: '🏪',
+      toast: `🏪 Servido: ${nMesa}`
+    };
+  }
+  return {
+    titulo: '🍽️ Pedido Servido',
+    desc: `${nMesa} foi entregue na mesa!`,
+    icone: '🍽️',
+    toast: `🍽️ Servido: ${nMesa}`
+  };
+}
+window.montarDadosNotificacaoServido = montarDadosNotificacaoServido;
+
 async function configurarPusher() {
   if (pusherInstancia) return;
 
@@ -11012,10 +11174,11 @@ async function configurarPusher() {
       iniciarPiscarTitulo();
 
       const mesaNum = data.mesa_numero;
-      const msg = data.mensagem || `A Mesa ${mesaNum} está solicitando atendimento agora!`;
+      const nomeChamado = formatarNomeMesaNotificacao(mesaNum, data.is_comanda, data);
+      const msg = data.mensagem || `${nomeChamado} está solicitando atendimento agora!`;
       
-      exibirNotificacaoNativa('🛎️ CHAMADO DE CLIENTE', msg, `chamado-${data.mesa_id}`);
-      mostrarToast(`🛎️ CHAMADO: Mesa ${mesaNum}`, 'erro'); // Usa cor de destaque
+      exibirNotificacaoNativa('🛎️ CHAMADO DE CLIENTE', msg, `chamado-${data.mesa_id}`, '🛎️');
+      mostrarToast(`🛎️ CHAMADO: ${nomeChamado}`, 'erro'); // Usa cor de destaque
       
       mostrarAlerta(msg, "🛎️ CHAMADO DE CLIENTE", "🛎️");
     });
@@ -11036,10 +11199,11 @@ async function configurarPusher() {
       tocarNotificacao('campainha');
       iniciarPiscarTitulo();
 
-      const msg = data.mensagem || `💰 MESA ${mesaNum} solicitou o fechamento da conta!`;
+      const nomeConta = formatarNomeMesaNotificacao(mesaNum, data.is_comanda, data);
+      const msg = data.mensagem || `💰 ${nomeConta} solicitou o fechamento da conta!`;
       
-      exibirNotificacaoNativa('💰 SOLICITAÇÃO DE CONTA', msg, `fechamento-${data.mesa_id}`);
-      mostrarToast(`💰 CONTA: Mesa ${mesaNum}`, 'sucesso');
+      exibirNotificacaoNativa('💰 SOLICITAÇÃO DE CONTA', msg, `fechamento-${data.mesa_id}`, '💰');
+      mostrarToast(`💰 CONTA: ${nomeConta}`, 'sucesso');
       
       // Recarrega imediatamente para já posicionar a mesa na coluna Fechamento em background
       clearTimeout(timeoutPusher);
@@ -11075,17 +11239,27 @@ async function configurarPusher() {
         (Date.now() - (window.adminEnviandoPedidoTimestamp || 0) < 7000)
       );
 
-      const isDelivery = (p && p.garcom_id === 'DELIVERY');
+      const isDelivery = (p && p.garcom_id === 'DELIVERY') || (data && data.garcom_id === 'DELIVERY');
+      const isRetirada = isDelivery && typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal(p || data);
       const isFuncPedido = (p && typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(p)) || (data && (data.is_funcionario || (data.tipo === 'funcionario')));
       let nomeExibicao = 'X';
       
       if (p) {
-        if (isDelivery) nomeExibicao = `DELIVERY #${p.id}`;
-        else if (isFuncPedido) nomeExibicao = `Funcionário: ${extrairNomeLimpoFuncionario(p)} (#${p.id})`;
-        else if (p.mesa_numero) nomeExibicao = `${formatarNomeMesaNotificacao(p.mesa_numero, p.is_comanda, p)} (#${p.id})`;
+        const pNorm = Object.assign({}, data || {}, p, {
+          mesa_tipo: p.mesa_tipo || (data ? data.mesa_tipo : null),
+          is_comanda: (p.is_comanda !== undefined && p.is_comanda !== null) ? p.is_comanda : (data ? data.is_comanda : 0)
+        });
+        if (isDelivery) nomeExibicao = `${isRetirada ? 'Retirada' : 'DELIVERY'} #${p.id}`;
+        else if (isFuncPedido) nomeExibicao = `Funcionário: ${extrairNomeLimpoFuncionario(pNorm)} (#${p.id})`;
+        else if (p.mesa_numero) nomeExibicao = `${formatarNomeMesaNotificacao(p.mesa_numero, pNorm.is_comanda, pNorm)} (#${p.id})`;
         else nomeExibicao = `Balcão (#${p.id})`;
       } else if (isFuncPedido) {
         nomeExibicao = `Funcionário: ${extrairNomeLimpoFuncionario(data.funcionario_nome || data.mesa_numero || 'Colaborador')}${data.pedido_id ? ` (#${data.pedido_id})` : ''}`;
+      } else if (isDelivery && data.pedido_id) {
+        nomeExibicao = `${isRetirada ? 'Retirada' : 'DELIVERY'} #${data.pedido_id}`;
+      } else if (data.mesa_numero || data.pedido_id) {
+        const mTmp = data.mesa_numero ? formatarNomeMesaNotificacao(data.mesa_numero, data.is_comanda, data) : 'Balcão';
+        nomeExibicao = `${mTmp}${data.pedido_id ? ` (#${data.pedido_id})` : ''}`;
       }
 
       const mesaId = p ? p.mesa_id : 'geral';
@@ -11132,26 +11306,19 @@ async function configurarPusher() {
           if (!isPropriaEdicaoAdmin) {
             tocarNotificacao(); 
             iniciarPiscarTitulo();
-            exibirNotificacaoNativa(tituloNotif, descTexto, `mod-ped-${pedId}`);
+            exibirNotificacaoNativa(tituloNotif, descTexto, `mod-ped-${pedId}`, iconeNotif);
             mostrarToast(`${iconeNotif} ${textoAcao}: ${data.detalhes_edicao ? `${nomeExibicao} (${data.detalhes_edicao})` : nomeExibicao}`);
           }
         }
       } else {
-        if (isFuncPedido) {
-          if (!isProprioNovoPedidoAdmin) {
-            tocarNotificacao(); 
-            iniciarPiscarTitulo();
-            exibirNotificacaoNativa('💼 CONSUMO DE FUNCIONÁRIO', `${nomeExibicao} acabou de lançar um consumo.`, `mesa-${mesaId}`);
-            mostrarToast(`💼 Consumo: ${nomeExibicao}`);
-          }
-          adicionarNotificacao('💼 CONSUMO DE FUNCIONÁRIO', `${nomeExibicao} acabou de lançar um consumo.`, '💼');
-        } else if (!isProprioNovoPedidoAdmin) {
+        const infoNovo = montarDadosNotificacaoNovoPedido(data, p, nomeExibicao);
+        if (!isProprioNovoPedidoAdmin) {
           tocarNotificacao(); 
           iniciarPiscarTitulo();
-          exibirNotificacaoNativa('🚀 NOVO PEDIDO', `${nomeExibicao} acabou de fazer um pedido.`, `mesa-${mesaId}`);
-          mostrarToast(`🚀 Novo Pedido: ${nomeExibicao}`);
+          exibirNotificacaoNativa(infoNovo.sinoTitulo, infoNovo.sinoDesc, `mesa-${mesaId}`, infoNovo.sinoIcone);
+          mostrarToast(infoNovo.toastMsg);
         } else {
-          adicionarNotificacao('🚀 NOVO PEDIDO', `${nomeExibicao} acabou de fazer um pedido.`, '🚀');
+          adicionarNotificacao(infoNovo.sinoTitulo, infoNovo.sinoDesc, infoNovo.sinoIcone);
         }
       }
 
@@ -11239,24 +11406,29 @@ async function configurarPusher() {
       console.log('📢 Admin: Status status-atualizado recebido!', data);
       if (!data) return;
 
-      const isFunc = !!data.is_funcionario || (data.tipo === 'funcionario') || /^(func|staff|f-)/i.test(data.mesa_numero || '');
+      const pedMemEvt = (Array.isArray(pedidos) && data.pedido_id)
+        ? pedidos.find(x => x && String(x.id) === String(data.pedido_id))
+        : null;
+      const isFunc = !!data.is_funcionario || (data.tipo === 'funcionario') || (data.mesa_tipo === 'funcionario') ||
+        /^(func|staff|f-)/i.test(data.mesa_numero || '') || (pedMemEvt && isPedidoFuncionario(pedMemEvt));
+      const isDeliveryEvtBase = data.garcom_id === 'DELIVERY' || (pedMemEvt && pedMemEvt.garcom_id === 'DELIVERY') ||
+        String(data.mesa_numero || '').toUpperCase().includes('DELIVERY');
+      const isRetiradaEvtBase = isDeliveryEvtBase && typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal(pedMemEvt || data);
       let nMesa = '';
       if (isFunc) {
-        const fn = extrairNomeLimpoFuncionario(data.funcionario_nome || data.mesa_numero);
+        const fn = extrairNomeLimpoFuncionario(data.funcionario_nome || data.mesa_numero || (pedMemEvt ? extrairNomeLimpoFuncionario(pedMemEvt) : ''));
         nMesa = `Funcionário: ${fn}${data.pedido_id ? ` (#${data.pedido_id})` : ''}`;
-      } else if (data.garcom_id === 'DELIVERY') {
-        nMesa = `DELIVERY #${data.pedido_id || data.mesa_id}`;
+      } else if (isDeliveryEvtBase) {
+        nMesa = `${isRetiradaEvtBase ? 'Retirada' : 'DELIVERY'} #${data.pedido_id || data.mesa_id}`;
       } else {
         const mesaData = data.mesa_numero || data.mesa_id;
         const pIdStr = data.pedido_id ? ` (#${data.pedido_id})` : '';
-        const pedMemNome = (!data.mesa_tipo && Array.isArray(pedidos) && data.pedido_id)
-          ? pedidos.find(x => x && String(x.id) === String(data.pedido_id))
-          : null;
-        const mesaTipoEvt = data.mesa_tipo || (pedMemNome ? pedMemNome.mesa_tipo : null);
+        const mesaTipoEvt = data.mesa_tipo || (pedMemEvt ? pedMemEvt.mesa_tipo : null);
+        const isComEvtNome = (data.is_comanda !== undefined && data.is_comanda !== null) ? data.is_comanda : (pedMemEvt ? pedMemEvt.is_comanda : 0);
         if (!mesaData || mesaData === 'X' || /^(balc[aã]o|balcao)$/i.test(String(mesaData).trim())) {
           nMesa = `Balcão${pIdStr}`;
         } else {
-          nMesa = formatarNomeMesaNotificacao(mesaData, data.is_comanda, { mesa_tipo: mesaTipoEvt }) + pIdStr;
+          nMesa = formatarNomeMesaNotificacao(mesaData, isComEvtNome, { mesa_tipo: mesaTipoEvt }) + pIdStr;
         }
       }
       
@@ -11285,7 +11457,7 @@ async function configurarPusher() {
             return;
           }
           const isComParc = (data.is_comanda == 1 || data.is_comanda === true || /^comanda\b/i.test(nMesa));
-          const isBalcaoParc = !isFunc && (data.mesa_tipo === 'balcao' || /balc[aã]o|balcao/i.test(nMesa) || /balc[aã]o|balcao/i.test(String(data.mesa_numero || '')));
+          const isBalcaoParc = !isFunc && (data.mesa_tipo === 'balcao' || (pedMemEvt && pedMemEvt.mesa_tipo === 'balcao') || /balc[aã]o|balcao/i.test(nMesa) || /balc[aã]o|balcao/i.test(String(data.mesa_numero || '')));
           const localSemIdParc = formatarNomeLimpoMesaOuComanda(nMesa.replace(/\s*\(#\d+\)\s*$/, '').trim(), isComParc, isFunc ? { is_funcionario: true, funcionario_nome: data.funcionario_nome || nMesa } : null);
           const msgParcFinal = montarDadosNotificacaoFechamento({
             pedidoId: data.pedido_id,
@@ -11300,7 +11472,7 @@ async function configurarPusher() {
           });
           adicionarNotificacao(msgParcFinal.sinoTitulo, msgParcFinal.sinoDesc, msgParcFinal.sinoIcone);
           tocarNotificacao();
-          exibirNotificacaoNativa(msgParcFinal.sinoTitulo, msgParcFinal.sinoDesc, tagMesa);
+          exibirNotificacaoNativa(msgParcFinal.sinoTitulo, msgParcFinal.sinoDesc, tagMesa, msgParcFinal.sinoIcone);
           mostrarToast(msgParcFinal.toastMsg, msgParcFinal.tipoToast);
           clearTimeout(timeoutPusher);
           timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
@@ -11314,11 +11486,13 @@ async function configurarPusher() {
           return;
         }
 
-        if (isFunc) {
-          adicionarNotificacao('💼 CONSUMO ENCERRADO', `${nMesa} teve o consumo de turno finalizado.`, '💼');
-        } else {
-          adicionarNotificacao('🔓 MESA LIBERADA', `${nMesa} está livre para o próximo cliente.`, '🔓');
-        }
+        const catLib = obterCategoriaNotificacaoPedido(Object.assign({}, pedMemEvt || {}, data || {}), nMesa);
+        const tituloLib = isFunc ? '💼 CONSUMO ENCERRADO' : (catLib.isBalcao ? '🏪 BALCÃO LIBERADO' : '🔓 MESA LIBERADA');
+        const descLib = isFunc
+          ? `${nMesa} teve o consumo de turno finalizado.`
+          : (catLib.isBalcao ? `${nMesa} foi liberado.` : `${nMesa} está livre para o próximo cliente.`);
+        const iconeLib = isFunc ? '💼' : (catLib.isBalcao ? '🏪' : '🔓');
+        adicionarNotificacao(tituloLib, descLib, iconeLib);
 
         if (isPropriaLiberacao) {
           clearTimeout(timeoutPusher);
@@ -11328,10 +11502,13 @@ async function configurarPusher() {
 
         tocarNotificacao();
         if (isFunc) {
-          exibirNotificacaoNativa('💼 Consumo Finalizado', `${nMesa} finalizado com sucesso.`, tagMesa);
+          exibirNotificacaoNativa('💼 Consumo Finalizado', `${nMesa} finalizado com sucesso.`, tagMesa, '💼');
           mostrarToast(`💼 ${nMesa} finalizado com sucesso!`);
+        } else if (catLib.isBalcao) {
+          exibirNotificacaoNativa('🏪 Balcão Liberado', `${nMesa} foi liberado.`, tagMesa, '🏪');
+          mostrarToast(`🏪 ${nMesa} liberado`);
         } else {
-          exibirNotificacaoNativa('✅ Mesa Liberada', `${nMesa} está livre para o próximo cliente.`, tagMesa);
+          exibirNotificacaoNativa('✅ Mesa Liberada', `${nMesa} está livre para o próximo cliente.`, tagMesa, '🔓');
           mostrarToast(`✅ ${nMesa} liberada`);
         }
       } 
@@ -11341,7 +11518,7 @@ async function configurarPusher() {
         pedidoAtualizadoId = data.pedido_id;
       }
       else if (data.status === 'aguardando_fechamento') {
-        const isDelivery = data.garcom_id === 'DELIVERY' || (nMesa && nMesa.toUpperCase().includes('DELIVERY'));
+        const isDelivery = isDeliveryEvtBase || (nMesa && nMesa.toUpperCase().includes('DELIVERY'));
         if (isDelivery) {
           const isPropriaEntregaDelivery = (window.adminMarcandoEntregaDeliveryId !== null && window.adminMarcandoEntregaDeliveryId !== undefined) && (
             String(data.pedido_id) === String(window.adminMarcandoEntregaDeliveryId)
@@ -11351,8 +11528,13 @@ async function configurarPusher() {
             timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
             return;
           }
-          adicionarNotificacao('📦 PEDIDO ENTREGUE', `📍 Local: ${nMesa}\n✓ O motoboy confirmou a entrega ao cliente.`, '📦');
-          mostrarToast(`📦 Pedido Entregue: ${nMesa}`);
+          if (isRetiradaEvtBase) {
+            adicionarNotificacao('🛍️ RETIRADA CONFIRMADA', `${nMesa} retirada no balcão pelo cliente.`, '🛍️');
+            mostrarToast(`🛍️ Retirada confirmada: ${nMesa}`);
+          } else {
+            adicionarNotificacao('📦 PEDIDO ENTREGUE', `📍 Local: ${nMesa}\n✓ O motoboy confirmou a entrega ao cliente.`, '📦');
+            mostrarToast(`📦 Pedido Entregue: ${nMesa}`);
+          }
           return;
         }
 
@@ -11375,12 +11557,12 @@ async function configurarPusher() {
         if (isFunc) {
           adicionarNotificacao('💼 ACERTO DE DIÁRIA', `${nMesa} está aguardando acerto de turno.`, '💼');
           tocarNotificacao();
-          exibirNotificacaoNativa('💼 Acerto de Diária', `${nMesa} está aguardando acerto.`, tagMesa);
+          exibirNotificacaoNativa('💼 Acerto de Diária', `${nMesa} está aguardando acerto.`, tagMesa, '💼');
           mostrarToast(`💼 Acerto de Diária: ${nMesa}`);
         } else {
           adicionarNotificacao('🛎️ Fechamento', `${nMesa} está aguardando fechamento.`, '💰');
           tocarNotificacao();
-          exibirNotificacaoNativa('🛎️ Fechamento', `${nMesa} está aguardando fechamento.`, tagMesa);
+          exibirNotificacaoNativa('🛎️ Fechamento', `${nMesa} está aguardando fechamento.`, tagMesa, '💰');
           mostrarToast(`🛎️ Fechamento: ${nMesa}`);
         }
       }
@@ -11413,10 +11595,10 @@ async function configurarPusher() {
         }
         tocarNotificacao();
         if (isFunc) {
-          exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Consumo cancelado.`, tagMesa);
+          exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Consumo cancelado.`, tagMesa, '❌');
           mostrarToast(`❌ ${nMesa}: Consumo cancelado`);
         } else {
-          exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Pedido cancelado.`, tagMesa);
+          exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Pedido cancelado.`, tagMesa, '❌');
           mostrarToast(`❌ ${nMesa} cancelado`);
         }
       }
@@ -11424,32 +11606,17 @@ async function configurarPusher() {
         const isProprioServido = (window.ultimoPedidoServidoPeloAdmin !== null && window.ultimoPedidoServidoPeloAdmin !== undefined) && (
           String(data.pedido_id) === String(window.ultimoPedidoServidoPeloAdmin)
         );
+        const infoServido = montarDadosNotificacaoServido(data, nMesa, pedMemEvt);
         if (isProprioServido) {
-          if (isFunc) {
-            adicionarNotificacao('🍽️ Consumo Entregue', `${nMesa} foi entregue ao colaborador!`, '🍽️');
-          } else if (data.garcom_id !== 'DELIVERY') {
-            adicionarNotificacao('🍽️ Pedido Servido', `${nMesa} foi entregue na mesa!`, '🍽️');
-          } else {
-            adicionarNotificacao('🛵 Saiu para Entrega', `${nMesa} está a caminho do cliente!`, '🛵');
-          }
+          adicionarNotificacao(infoServido.titulo, infoServido.desc, infoServido.icone);
           clearTimeout(timeoutPusher);
           timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
           return; // Suprime toast redundante pois o admin já viu a confirmação da sua ação
         }
 
-        if (isFunc) {
-          tocarNotificacao();
-          exibirNotificacaoNativa('🍽️ Consumo Entregue', `${nMesa} foi entregue ao colaborador!`, tagMesa);
-          mostrarToast(`🍽️ Entregue: ${nMesa}`);
-        } else if (data.garcom_id !== 'DELIVERY') {
-          tocarNotificacao();
-          exibirNotificacaoNativa('🍽️ Pedido Servido', `${nMesa} foi entregue na mesa!`, tagMesa);
-          mostrarToast(`🍽️ Servido: ${nMesa}`);
-        } else {
-          tocarNotificacao();
-          exibirNotificacaoNativa('🛵 Saiu para Entrega', `${nMesa} está a caminho do cliente!`, tagMesa);
-          mostrarToast(`🛵 Saiu para Entrega: ${nMesa}`);
-        }
+        tocarNotificacao();
+        exibirNotificacaoNativa(infoServido.titulo, infoServido.desc, tagMesa, infoServido.icone);
+        mostrarToast(infoServido.toast);
       }
       else if (data.status === 'entregue') {
         const isPropriaFinalizacao = (window.ultimoPedidoFinalizadoPeloAdmin !== null && window.ultimoPedidoFinalizadoPeloAdmin !== undefined) && (
@@ -11457,9 +11624,9 @@ async function configurarPusher() {
         );
         const jaNoSino = data.pedido_id !== null && data.pedido_id !== undefined && window._ultimosFechamentosNoSino && window._ultimosFechamentosNoSino.has(String(data.pedido_id));
 
-        const pedMemoria = (Array.isArray(pedidos) && data.pedido_id) ? pedidos.find(x => x && String(x.id) === String(data.pedido_id)) : null;
-        const isDeliveryEvt = data.garcom_id === 'DELIVERY' || (nMesa && nMesa.toUpperCase().includes('DELIVERY'));
-        const isRetiradaEvt = isDeliveryEvt && pedMemoria && isPedidoRetiradaLocal(pedMemoria);
+        const pedMemoria = pedMemEvt;
+        const isDeliveryEvt = isDeliveryEvtBase || (nMesa && nMesa.toUpperCase().includes('DELIVERY'));
+        const isRetiradaEvt = isRetiradaEvtBase || (isDeliveryEvt && pedMemoria && isPedidoRetiradaLocal(pedMemoria));
         const isComEvt = (data.is_comanda == 1 || data.is_comanda === true || /^comanda\b/i.test(nMesa));
         const isBalcaoEvt = !isFunc && !isDeliveryEvt && (
           data.mesa_tipo === 'balcao' ||
@@ -11504,7 +11671,7 @@ async function configurarPusher() {
         }
 
         if (!isDeliveryEvt) tocarNotificacao();
-        exibirNotificacaoNativa(msgLimpa.sinoTitulo, msgLimpa.sinoDesc, tagMesa);
+        exibirNotificacaoNativa(msgLimpa.sinoTitulo, msgLimpa.sinoDesc, tagMesa, msgLimpa.sinoIcone);
         mostrarToast(msgLimpa.toastMsg, msgLimpa.tipoToast);
       }
       else if (data.cobrar_taxa !== undefined) {

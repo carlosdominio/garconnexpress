@@ -1022,9 +1022,12 @@ module.exports = (ctx) => {
           para_cozinha: temItemCozinha,
           para_churrasco: temItemChurrasco,
           itens: itensCompletos,
+          mesa_tipo: mesaTipo,
           is_comanda: isComVal,
+          is_funcionario: isFuncionario ? 1 : 0,
+          funcionario_nome: funcNome,
           mesa_numero: mesaNum,
-          pedido: { id: pedidoId, mesa_id, mesa_numero: mesaNum, is_comanda: isComVal, status: 'recebido', garcom_id: garcom_id }
+          pedido: { id: pedidoId, mesa_id, mesa_numero: mesaNum, mesa_tipo: mesaTipo, is_comanda: isComVal, is_funcionario: isFuncionario ? 1 : 0, funcionario_nome: funcNome, observacao: observacao || '', status: 'recebido', garcom_id: garcom_id }
         })
       ]);
 
