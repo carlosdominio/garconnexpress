@@ -4049,16 +4049,17 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
       // Redirecionamento correto conforme o canal/tipo do pedido
       if (isDelivery) {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast("🚀 Pedido de Delivery lançado com sucesso!");
+        const isRetLancar = typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal({ observacao: customObs });
+        mostrarToast(isRetLancar ? "🛍️ Pedido de Retirada lançado com sucesso!" : "🛵 Pedido de Delivery lançado com sucesso!");
         switchTab('ativos');
         switchSubTab('delivery');
       } else if (isBalcaoDireto) {
         window.isFechamentoImediatoBalcao = true;
-        mostrarToast("🚀 Pedido de Balcão lançado com sucesso!");
+        mostrarToast("🏪 Pedido de Balcão lançado com sucesso!");
         await aprovarFechamento(novoPedidoId, mesaId, 'BALCÃO', dadosPrecarregadosBalcao);
       } else if (isComandaBalcao) {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast(nomeLimpoDestino ? `🚀 Pedido lançado com sucesso na Comanda Balcão ${nomeLimpoDestino}!` : "🚀 Pedido lançado com sucesso no Balcão!");
+        mostrarToast(nomeLimpoDestino ? `🏪 Pedido lançado na Comanda Balcão ${nomeLimpoDestino}!` : "🏪 Pedido lançado no Balcão!");
         switchTab('ativos');
         switchSubTab('balcao');
       } else if (isFuncionarioMesa) {
@@ -4069,12 +4070,12 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
         switchSubTab('garcom');
       } else if (isComandaMesa) {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast(nomeLimpoDestino ? `🚀 Pedido lançado com sucesso na Comanda ${nomeLimpoDestino}!` : "🚀 Pedido lançado com sucesso na Comanda!");
+        mostrarToast(nomeLimpoDestino ? `🍽️ Pedido lançado na Comanda ${nomeLimpoDestino}!` : "🍽️ Pedido lançado na Comanda!");
         switchTab('ativos');
         switchSubTab('garcom');
       } else {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast(nomeLimpoDestino ? `🚀 Pedido lançado com sucesso na Mesa ${nomeLimpoDestino}!` : "🚀 Pedido lançado com sucesso na Mesa!");
+        mostrarToast(nomeLimpoDestino ? `🍽️ Pedido lançado na Mesa ${nomeLimpoDestino}!` : "🍽️ Pedido lançado na Mesa!");
         switchTab('ativos');
         switchSubTab('garcom');
       }
@@ -8434,7 +8435,7 @@ async function marcarPedidoEntregue(id) {
         });
 
         if (res.ok) {
-          mostrarToast(isDelivery ? "🛵 Enviado para entrega!" : "✅ Itens prontos entregues!");
+          mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'parcial'));
           carregarPedidos();
         }
       } else if (opcao === 'forcar') {
@@ -8449,7 +8450,7 @@ async function marcarPedidoEntregue(id) {
         });
 
         if (res.ok) {
-          mostrarToast("⚡ Entrega total confirmada pelo Administrador!");
+          mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'forcar'));
           carregarPedidos();
         } else {
           const errData = await res.json().catch(() => ({}));
@@ -8478,7 +8479,7 @@ async function marcarPedidoEntregue(id) {
         showLoadingMsg: isDelivery ? (isRetirada ? "Atualizando status para pronto p/ retirada no balcão..." : "Registrando que o pedido saiu para entrega com o motoboy, aguarde por favor...") : "Registrando a entrega dos itens e atualizando o consumo, aguarde por favor..."
       });
       if (res.ok) {
-        mostrarToast(isDelivery ? (isRetirada ? "🛍️ Pedido pronto para retirada no balcão!" : "🛵 Enviado para entrega!") : "✅ Pedido entregue!");
+        mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'total'));
         carregarPedidos();
       } else {
         const errData = await res.json().catch(() => ({}));
@@ -11095,6 +11096,32 @@ function montarDadosNotificacaoServido(data, nMesa, pedMemoria) {
 }
 window.montarDadosNotificacaoServido = montarDadosNotificacaoServido;
 
+function obterMensagemToastEntregaAdmin(pedido, tipoAcao = 'total') {
+  const cat = obterCategoriaNotificacaoPedido(pedido);
+  if (cat.isFuncionario) {
+    if (tipoAcao === 'parcial') return '💼 Itens prontos entregues ao colaborador!';
+    if (tipoAcao === 'forcar') return '💼 Entrega total confirmada ao colaborador!';
+    return '💼 Consumo entregue ao colaborador!';
+  }
+  if (cat.isRetirada) {
+    if (tipoAcao === 'parcial') return '🛍️ Itens prontos para retirada!';
+    return '🛍️ Pedido pronto para retirada no balcão!';
+  }
+  if (cat.isDelivery) {
+    if (tipoAcao === 'forcar') return '🛵 Entrega total de delivery confirmada!';
+    return '🛵 Enviado para entrega!';
+  }
+  if (cat.isBalcao) {
+    if (tipoAcao === 'parcial') return '🏪 Itens prontos entregues no balcão!';
+    if (tipoAcao === 'forcar') return '🏪 Entrega total confirmada no balcão!';
+    return '🏪 Pedido entregue no balcão!';
+  }
+  if (tipoAcao === 'parcial') return '🍽️ Itens prontos entregues na mesa!';
+  if (tipoAcao === 'forcar') return '🍽️ Entrega total confirmada na mesa!';
+  return '🍽️ Pedido entregue na mesa!';
+}
+window.obterMensagemToastEntregaAdmin = obterMensagemToastEntregaAdmin;
+
 async function configurarPusher() {
   if (pusherInstancia) return;
 
@@ -12020,7 +12047,7 @@ function alternarSomWindows() {
  * @param {number} duracao - Tempo em ms (padrão 5s)
  */
 window._recentToastsMap = window._recentToastsMap || new Map();
-function mostrarToast(msg, tipo = 'success', titulo = '', duracao = 5000) {
+function mostrarToast(msg, tipo = 'success', titulo = '', duracao = 5000, customIcone = null) {
   const toastKey = `${tipo}:${titulo}:${msg}`;
   const now = Date.now();
   const lastTime = window._recentToastsMap.get(toastKey) || 0;
@@ -12042,10 +12069,11 @@ function mostrarToast(msg, tipo = 'success', titulo = '', duracao = 5000) {
   }
 
   const t = document.createElement('div');
-  // Mapeamento de tipos antigos para os novos
+  // Mapeamento de tipos antigos/PT-BR para os padronizados
   let classeTipo = tipo;
   if (tipo === 'sucesso') classeTipo = 'success';
-  if (tipo === 'estoque') classeTipo = 'warning';
+  else if (tipo === 'erro') classeTipo = 'error';
+  else if (tipo === 'estoque' || tipo === 'aviso' || tipo === 'alerta') classeTipo = 'warning';
 
   t.className = `toast-notificacao ${classeTipo}`;
 
@@ -12056,8 +12084,13 @@ function mostrarToast(msg, tipo = 'success', titulo = '', duracao = 5000) {
     info: 'ℹ️'
   };
 
+  const regexIconeInicio = /^(🍽️|🏪|🛵|🛍️|💼|📦|🔓|🛎️|💰|🔔|🔕|🔊|🔇|🚀|🍳|🍢|⚠️|🛑|🏷️|💳|🔀|👥|🔒|👤|✅|❌|🔄|🗑️|✏️|➕|⏳|⚡|🚨|🤖|🖨️|🔌|💾|⚙️|📊|🎯|🚫|💬)/;
+  const matchMsg = String(msg || '').trim().match(regexIconeInicio);
+  const matchTit = String(titulo || '').trim().match(regexIconeInicio);
+  const iconeFinal = customIcone || (matchMsg ? matchMsg[1] : null) || (matchTit ? matchTit[1] : null) || icones[classeTipo] || '🔔';
+
   const html = `
-    <div class="toast-icon">${icones[classeTipo] || '🔔'}</div>
+    <div class="toast-icon">${iconeFinal}</div>
     <div class="toast-content">
       ${titulo ? `<strong class="toast-title">${titulo}</strong>` : ''}
       <span class="toast-msg">${msg}</span>
@@ -17009,7 +17042,14 @@ async function aceitarRascunhoAdmin(data) {
     return mostrarToast("Erro: Itens do rascunho não encontrados no cardápio.", "error");
   }
 
-  mostrarToast(`Processando rascunho da Mesa ${data.mesa_numero}...`, 'info');
+  const catRasc = typeof obterCategoriaNotificacaoPedido === 'function'
+    ? obterCategoriaNotificacaoPedido(data)
+    : { icone: '🍽️' };
+  const nomeRasc = typeof formatarNomeMesaNotificacao === 'function'
+    ? formatarNomeMesaNotificacao(data.mesa_numero, data.is_comanda, data)
+    : `Mesa ${data.mesa_numero}`;
+
+  mostrarToast(`${catRasc.icone} Processando rascunho de ${nomeRasc}...`, 'info');
 
   // Envia diretamente para a rota de pedidos
   try {
@@ -17029,7 +17069,7 @@ async function aceitarRascunhoAdmin(data) {
       window.ultimoPedidoCriadoPeloAdmin = respData.id;
       setTimeout(() => { window.ultimoPedidoCriadoPeloAdmin = null; }, 7000);
       pedidosStatusTaxa[respData.id] = true;
-      mostrarToast(`🚀 Pedido da Mesa ${data.mesa_numero} lançado com sucesso!`);
+      mostrarToast(`${catRasc.icone} Pedido de ${nomeRasc} lançado com sucesso!`);
     } else {
       const err = await res.json();
       mostrarAlerta(err.error || "Erro ao processar pedido", "Erro", "❌");
