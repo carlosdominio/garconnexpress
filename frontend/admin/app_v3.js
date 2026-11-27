@@ -382,19 +382,24 @@ async function carregarConfigCategoriasChurrasco() {
 // --- Identificação Precisa de Pedido Balcão vs Mesa / Comanda ---
 function isPedidoBalcao(pedido) {
   if (!pedido) return false;
+  const rawNum = pedido.mesa_numero !== undefined ? pedido.mesa_numero : (pedido.numero !== undefined ? pedido.numero : '');
+  const numStr = String(rawNum || '').toUpperCase();
   // Delivery nunca é balcão
-  if (pedido.garcom_id === 'DELIVERY' || String(pedido.mesa_numero || '').toUpperCase().includes('DELIVERY')) {
+  if (pedido.garcom_id === 'DELIVERY' || numStr.includes('DELIVERY')) {
     return false;
   }
-  // Se for explicitamente tipo balcão
-  if (pedido.mesa_tipo === 'balcao') return true;
+  // Se for explicitamente tipo balcão (pedido ou mesa)
+  const tipo = String(pedido.mesa_tipo || pedido.tipo || '').toLowerCase();
+  if (tipo === 'balcao') return true;
 
   // Se o identificador da mesa contiver 'BALC' ou emoji de loja '🏪'
-  const numStr = String(pedido.mesa_numero || '').toUpperCase();
   if (numStr.includes('BALC') || numStr.includes('🏪')) return true;
 
-  // Se não tem mesa_id e o identificador for vazio ou 'BALCAO'
-  if ((pedido.mesa_id === null || pedido.mesa_id === undefined || pedido.mesa_id === '') && (!pedido.mesa_numero || numStr === 'BALCÃO' || numStr === 'BALCAO')) {
+  if (tipo === 'comanda' || tipo === 'funcionario') return false;
+
+  // Se não tem mesa vinculada e o identificador for vazio ou 'BALCAO'
+  const mesaIdRef = pedido.mesa_id !== undefined ? pedido.mesa_id : (pedido.numero !== undefined ? pedido.id : null);
+  if ((mesaIdRef === null || mesaIdRef === undefined || mesaIdRef === '') && (!rawNum || numStr === 'BALCÃO' || numStr === 'BALCAO')) {
     return true;
   }
 
@@ -433,15 +438,167 @@ function extrairNomeLimpoFuncionario(p) {
 }
 window.extrairNomeLimpoFuncionario = extrairNomeLimpoFuncionario;
 
-function formatarTituloBalcaoLimpo(numero, comPrefixoComanda = true) {
-  let limpo = String(numero || '').replace(/🏪/g, '').trim();
-  while (/^((comanda\s*balc[aã]o|balc[aã]o|balcao|comanda|mesa)\s*:?\s*)/i.test(limpo)) {
-    limpo = limpo.replace(/^((comanda\s*balc[aã]o|balc[aã]o|balcao|comanda|mesa)\s*:?\s*)/i, '').trim();
+function extrairNomeLimpoComanda(numero) {
+  let limpo = String(numero || '').replace(/🏪|📱/g, '').trim();
+  while (/^((comanda\s*balc[aã]o|comanda\s*mesa|balc[aã]o|balcao|comanda|mesa)\s*:?\s*)/i.test(limpo)) {
+    limpo = limpo.replace(/^((comanda\s*balc[aã]o|comanda\s*mesa|balc[aã]o|balcao|comanda|mesa)\s*:?\s*)/i, '').trim();
   }
+  return limpo;
+}
+window.extrairNomeLimpoComanda = extrairNomeLimpoComanda;
+
+function formatarTituloBalcaoLimpo(numero, comPrefixoComanda = true) {
+  const limpo = extrairNomeLimpoComanda(numero);
   if (!limpo) return 'Balcão';
   return comPrefixoComanda ? `Comanda Balcão ${limpo}` : `Balcão ${limpo}`;
 }
 window.formatarTituloBalcaoLimpo = formatarTituloBalcaoLimpo;
+
+function obterCabecalhoModalMesaOuComanda(entity) {
+  if (!entity) {
+    return { titulo: 'Balcão', subtituloTipo: '', isComanda: false, isBalcao: true, isDelivery: false, isRetirada: false, isFuncionario: false, nomeLimpo: '' };
+  }
+  const isDelivery = (entity.garcom_id === 'DELIVERY');
+  const isRetirada = isDelivery && typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal(entity);
+  if (isDelivery) {
+    return {
+      titulo: isRetirada ? `🛍️ RETIRADA #${entity.id}` : `🛵 DELIVERY #${entity.id}`,
+      subtituloTipo: '',
+      isComanda: false,
+      isBalcao: false,
+      isDelivery: true,
+      isRetirada,
+      isFuncionario: false,
+      nomeLimpo: ''
+    };
+  }
+  const isFuncionario = typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(entity);
+  if (isFuncionario) {
+    let fn = typeof extrairNomeLimpoFuncionario === 'function' ? extrairNomeLimpoFuncionario(entity) : '';
+    if (!fn || fn.toUpperCase() === 'BALCAO' || fn.toUpperCase() === 'BALCÃO' || fn === 'null') fn = 'Colaborador';
+    return {
+      titulo: `Funcionário: ${fn}`,
+      subtituloTipo: '',
+      isComanda: typeof isPedidoOuMesaComanda === 'function' ? isPedidoOuMesaComanda(entity) : true,
+      isBalcao: false,
+      isDelivery: false,
+      isRetirada: false,
+      isFuncionario: true,
+      nomeLimpo: fn
+    };
+  }
+
+  const rawNum = String(entity.mesa_numero || entity.numero || '').trim();
+  const isBalcao = typeof isPedidoBalcao === 'function' && isPedidoBalcao(entity);
+  const nomeLimpo = extrairNomeLimpoComanda(rawNum);
+  const isComandaFlag = typeof isPedidoOuMesaComanda === 'function' && isPedidoOuMesaComanda(entity);
+
+  if (isBalcao) {
+    if (nomeLimpo) {
+      return {
+        titulo: `Comanda ${nomeLimpo}`,
+        subtituloTipo: `🏪 Balcão ${nomeLimpo}`,
+        isComanda: true,
+        isBalcao: true,
+        isDelivery: false,
+        isRetirada: false,
+        isFuncionario: false,
+        nomeLimpo
+      };
+    }
+    return {
+      titulo: '🏪 Balcão',
+      subtituloTipo: '',
+      isComanda: false,
+      isBalcao: true,
+      isDelivery: false,
+      isRetirada: false,
+      isFuncionario: false,
+      nomeLimpo: ''
+    };
+  }
+
+  if (isComandaFlag) {
+    const nomeCom = nomeLimpo || rawNum || 'Mesa';
+    return {
+      titulo: `Comanda ${nomeCom}`,
+      subtituloTipo: '🍽️ Mesa',
+      isComanda: true,
+      isBalcao: false,
+      isDelivery: false,
+      isRetirada: false,
+      isFuncionario: false,
+      nomeLimpo: nomeCom
+    };
+  }
+
+  const mesaTitulo = rawNum
+    ? (/^mesa\b/i.test(rawNum) ? rawNum.replace(/^mesa\b/i, 'Mesa') : `Mesa ${rawNum}`)
+    : 'Mesa';
+  return {
+    titulo: mesaTitulo,
+    subtituloTipo: '',
+    isComanda: false,
+    isBalcao: false,
+    isDelivery: false,
+    isRetirada: false,
+    isFuncionario: false,
+    nomeLimpo
+  };
+}
+window.obterCabecalhoModalMesaOuComanda = obterCabecalhoModalMesaOuComanda;
+
+function aplicarCabecalhoModalOpcoes(pedido) {
+  const cab = obterCabecalhoModalMesaOuComanda(pedido);
+  const elTitulo = document.getElementById('modal-opcoes-titulo');
+  if (elTitulo) elTitulo.innerText = cab.titulo;
+
+  const btnEditNome = document.getElementById('btn-editar-nome-mesa-modal');
+  if (btnEditNome) {
+    btnEditNome.style.display = cab.isComanda ? 'inline-flex' : 'none';
+  }
+
+  const elSubLocal = document.getElementById('modal-opcoes-subtitulo-local');
+  if (elSubLocal) {
+    elSubLocal.innerText = cab.subtituloTipo || '';
+    elSubLocal.style.display = cab.subtituloTipo ? 'block' : 'none';
+  }
+
+  const elInfo = document.getElementById('modal-opcoes-info');
+  if (elInfo && pedido) {
+    const baseInfo = cab.isFuncionario
+      ? `Pedido #${pedido.id} | Consumo de Funcionário | Garçom: ${pedido.garcom_id || 'Admin'}`
+      : `Pedido #${pedido.id} | Garçom: ${pedido.garcom_id || 'Admin'}`;
+    elInfo.innerText = (!elSubLocal && cab.subtituloTipo) ? `${cab.subtituloTipo} | ${baseInfo}` : baseInfo;
+  }
+  return cab;
+}
+window.aplicarCabecalhoModalOpcoes = aplicarCabecalhoModalOpcoes;
+
+function aplicarCabecalhoModalAguardando(mesa) {
+  const cab = obterCabecalhoModalMesaOuComanda(mesa);
+  const elTitulo = document.getElementById('mma-titulo');
+  const elSub = document.getElementById('mma-subtitulo');
+
+  if (cab.isFuncionario) {
+    if (elTitulo) elTitulo.innerText = cab.titulo;
+    if (elSub) elSub.innerText = `${cab.titulo} — Consumo Interno`;
+  } else {
+    if (elTitulo) elTitulo.innerText = `📱 ${cab.titulo}`;
+    if (elSub) {
+      elSub.innerText = cab.subtituloTipo
+        ? `${cab.subtituloTipo} — QR Code ativo`
+        : `${cab.titulo} — QR Code ativo`;
+    }
+  }
+
+  const btnEditMma = document.getElementById('btn-editar-mma-nome');
+  if (btnEditMma) {
+    btnEditMma.style.display = cab.isComanda ? 'inline-flex' : 'none';
+  }
+  return cab;
+}
+window.aplicarCabecalhoModalAguardando = aplicarCabecalhoModalAguardando;
 
 function formatarNomeLimpoPedidoModal(pedido) {
   if (!pedido) return 'Balcão';
@@ -6004,7 +6161,7 @@ function formatarNomeMesaHistorico(p) {
     const numOnly = str.replace(/^mesa\s*/i, '').trim();
     const isNum = /^\d+$/.test(numOnly);
     if (isCom || !isNum) {
-      return isNum ? `COMANDA ${numOnly}` : str.toUpperCase();
+      return isCom ? `COMANDA ${numOnly.toUpperCase()}` : str.toUpperCase();
     }
     return str.toUpperCase();
   }
@@ -6021,7 +6178,7 @@ function formatarNomeMesaHistorico(p) {
     return `MESA ${str}`;
   }
 
-  return str.toUpperCase();
+  return isCom ? `COMANDA ${str.toUpperCase()}` : str.toUpperCase();
 }
 
 function extrairDataLocalString(rawDate) {
@@ -10692,7 +10849,7 @@ function formatarNomeMesaNotificacao(numero, isComanda, pObj) {
   if (isNum) {
     return isCom ? `Comanda ${str}` : `Mesa ${str}`;
   }
-  return str;
+  return isCom ? `Comanda ${str}` : str;
 }
 
 window._ultimosFechamentosNoSino = window._ultimosFechamentosNoSino || new Set();
@@ -12692,8 +12849,20 @@ async function confirmarCancelamentoDesdeOpcoes() {
 
 function isPedidoOuMesaComanda(entity) {
   if (!entity) return false;
-  // Se for delivery, nunca é comanda
+  // Se for delivery ou retirada, nunca é comanda
   if (entity.garcom_id === 'DELIVERY') return false;
+  const nomeRaw = String(entity.mesa_numero || entity.numero || '').replace(/🏪|📱/g, '').trim();
+  const nome = nomeRaw.toLowerCase();
+  if (/^(delivery|retirada)\b/i.test(nome)) return false;
+
+  // Comanda de Balcão só é comanda quando possui identificador além de "Balcão" puro
+  const tipo = String(entity.mesa_tipo || entity.tipo || '').toLowerCase();
+  if (tipo === 'balcao' || /\bbalc[aã]o\b/i.test(nome)) {
+    const limpoBalc = typeof extrairNomeLimpoComanda === 'function'
+      ? extrairNomeLimpoComanda(nomeRaw)
+      : nomeRaw.replace(/^((comanda\s*balc[aã]o|comanda\s*mesa|balc[aã]o|balcao|comanda|mesa)\s*:?\s*)+/gi, '').trim();
+    return Boolean(limpoBalc);
+  }
 
   // Flag explícita is_comanda
   if (entity.is_comanda == 1 || entity.is_comanda === true || String(entity.is_comanda) === '1') {
@@ -12701,15 +12870,18 @@ function isPedidoOuMesaComanda(entity) {
   }
 
   // Tipo explícito
-  const tipo = String(entity.mesa_tipo || entity.tipo || '').toLowerCase();
   if (tipo.includes('comanda')) {
     return true;
   }
 
   // Se tiver mesa vinculada em mesasPainel
-  if (entity.mesa_id && typeof mesasPainel !== 'undefined' && Array.isArray(mesasPainel)) {
+  if ((entity.mesa_id !== null && entity.mesa_id !== undefined && entity.mesa_id !== '') && typeof mesasPainel !== 'undefined' && Array.isArray(mesasPainel)) {
     const m = mesasPainel.find(x => String(x.id) === String(entity.mesa_id) || String(x.numero) === String(entity.mesa_numero));
     if (m) {
+      if (m.tipo === 'balcao') {
+        const limpoM = typeof extrairNomeLimpoComanda === 'function' ? extrairNomeLimpoComanda(m.numero) : String(m.numero || '').trim();
+        return Boolean(limpoM);
+      }
       if (m.is_comanda == 1 || m.is_comanda === true || String(m.is_comanda) === '1') return true;
       if (m.tipo && String(m.tipo).toLowerCase().includes('comanda')) return true;
       if (String(m.numero || '').trim().toLowerCase().startsWith('comanda')) return true;
@@ -12717,13 +12889,17 @@ function isPedidoOuMesaComanda(entity) {
   }
 
   // Verifica o nome / identificador
-  const nome = String(entity.mesa_numero || entity.numero || '').trim().toLowerCase();
   if (nome.startsWith('comanda')) {
     return true;
   }
 
-  // Se começar com "mesa " (ex: "mesa 1", "mesa 2"), é mesa fixa
-  if (/^mesa\b/i.test(nome)) {
+  // Consumo de funcionário permite edição do nome
+  if (typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(entity)) {
+    return true;
+  }
+
+  // Se começar com "mesa " seguido de nada ou número (ex: "mesa 1", "mesa 2"), é mesa fixa
+  if (/^mesa(\s+\d+)?$/i.test(nome)) {
     return false;
   }
 
@@ -12732,7 +12908,8 @@ function isPedidoOuMesaComanda(entity) {
     return false; // Mesa física fixa
   }
 
-  return false;
+  // Identificadores nominais customizados (ex: "Siene", "VIP") são comandas nominais
+  return Boolean(nome);
 }
 
 async function abrirModalOpcoes(pedidoId) {
@@ -12757,20 +12934,6 @@ async function abrirModalOpcoes(pedidoId) {
   let funcNome = extrairNomeLimpoFuncionario(pedido);
   if (!funcNome || funcNome.toUpperCase() === 'BALCAO' || funcNome.toUpperCase() === 'BALCÃO' || funcNome === 'null') funcNome = 'Colaborador';
 
-  let mesaNome;
-  if (isDelivery) {
-    mesaNome = isRetirada ? '🛍️ RETIRADA #' + pedido.id : '🛵 DELIVERY #' + pedido.id;
-  } else if (isFuncionario) {
-    mesaNome = `Funcionário: ${funcNome || 'Colaborador'}`;
-  } else if (typeof obterNomeExibicaoCard === 'function') {
-    mesaNome = obterNomeExibicaoCard(pedido);
-  } else if (pedido.mesa_tipo === 'balcao') {
-    mesaNome = '🏪 Balcão ' + pedido.mesa_numero;
-  } else if (pedido.mesa_numero) {
-    mesaNome = 'Mesa ' + pedido.mesa_numero;
-  } else {
-    mesaNome = 'Balcão';
-  }
   const mesaId = pedido.mesa_id;
   
   // 1. DADOS BÁSICOS E CORES
@@ -12786,15 +12949,7 @@ async function abrirModalOpcoes(pedidoId) {
   const hasPend = itens.some(i => i.status === 'pendente' || i.status === 'pronto');
   const isAguardando = pedido.status === 'aguardando_fechamento';
   
-  document.getElementById('modal-opcoes-titulo').innerText = mesaNome;
-  const isComanda = isPedidoOuMesaComanda(pedido);
-  const btnEditNome = document.getElementById('btn-editar-nome-mesa-modal');
-  if (btnEditNome) {
-    btnEditNome.style.display = isComanda ? 'inline-flex' : 'none';
-  }
-  document.getElementById('modal-opcoes-info').innerText = isFuncionario
-    ? `Pedido #${pedido.id} | Consumo de Funcionário | Garçom: ${pedido.garcom_id || 'Admin'}`
-    : `Pedido #${pedido.id} | Garçom: ${pedido.garcom_id || 'Admin'}`;
+  const { isComanda } = aplicarCabecalhoModalOpcoes(pedido);
   
   const taxaDeliveryModalVal = (pedido.taxa_entrega !== undefined && pedido.taxa_entrega !== null) ? parseFloat(pedido.taxa_entrega) : 3.00;
   const lblTaxa = document.getElementById('modal-taxa-label-text');
@@ -13533,15 +13688,8 @@ window.editarNomeMesaComandaDesdeModal = async function() {
           if (isFunc) pedidoEmOpcoes.funcionario_nome = nomeLimpo;
         }
 
-        // Atualiza o título do modal aberto imediatamente
-        const elTitulo = document.getElementById('modal-opcoes-titulo');
-        if (elTitulo) {
-          if (isFunc) {
-            elTitulo.innerText = `Funcionário: ${nomeLimpo}`;
-          } else {
-            elTitulo.innerText = typeof obterNomeExibicaoCard === 'function' ? obterNomeExibicaoCard(pedido) : nomeLimpo;
-          }
-        }
+        // Atualiza o cabeçalho do modal aberto imediatamente
+        aplicarCabecalhoModalOpcoes(pedido);
 
         // Atualiza os dados em background sem fechar o modal
         if (typeof carregarPedidos === 'function') await carregarPedidos();
@@ -13618,13 +13766,7 @@ window.editarNomeMesaAguardandoDesdeModal = async function() {
         m.numero = nomeFinal;
         if (isFunc) m.funcionario_nome = nomeLimpo;
 
-        const elTitulo = document.getElementById('mma-titulo');
-        const labelRenomeado = m.tipo === 'balcao'
-          ? formatarTituloBalcaoLimpo(nomeLimpo, true)
-          : `${nomeLimpo.toLowerCase().startsWith('comanda') ? '' : 'Comanda '}${nomeLimpo}`;
-        if (elTitulo) elTitulo.innerText = isFunc ? `Funcionário: ${nomeLimpo}` : `📱 ${labelRenomeado}`;
-        const elSub = document.getElementById('mma-subtitulo');
-        if (elSub) elSub.innerText = isFunc ? `Funcionário: ${nomeLimpo} — Consumo Interno` : `${labelRenomeado} — QR Code ativo`;
+        aplicarCabecalhoModalAguardando(m);
 
         if (typeof carregarPedidos === 'function') await carregarPedidos();
         if (typeof carregarMesasLancar === 'function') await carregarMesasLancar();
@@ -14424,28 +14566,10 @@ function abrirModalMesaAguardando(mesaId) {
   window.mesaAguardandoIdAtual = mesaId;
 
   const minutosEspera = m.codigo_criado_at ? calcularMinutos(m.codigo_criado_at) : 0;
-  const isComandaMesa = isPedidoOuMesaComanda(m);
-  const isMesaFunc = !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '');
-  const funcNome = extrairNomeLimpoFuncionario(m);
-
-  if (isMesaFunc) {
-    document.getElementById('mma-titulo').innerText = `Funcionário: ${funcNome}`;
-    document.getElementById('mma-subtitulo').innerText = `Funcionário: ${funcNome} — Consumo Interno`;
-  } else {
-    const labelAguardando = m.tipo === 'balcao'
-      ? formatarTituloBalcaoLimpo(m.numero, true)
-      : `${isComandaMesa ? (String(m.numero).toLowerCase().startsWith('comanda') ? '' : 'Comanda ') : 'Mesa '}${m.numero}`;
-    document.getElementById('mma-titulo').innerText = `📱 ${labelAguardando}`;
-    document.getElementById('mma-subtitulo').innerText = `${labelAguardando} — QR Code ativo`;
-  }
+  aplicarCabecalhoModalAguardando(m);
   document.getElementById('mma-codigo').innerText = m.codigo_acesso || '----';
   document.getElementById('mma-tempo').innerText = `${minutosEspera} min`;
   document.getElementById('mma-garcom').innerText = m.garcom_id || 'Autônomo';
-
-  const btnEditMma = document.getElementById('btn-editar-mma-nome');
-  if (btnEditMma) {
-    btnEditMma.style.display = isComandaMesa ? 'inline-flex' : 'none';
-  }
 
   document.getElementById('modal-mesa-aguardando').style.display = 'flex';
 }

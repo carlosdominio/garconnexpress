@@ -135,7 +135,7 @@ module.exports = (ctx) => {
       let pedidosRes;
       try {
         pedidosRes = await query(`
-          SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, COALESCE(p.mesa_numero, m.numero) as mesa_numero, m.tipo as mesa_tipo, COALESCE(p.is_funcionario, m.is_funcionario, 0) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
+          SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, COALESCE(p.mesa_numero, m.numero) as mesa_numero, m.tipo as mesa_tipo, (CASE WHEN COALESCE(p.is_comanda, 0) = 1 OR COALESCE(m.is_comanda, 0) = 1 THEN 1 ELSE 0 END) as is_comanda, COALESCE(p.is_funcionario, m.is_funcionario, 0) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
           FROM pedidos p 
           LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
           LEFT JOIN garcons g ON p.garcom_id = g.usuario
