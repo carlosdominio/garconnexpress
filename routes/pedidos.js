@@ -1002,9 +1002,10 @@ module.exports = (ctx) => {
         const p = menuMap[item.menu_id];
         return `${item.quantidade}x ${p ? p.nome : 'Item'}`;
       });
-      const isDeliv = mesaNum && mesaNum.toString().toUpperCase().startsWith('DELIVERY');
-      const isBalcao = !isDeliv && (!mesa_id || mesaNum === 'BALCÃO' || mesaNum.toString().toUpperCase().includes('BALCÃO') || mesaNum.toString().toUpperCase().includes('BALCAO') || mesaTipo === 'balcao');
-      const localLabel = isDeliv ? mesaNum : (isBalcao ? (mesaNum.toString().toUpperCase().includes('BALC') ? mesaNum : `Balcão ${mesaNum}`) : (mesaNum.startsWith('Mesa ') || mesaNum.startsWith('Comanda ') ? mesaNum : `Mesa ${mesaNum}`));
+      const mesaNumStr = String(mesaNum || 'BALCÃO');
+      const isDeliv = mesaNumStr.toUpperCase().startsWith('DELIVERY');
+      const isBalcao = !isDeliv && (!mesa_id || mesaNumStr === 'BALCÃO' || mesaNumStr.toUpperCase().includes('BALCÃO') || mesaNumStr.toUpperCase().includes('BALCAO') || mesaTipo === 'balcao');
+      const localLabel = isDeliv ? mesaNumStr : (isBalcao ? (mesaNumStr.toUpperCase().includes('BALC') ? mesaNumStr : `Balcão ${mesaNumStr}`) : (mesaNumStr.startsWith('Mesa ') || mesaNumStr.startsWith('Comanda ') ? mesaNumStr : `Mesa ${mesaNumStr}`));
       const msgWpp = `🚀 *NOVO PEDIDO #${pedidoId}*\n📍 Local: ${localLabel}\n📝 Itens:\n${itensNomes.join('\n')}\n💰 Total: R$ ${total.toFixed(2)}`;
       
       const temItemCozinha = await checkTemItemCozinha(menuIds);
@@ -1403,7 +1404,7 @@ module.exports = (ctx) => {
   // PUT /api/pedidos/:id/solicitar-fechamento
   router.put('/:id/solicitar-fechamento', isAuthenticated, async (req, res) => {
     const { id } = req.params;
-    const { mesa_id, forma_pagamento, desconto, acrescimo, valor_recebido, troco, total, num_pessoas, valor_por_pessoa, pagamentos_detalhados, cliente_telefone, balcao_imediato } = req.body;
+    const { mesa_id, forma_pagamento, desconto, acrescimo, valor_recebido, troco, total, num_pessoas, valor_por_pessoa, pagamentos_detalhados, cliente_telefone, balcao_imediato, finalizacao_direta } = req.body;
     try {
       let totalFinal = total;
       
@@ -1418,19 +1419,25 @@ module.exports = (ctx) => {
 
       const pagamentosStr = pagamentos_detalhados ? JSON.stringify(pagamentos_detalhados) : null;
       const formaPagamentoFinal = (num_pessoas > 1 && pagamentos_detalhados) ? 'Múltiplas' : (forma_pagamento || 'Dinheiro');
+      const isBalcaoImediatoFlag = Boolean(Number(balcao_imediato) === 1 || balcao_imediato === true);
+      const isFinalizacaoDireta = Boolean(finalizacao_direta === true || finalizacao_direta === 'true' || isBalcaoImediatoFlag);
 
-      await query(`UPDATE pedidos SET status = 'aguardando_fechamento', forma_pagamento = ?, desconto = ?, acrescimo = ?, valor_recebido = ?, troco = ?, total = ?, num_pessoas = ?, valor_por_pessoa = ?, cobrar_taxa = ?, fechamento_liberado = TRUE, fechamento_solicitado_em = COALESCE(fechamento_solicitado_em, CURRENT_TIMESTAMP), pagamentos_detalhados = ?, cliente_telefone = COALESCE(?, cliente_telefone), balcao_imediato = COALESCE(?, balcao_imediato) WHERE id = ?`, 
-        [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, (req.body.cobrar_taxa !== undefined ? (req.body.cobrar_taxa ? 1 : 0) : 1), pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
+      if (isFinalizacaoDireta) {
+        await query(`UPDATE pedidos SET forma_pagamento = ?, desconto = ?, acrescimo = ?, valor_recebido = ?, troco = ?, total = ?, num_pessoas = ?, valor_por_pessoa = ?, cobrar_taxa = ?, pagamentos_detalhados = ?, cliente_telefone = COALESCE(?, cliente_telefone), balcao_imediato = COALESCE(?, balcao_imediato) WHERE id = ?`, 
+          [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, (req.body.cobrar_taxa !== undefined ? (req.body.cobrar_taxa ? 1 : 0) : 1), pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
+      } else {
+        await query(`UPDATE pedidos SET status = 'aguardando_fechamento', forma_pagamento = ?, desconto = ?, acrescimo = ?, valor_recebido = ?, troco = ?, total = ?, num_pessoas = ?, valor_por_pessoa = ?, cobrar_taxa = ?, fechamento_liberado = TRUE, fechamento_solicitado_em = COALESCE(fechamento_solicitado_em, CURRENT_TIMESTAMP), pagamentos_detalhados = ?, cliente_telefone = COALESCE(?, cliente_telefone), balcao_imediato = COALESCE(?, balcao_imediato) WHERE id = ?`, 
+          [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, (req.body.cobrar_taxa !== undefined ? (req.body.cobrar_taxa ? 1 : 0) : 1), pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
       
-      if (mesa_id) await query("UPDATE mesas SET status = 'fechando' WHERE id = ?", [mesa_id]);
-      
-      await notifyStatus(id, mesa_id, 'aguardando_fechamento');
+        if (mesa_id) await query("UPDATE mesas SET status = 'fechando' WHERE id = ?", [mesa_id]);
+        await notifyStatus(id, mesa_id, 'aguardando_fechamento');
 
-      if (mesa_id) {
-          safePusherTrigger('garconnexpress', `fechamento-liberado-mesa-${mesa_id}`, {
-              pedido_id: id,
-              mensagem: "Seu cupom de conferência está disponível!"
-          }).catch(console.error);
+        if (mesa_id) {
+            safePusherTrigger('garconnexpress', `fechamento-liberado-mesa-${mesa_id}`, {
+                pedido_id: id,
+                mensagem: "Seu cupom de conferência está disponível!"
+            }).catch(console.error);
+        }
       }
 
       res.json({ success: true });
