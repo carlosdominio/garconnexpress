@@ -8307,12 +8307,10 @@ async function confirmarEntregaDelivery(id) {
         body: JSON.stringify({ status: 'aguardando_fechamento' })
       });
       if (res.ok) {
-        mostrarToast(isRetirada ? `🛍️ Retirada #${id} confirmada no balcão!` : `📦 Delivery #${id} marcado como entregue!`);
-        adicionarNotificacao(
-          isRetirada ? '🛍️ RETIRADA CONFIRMADA' : '📦 PEDIDO ENTREGUE',
-          isRetirada ? `Retirada #${id} retirada no balcão pelo cliente.` : `DELIVERY #${id} marcado como entregue ao cliente.`,
-          isRetirada ? '🛍️' : '📦'
-        );
+        const labelDeliv = isRetirada ? `Retirada #${id}` : `DELIVERY #${id}`;
+        const infoEntregaDeliv = montarDadosNotificacaoEntregaDeliveryRetirada({}, labelDeliv, isRetirada, pedido, false);
+        mostrarToast(infoEntregaDeliv.toastMsg);
+        adicionarNotificacao(infoEntregaDeliv.sinoTitulo, infoEntregaDeliv.sinoDesc, infoEntregaDeliv.sinoIcone);
         carregarPedidos();
       } else {
         if (String(window.adminMarcandoEntregaDeliveryId) === String(id)) window.adminMarcandoEntregaDeliveryId = null;
@@ -8447,7 +8445,7 @@ async function marcarPedidoEntregue(id) {
         });
 
         if (res.ok) {
-          mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'parcial'));
+          mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'parcial', prontosOuForaCozinha));
           carregarPedidos();
         }
       } else if (opcao === 'forcar') {
@@ -8462,7 +8460,8 @@ async function marcarPedidoEntregue(id) {
         });
 
         if (res.ok) {
-          mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'forcar'));
+          const itensForcados = itens.filter(i => i.status !== 'entregue' && i.status !== 'cancelado');
+          mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'forcar', itensForcados.length > 0 ? itensForcados : itens));
           carregarPedidos();
         } else {
           const errData = await res.json().catch(() => ({}));
@@ -8491,7 +8490,8 @@ async function marcarPedidoEntregue(id) {
         showLoadingMsg: isDelivery ? (isRetirada ? "Atualizando status para pronto p/ retirada no balcão..." : "Registrando que o pedido saiu para entrega com o motoboy, aguarde por favor...") : "Registrando a entrega dos itens e atualizando o consumo, aguarde por favor..."
       });
       if (res.ok) {
-        mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'total'));
+        const itensEntreguesTotal = itens.filter(i => i.status !== 'entregue' && i.status !== 'cancelado');
+        mostrarToast(obterMensagemToastEntregaAdmin(pedido, 'total', itensEntreguesTotal.length > 0 ? itensEntreguesTotal : itens));
         carregarPedidos();
       } else {
         const errData = await res.json().catch(() => ({}));
@@ -11095,77 +11095,102 @@ function montarDadosNotificacaoNovoPedido(data, p, nomeExibicao) {
 }
 window.montarDadosNotificacaoNovoPedido = montarDadosNotificacaoNovoPedido;
 
-function montarDadosNotificacaoServido(data, nMesa, pedMemoria) {
+function mesclarMetaNotificacaoPedido(data, pedMemoria) {
   const merged = Object.assign({}, pedMemoria || {}, data || {});
   if (!merged.mesa_tipo && pedMemoria && pedMemoria.mesa_tipo) merged.mesa_tipo = pedMemoria.mesa_tipo;
   if (!merged.observacao && pedMemoria && pedMemoria.observacao) merged.observacao = pedMemoria.observacao;
   if (!merged.garcom_id && pedMemoria && pedMemoria.garcom_id) merged.garcom_id = pedMemoria.garcom_id;
+  if (merged.is_comanda === undefined && pedMemoria && pedMemoria.is_comanda !== undefined) merged.is_comanda = pedMemoria.is_comanda;
+  if (merged.is_funcionario === undefined && pedMemoria && pedMemoria.is_funcionario !== undefined) merged.is_funcionario = pedMemoria.is_funcionario;
+  return merged;
+}
+
+function obterResumoItensNotificacaoComFallback(data, pedMemoria, preferActiveOnly = true) {
+  let itensLista = [];
+  if (data && Array.isArray(data.itens) && data.itens.length > 0) {
+    itensLista = data.itens;
+  } else if (pedMemoria && Array.isArray(pedMemoria.itens) && pedMemoria.itens.length > 0) {
+    const ativos = pedMemoria.itens.filter(i => i && String(i.status || '').toLowerCase() !== 'cancelado');
+    itensLista = (ativos.length > 0 || preferActiveOnly) ? ativos : pedMemoria.itens;
+  }
+  return formatarResumoItensNotificacao(itensLista);
+}
+
+function montarDadosNotificacaoServido(data, nMesa, pedMemoria) {
+  const merged = mesclarMetaNotificacaoPedido(data, pedMemoria);
   const cat = obterCategoriaNotificacaoPedido(merged, nMesa);
+  const resumoItens = obterResumoItensNotificacaoComFallback(data, pedMemoria, true);
+  const sufixoItens = resumoItens ? ` — ${resumoItens}` : '';
 
   if (cat.isFuncionario) {
     return {
       titulo: '💼 Consumo Entregue',
-      desc: `${nMesa} foi entregue ao colaborador!`,
+      desc: `${nMesa} foi entregue ao colaborador!${sufixoItens}`,
       icone: '💼',
-      toast: `💼 Entregue: ${nMesa}`
+      toast: `💼 Entregue: ${nMesa}${sufixoItens}`
     };
   }
   if (cat.isRetirada) {
     return {
       titulo: '🛍️ Pronto para Retirada',
-      desc: `${nMesa} está pronto para retirada no balcão!`,
+      desc: `${nMesa} está pronto para retirada no balcão!${sufixoItens}`,
       icone: '🛍️',
-      toast: `🛍️ Pronto para Retirada: ${nMesa}`
+      toast: `🛍️ Pronto para Retirada: ${nMesa}${sufixoItens}`
     };
   }
   if (cat.isDelivery) {
     return {
       titulo: '🛵 Saiu para Entrega',
-      desc: `${nMesa} está a caminho do cliente!`,
+      desc: `${nMesa} está a caminho do cliente!${sufixoItens}`,
       icone: '🛵',
-      toast: `🛵 Saiu para Entrega: ${nMesa}`
+      toast: `🛵 Saiu para Entrega: ${nMesa}${sufixoItens}`
     };
   }
   if (cat.isBalcao) {
     return {
       titulo: '🏪 Pedido Servido',
-      desc: `${nMesa} foi entregue no balcão!`,
+      desc: `${nMesa} foi entregue no balcão!${sufixoItens}`,
       icone: '🏪',
-      toast: `🏪 Servido: ${nMesa}`
+      toast: `🏪 Servido: ${nMesa}${sufixoItens}`
     };
   }
   return {
     titulo: '🍽️ Pedido Servido',
-    desc: `${nMesa} foi entregue na mesa!`,
+    desc: `${nMesa} foi entregue na mesa!${sufixoItens}`,
     icone: '🍽️',
-    toast: `🍽️ Servido: ${nMesa}`
+    toast: `🍽️ Servido: ${nMesa}${sufixoItens}`
   };
 }
 window.montarDadosNotificacaoServido = montarDadosNotificacaoServido;
 
-function obterMensagemToastEntregaAdmin(pedido, tipoAcao = 'total') {
+function obterMensagemToastEntregaAdmin(pedido, tipoAcao = 'total', itensEntrega = null) {
   const cat = obterCategoriaNotificacaoPedido(pedido);
+  const listaItens = Array.isArray(itensEntrega) && itensEntrega.length > 0
+    ? itensEntrega
+    : ((pedido && Array.isArray(pedido.itens) && pedido.itens.length > 0)
+        ? pedido.itens.filter(i => i && String(i.status || '').toLowerCase() !== 'cancelado')
+        : []);
+  const resumoItens = formatarResumoItensNotificacao(listaItens);
+  const sufixoItens = resumoItens ? ` — ${resumoItens}` : '';
+
+  let baseMsg = '🍽️ Pedido entregue na mesa!';
   if (cat.isFuncionario) {
-    if (tipoAcao === 'parcial') return '💼 Itens prontos entregues ao colaborador!';
-    if (tipoAcao === 'forcar') return '💼 Entrega total confirmada ao colaborador!';
-    return '💼 Consumo entregue ao colaborador!';
+    if (tipoAcao === 'parcial') baseMsg = '💼 Itens prontos entregues ao colaborador!';
+    else if (tipoAcao === 'forcar') baseMsg = '💼 Entrega total confirmada ao colaborador!';
+    else baseMsg = '💼 Consumo entregue ao colaborador!';
+  } else if (cat.isRetirada) {
+    baseMsg = (tipoAcao === 'parcial') ? '🛍️ Itens prontos para retirada!' : '🛍️ Pedido pronto para retirada no balcão!';
+  } else if (cat.isDelivery) {
+    baseMsg = (tipoAcao === 'forcar') ? '🛵 Entrega total de delivery confirmada!' : '🛵 Enviado para entrega!';
+  } else if (cat.isBalcao) {
+    if (tipoAcao === 'parcial') baseMsg = '🏪 Itens prontos entregues no balcão!';
+    else if (tipoAcao === 'forcar') baseMsg = '🏪 Entrega total confirmada no balcão!';
+    else baseMsg = '🏪 Pedido entregue no balcão!';
+  } else {
+    if (tipoAcao === 'parcial') baseMsg = '🍽️ Itens prontos entregues na mesa!';
+    else if (tipoAcao === 'forcar') baseMsg = '🍽️ Entrega total confirmada na mesa!';
   }
-  if (cat.isRetirada) {
-    if (tipoAcao === 'parcial') return '🛍️ Itens prontos para retirada!';
-    return '🛍️ Pedido pronto para retirada no balcão!';
-  }
-  if (cat.isDelivery) {
-    if (tipoAcao === 'forcar') return '🛵 Entrega total de delivery confirmada!';
-    return '🛵 Enviado para entrega!';
-  }
-  if (cat.isBalcao) {
-    if (tipoAcao === 'parcial') return '🏪 Itens prontos entregues no balcão!';
-    if (tipoAcao === 'forcar') return '🏪 Entrega total confirmada no balcão!';
-    return '🏪 Pedido entregue no balcão!';
-  }
-  if (tipoAcao === 'parcial') return '🍽️ Itens prontos entregues na mesa!';
-  if (tipoAcao === 'forcar') return '🍽️ Entrega total confirmada na mesa!';
-  return '🍽️ Pedido entregue na mesa!';
+  return `${baseMsg}${sufixoItens}`;
 }
 window.obterMensagemToastEntregaAdmin = obterMensagemToastEntregaAdmin;
 
@@ -11258,26 +11283,10 @@ function formatarLocalPedidoParaNotificacao(pedido, fallbackId = null) {
 window.formatarLocalPedidoParaNotificacao = formatarLocalPedidoParaNotificacao;
 
 function montarDadosNotificacaoCancelamento(data, localLabel, pedMemoria = null) {
-  const merged = Object.assign({}, pedMemoria || {}, data || {});
-  if (!merged.mesa_tipo && pedMemoria && pedMemoria.mesa_tipo) merged.mesa_tipo = pedMemoria.mesa_tipo;
-  if (!merged.observacao && pedMemoria && pedMemoria.observacao) merged.observacao = pedMemoria.observacao;
-  if (!merged.garcom_id && pedMemoria && pedMemoria.garcom_id) merged.garcom_id = pedMemoria.garcom_id;
-  if (merged.is_comanda === undefined && pedMemoria && pedMemoria.is_comanda !== undefined) merged.is_comanda = pedMemoria.is_comanda;
-  if (merged.is_funcionario === undefined && pedMemoria && pedMemoria.is_funcionario !== undefined) merged.is_funcionario = pedMemoria.is_funcionario;
-
+  const merged = mesclarMetaNotificacaoPedido(data, pedMemoria);
   const cat = obterCategoriaNotificacaoPedido(merged, localLabel);
 
-  let itensLista = [];
-  if (data && Array.isArray(data.itens) && data.itens.length > 0) {
-    itensLista = data.itens;
-  } else if (pedMemoria && Array.isArray(pedMemoria.itens) && pedMemoria.itens.length > 0) {
-    const temAtivo = pedMemoria.itens.some(i => i && String(i.status || '').toLowerCase() !== 'cancelado');
-    itensLista = temAtivo
-      ? pedMemoria.itens.filter(i => i && String(i.status || '').toLowerCase() !== 'cancelado')
-      : pedMemoria.itens;
-  }
-
-  let resumoItens = formatarResumoItensNotificacao(itensLista);
+  let resumoItens = obterResumoItensNotificacaoComFallback(data, pedMemoria, false);
   if (!resumoItens && data && data.detalhes_edicao) {
     resumoItens = String(data.detalhes_edicao).replace(/^[❌🗑️➖\s]+/, '').trim();
   }
@@ -11316,6 +11325,58 @@ function montarDadosNotificacaoCancelamento(data, localLabel, pedMemoria = null)
   };
 }
 window.montarDadosNotificacaoCancelamento = montarDadosNotificacaoCancelamento;
+
+function montarDadosNotificacaoPronto(data, labelMesa, pedMemoria = null) {
+  const merged = mesclarMetaNotificacaoPedido(data, pedMemoria);
+  const cat = obterCategoriaNotificacaoPedido(merged, labelMesa);
+  const msgCompleta = (data && data.mensagem) ? String(data.mensagem) : '';
+  const isChurrasco = Boolean(
+    (data && data.setor === 'churrasqueiro') ||
+    msgCompleta.includes('Churrasqueiro') ||
+    msgCompleta.includes('🍢') ||
+    msgCompleta.toLowerCase().includes('churrasco')
+  );
+  const emoji = isChurrasco ? '🍢' : '🍳';
+  const local = isChurrasco ? 'Churrasqueiro' : 'Cozinha';
+  const resumoItens = obterResumoItensNotificacaoComFallback(data, pedMemoria, true);
+  const sufixoItens = resumoItens ? ` — ${resumoItens}` : '';
+  const msgBase = cat.isFuncionario ? `${labelMesa} está pronto para consumo!` : `${labelMesa} está pronto!`;
+
+  return {
+    sinoTitulo: `${emoji} PEDIDO PRONTO`,
+    sinoIcone: emoji,
+    sinoDesc: `${msgBase}${sufixoItens}`,
+    toastMsg: `${emoji} PRONTO: ${labelMesa}${sufixoItens}`,
+    alertaTitulo: `${emoji} ${local}`,
+    local,
+    resumoItens
+  };
+}
+window.montarDadosNotificacaoPronto = montarDadosNotificacaoPronto;
+
+function montarDadosNotificacaoEntregaDeliveryRetirada(data, localLabel, isRetirada, pedMemoria = null, viaMotoboy = false) {
+  const resumoItens = obterResumoItensNotificacaoComFallback(data, pedMemoria, true);
+  const sufixoItens = resumoItens ? ` — ${resumoItens}` : '';
+  if (isRetirada) {
+    return {
+      sinoTitulo: '🛍️ RETIRADA CONFIRMADA',
+      sinoIcone: '🛍️',
+      sinoDesc: `${localLabel} retirada no balcão pelo cliente.${sufixoItens}`,
+      toastMsg: `🛍️ Retirada confirmada: ${localLabel}${sufixoItens}`
+    };
+  }
+  return {
+    sinoTitulo: '📦 PEDIDO ENTREGUE',
+    sinoIcone: '📦',
+    sinoDesc: viaMotoboy
+      ? `📍 Local: ${localLabel}${sufixoItens}\n✓ O motoboy confirmou a entrega ao cliente.`
+      : `${localLabel} marcado como entregue ao cliente.${sufixoItens}`,
+    toastMsg: viaMotoboy
+      ? `📦 Pedido Entregue: ${localLabel}${sufixoItens}`
+      : `📦 Delivery ${localLabel} marcado como entregue!${sufixoItens}`
+  };
+}
+window.montarDadosNotificacaoEntregaDeliveryRetirada = montarDadosNotificacaoEntregaDeliveryRetirada;
 
 async function configurarPusher() {
   if (pusherInstancia) return;
@@ -11544,31 +11605,31 @@ async function configurarPusher() {
       tocarNotificacao(); 
       iniciarPiscarTitulo();
 
+      const pedMemPronto = (Array.isArray(pedidos) && data.pedido_id)
+        ? pedidos.find(x => x && String(x.id) === String(data.pedido_id))
+        : null;
+      const mergedPronto = mesclarMetaNotificacaoPedido(data, pedMemPronto);
       const mesa = data.mesa_numero || 'X';
-      const isFuncPronto = !!data.is_funcionario || (data.tipo === 'funcionario') || /^(func|staff|f-)/i.test(mesa) || (data.pedido && isPedidoFuncionario(data.pedido));
+      const isDelivPronto = mergedPronto.garcom_id === 'DELIVERY' || String(mesa).toUpperCase().includes('DELIVERY');
+      const isRetPronto = isDelivPronto && typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal(mergedPronto);
+      const isFuncPronto = !!data.is_funcionario || (data.tipo === 'funcionario') || (data.mesa_tipo === 'funcionario') || /^(func|staff|f-)/i.test(mesa) || (pedMemPronto && isPedidoFuncionario(pedMemPronto));
       let labelMesa = '';
       if (isFuncPronto) {
-        const fn = extrairNomeLimpoFuncionario(data.funcionario_nome || (data.pedido ? extrairNomeLimpoFuncionario(data.pedido) : mesa));
+        const fn = extrairNomeLimpoFuncionario(data.funcionario_nome || (pedMemPronto ? extrairNomeLimpoFuncionario(pedMemPronto) : mesa));
         labelMesa = `Funcionário: ${fn} (#${data.pedido_id})`;
-      } else if (mesa.includes('DELIVERY')) {
-        labelMesa = mesa;
+      } else if (isDelivPronto) {
+        labelMesa = `${isRetPronto ? 'Retirada' : 'DELIVERY'} #${data.pedido_id}`;
       } else if (mesa === 'BALCÃO' || mesa === 'Balcão') {
         labelMesa = `Balcão (#${data.pedido_id})`;
       } else {
-        labelMesa = `${formatarNomeMesaNotificacao(mesa, data.is_comanda, { mesa_tipo: data.mesa_tipo })} (#${data.pedido_id})`;
+        labelMesa = `${formatarNomeMesaNotificacao(mesa, mergedPronto.is_comanda, { mesa_tipo: mergedPronto.mesa_tipo })} (#${data.pedido_id})`;
       }
-      const msgSimples = isFuncPronto ? `${labelMesa} está pronto para consumo!` : `${labelMesa} está pronto!`;
-      
-      // Diferencia se veio do Churrasqueiro ou Cozinha
-      const msgCompleta = data.mensagem || '';
-      const isChurrasco = msgCompleta.includes('Churrasqueiro') || msgCompleta.includes('🍢') || msgCompleta.includes('churrasco');
-      const emoji = isChurrasco ? '🍢' : '🍳';
-      const local = isChurrasco ? 'Churrasqueiro' : 'Cozinha';
 
-      adicionarNotificacao(`${emoji} PEDIDO PRONTO`, msgSimples, emoji);
-      exibirNotificacaoNativa(`${emoji} PEDIDO PRONTO`, msgSimples, `mesa-${data.mesa_id}`);
-      mostrarToast(`${emoji} PRONTO: ${labelMesa}`);
-      mostrarAlerta(msgSimples, `${emoji} ${local}`, emoji);
+      const infoPronto = montarDadosNotificacaoPronto(data, labelMesa, pedMemPronto);
+      adicionarNotificacao(infoPronto.sinoTitulo, infoPronto.sinoDesc, infoPronto.sinoIcone);
+      exibirNotificacaoNativa(infoPronto.sinoTitulo, infoPronto.sinoDesc, `mesa-${data.mesa_id || data.pedido_id}`, infoPronto.sinoIcone);
+      mostrarToast(infoPronto.toastMsg);
+      mostrarAlerta(infoPronto.sinoDesc, infoPronto.alertaTitulo, infoPronto.sinoIcone);
 
       clearTimeout(timeoutPusher);
       timeoutPusher = setTimeout(() => {
@@ -11735,13 +11796,9 @@ async function configurarPusher() {
             timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
             return;
           }
-          if (isRetiradaEvtBase) {
-            adicionarNotificacao('🛍️ RETIRADA CONFIRMADA', `${nMesa} retirada no balcão pelo cliente.`, '🛍️');
-            mostrarToast(`🛍️ Retirada confirmada: ${nMesa}`);
-          } else {
-            adicionarNotificacao('📦 PEDIDO ENTREGUE', `📍 Local: ${nMesa}\n✓ O motoboy confirmou a entrega ao cliente.`, '📦');
-            mostrarToast(`📦 Pedido Entregue: ${nMesa}`);
-          }
+          const infoEntDeliv = montarDadosNotificacaoEntregaDeliveryRetirada(data, nMesa, isRetiradaEvtBase, pedMemEvt, true);
+          adicionarNotificacao(infoEntDeliv.sinoTitulo, infoEntDeliv.sinoDesc, infoEntDeliv.sinoIcone);
+          mostrarToast(infoEntDeliv.toastMsg);
           return;
         }
 

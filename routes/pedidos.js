@@ -18,6 +18,7 @@ module.exports = (ctx) => {
     formatarNumeroBalcaoComanda,
     formatarDetalhesItensEntregues,
     normalizarItensParaNotificacao: ctxNormalizarItensParaNotificacao,
+    buscarItensPedidoParaNotificacao: ctxBuscarItensPedidoParaNotificacao,
     calcularDetalhesEdicaoPedido,
     obterMetaPedidoParaPusher,
     getTaxaServicoMultiplicador,
@@ -46,6 +47,15 @@ module.exports = (ctx) => {
         nome: i.nome || `Item #${i.menu_id || ''}`,
         qtd: Number(i.qtd !== undefined ? i.qtd : i.quantidade) || 1
       }));
+  });
+
+  const buscarItensPedidoParaNotificacao = ctxBuscarItensPedidoParaNotificacao || (async (pedidoId) => {
+    if (!pedidoId) return [];
+    const res = await query(
+      "SELECT pi.menu_id, pi.quantidade, pi.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? AND LOWER(COALESCE(pi.status, 'pendente')) != 'cancelado'",
+      [pedidoId]
+    );
+    return normalizarItensParaNotificacao(res.rows || []);
   });
 
   const router = express.Router();
@@ -673,7 +683,11 @@ module.exports = (ctx) => {
         }).catch(console.error);
 
         const temPendente = itensRestantes.some(i => i.status === 'pendente');
-        if (!temPendente) { await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [item.pedido_id]); await notifyStatus(item.pedido_id, null, 'servido'); }
+        if (!temPendente) {
+          await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [item.pedido_id]);
+          const itensRestServ = await buscarItensPedidoParaNotificacao(item.pedido_id);
+          await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensRestServ });
+        }
         else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, false, false, { itens_removidos: itensCanceladosUnico });
       }
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
@@ -1871,82 +1885,83 @@ module.exports = (ctx) => {
   // POST /api/pedidos/transferir-mesa
   router.post('/transferir-mesa', isAuthenticated, transferirMesaHandler);
 
+  async function processarProntoPorSetor(id, { setor, filtroSql, emoji, nomeLocal }) {
+    const itensProntosRows = (await query(`
+      SELECT pi.menu_id, pi.quantidade, pi.status, COALESCE(m.nome, 'Item') as nome
+      FROM pedido_itens pi
+      LEFT JOIN menu m ON pi.menu_id = m.id
+      WHERE pi.pedido_id = ? AND pi.status = 'pendente'
+      AND pi.menu_id IN (SELECT id FROM menu m WHERE ${filtroSql})
+    `, [id])).rows || [];
+
+    await query(`
+      UPDATE pedido_itens SET status = 'pronto' 
+      WHERE pedido_id = ? AND status = 'pendente' 
+      AND menu_id IN (
+        SELECT id FROM menu m WHERE ${filtroSql}
+      )
+    `, [id]);
+
+    const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+    const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
+    if (todosProntos) {
+      await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
+    }
+
+    const metaPronto = await obterMetaPedidoParaPusher(id);
+    const mesaExibicao = metaPronto.garcom_id === 'DELIVERY'
+      ? `DELIVERY #${id}`
+      : (metaPronto.mesa_numero || 'BALCÃO');
+    const itensProntosPayload = itensProntosRows.length > 0
+      ? normalizarItensParaNotificacao(itensProntosRows)
+      : await buscarItensPedidoParaNotificacao(id);
+
+    await safePusherTrigger('garconnexpress', 'pedido-pronto', {
+      pedido_id: id,
+      mesa_id: metaPronto.mesa_id,
+      mesa_numero: mesaExibicao,
+      mesa_tipo: metaPronto.mesa_tipo,
+      is_comanda: metaPronto.is_comanda,
+      is_funcionario: metaPronto.is_funcionario,
+      funcionario_nome: metaPronto.funcionario_nome,
+      observacao: metaPronto.observacao,
+      garcom_id: metaPronto.garcom_id,
+      setor,
+      itens: itensProntosPayload,
+      mensagem: `${emoji} Pedido ${mesaExibicao} está pronto ${nomeLocal}!`
+    });
+
+    await notifyStatus(id, null, 'pronto', null, null, null, null, {
+      itens: itensProntosPayload,
+      observacao: metaPronto.observacao
+    });
+    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+  }
+
   // PUT /api/pedidos/:id/cozinha-pronto
   router.put('/:id/cozinha-pronto', statusLimiter || ((req, res, next) => next()), isAuthenticated, async (req, res) => {
-    const { id } = req.params;
     try {
       const filterCozinha = await getFilterCozinha();
-      await query(`
-        UPDATE pedido_itens SET status = 'pronto' 
-        WHERE pedido_id = ? AND status = 'pendente' 
-        AND menu_id IN (
-          SELECT id FROM menu m WHERE ${filterCozinha}
-        )
-      `, [id]);
-      
-      const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
-      const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
-      
-      if (todosProntos) {
-        await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
-      }
-
-      const pedido = (await query("SELECT p.garcom_id, p.cliente_telefone, m.numero as mesa_numero FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.id = ?", [id])).rows[0];
-      let mesaExibicao = 'BALCÃO';
-      if (pedido) {
-        if (pedido.garcom_id === 'DELIVERY') mesaExibicao = `DELIVERY #${id}`;
-        else mesaExibicao = pedido.mesa_numero ? `Mesa ${pedido.mesa_numero}` : 'BALCÃO';
-      }
-      
-      await safePusherTrigger('garconnexpress', 'pedido-pronto', { 
-        pedido_id: id, 
-        mesa_numero: mesaExibicao,
-        garcom_id: pedido ? pedido.garcom_id : null,
-        mensagem: `🍳 Pedido ${mesaExibicao} está pronto na Cozinha!` 
+      await processarProntoPorSetor(req.params.id, {
+        setor: 'cozinha',
+        filtroSql: filterCozinha,
+        emoji: '🍳',
+        nomeLocal: 'na Cozinha'
       });
-
-      await notifyStatus(id, null, 'pronto');
-      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
   // PUT /api/pedidos/:id/churrasco-pronto
   router.put('/:id/churrasco-pronto', statusLimiter || ((req, res, next) => next()), isAuthenticated, async (req, res) => {
-    const { id } = req.params;
     try {
       const filterChurrasco = await getFilterChurrasco();
-      await query(`
-        UPDATE pedido_itens SET status = 'pronto' 
-        WHERE pedido_id = ? AND status = 'pendente' 
-        AND menu_id IN (
-          SELECT id FROM menu m WHERE ${filterChurrasco}
-        )
-      `, [id]);
-      
-      const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
-      const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
-      
-      if (todosProntos) {
-        await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
-      }
-
-      const pedido = (await query("SELECT p.garcom_id, p.cliente_telefone, m.numero as mesa_numero FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.id = ?", [id])).rows[0];
-      let mesaExibicao = 'BALCÃO';
-      if (pedido) {
-        if (pedido.garcom_id === 'DELIVERY') mesaExibicao = `DELIVERY #${id}`;
-        else mesaExibicao = pedido.mesa_numero ? `Mesa ${pedido.mesa_numero}` : 'BALCÃO';
-      }
-      
-      await safePusherTrigger('garconnexpress', 'pedido-pronto', { 
-        pedido_id: id, 
-        mesa_numero: mesaExibicao,
-        garcom_id: pedido ? pedido.garcom_id : null,
-        mensagem: `🍢 Pedido ${mesaExibicao} está pronto no Churrasqueiro!` 
+      await processarProntoPorSetor(req.params.id, {
+        setor: 'churrasqueiro',
+        filtroSql: filterChurrasco,
+        emoji: '🍢',
+        nomeLocal: 'no Churrasqueiro'
       });
-
-      await notifyStatus(id, null, 'pronto');
-      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
@@ -2008,11 +2023,17 @@ module.exports = (ctx) => {
       const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
       const todosEntregues = itens.every(i => i.status === 'entregue' || i.status === 'cancelado');
       
-      const pedidoObj = (await query("SELECT mesa_id, garcom_id FROM pedidos WHERE id = ?", [id])).rows[0];
+      const pedidoObj = (await query("SELECT mesa_id, garcom_id, observacao FROM pedidos WHERE id = ?", [id])).rows[0];
 
       if (todosEntregues) {
         await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [id]);
-        await notifyStatus(id, null, 'servido');
+        const itensServidos = itensMarcadosEntrega.length > 0
+          ? normalizarItensParaNotificacao(itensMarcadosEntrega)
+          : await buscarItensPedidoParaNotificacao(id);
+        await notifyStatus(id, null, 'servido', null, null, null, null, {
+          itens: itensServidos,
+          observacao: pedidoObj ? (pedidoObj.observacao || null) : null
+        });
       } else {
         const detalhesEntrega = formatarDetalhesItensEntregues(itensMarcadosEntrega);
         if (detalhesEntrega) {
@@ -2046,11 +2067,17 @@ module.exports = (ctx) => {
 
       const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
       const todosEntregues = itens.every(i => i.status === 'entregue' || i.status === 'cancelado');
-      const pedidoObj = (await query("SELECT mesa_id, garcom_id FROM pedidos WHERE id = ?", [id])).rows[0];
+      const pedidoObj = (await query("SELECT mesa_id, garcom_id, observacao FROM pedidos WHERE id = ?", [id])).rows[0];
 
       if (todosEntregues) {
         await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [id]);
-        await notifyStatus(id, null, 'servido');
+        const itensServidos = itemEntregueInfo
+          ? normalizarItensParaNotificacao([itemEntregueInfo])
+          : await buscarItensPedidoParaNotificacao(id);
+        await notifyStatus(id, null, 'servido', null, null, null, null, {
+          itens: itensServidos,
+          observacao: pedidoObj ? (pedidoObj.observacao || null) : null
+        });
       } else {
         const detalhesEntrega = itemEntregueInfo ? formatarDetalhesItensEntregues([itemEntregueInfo]) : null;
         if (detalhesEntrega) {
@@ -2324,13 +2351,16 @@ module.exports = (ctx) => {
         });
       }
       
-      const extraStatusCancelPayload = status === 'cancelado'
+      const itensDeliveryAguardando = (status === 'aguardando_fechamento' && pm && pm.garcom_id === 'DELIVERY')
+        ? await buscarItensPedidoParaNotificacao(id)
+        : undefined;
+      const extraStatusPayload = (status === 'cancelado' || itensDeliveryAguardando !== undefined)
         ? {
-            itens: txResult.itensCancelados || [],
+            itens: status === 'cancelado' ? (txResult.itensCancelados || []) : itensDeliveryAguardando,
             observacao: pm ? (pm.observacao || null) : null
           }
         : undefined;
-      await notifyStatus(id, pm ? pm.mesa_id : null, status, mesaNum, null, null, null, extraStatusCancelPayload);
+      await notifyStatus(id, pm ? pm.mesa_id : null, status, mesaNum, null, null, null, extraStatusPayload);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }

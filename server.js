@@ -2796,6 +2796,18 @@ function normalizarItensParaNotificacao(itensRows) {
 }
 
 /**
+ * Busca itens ativos do pedido com nome no cardapio para enriquecer notificacoes.
+ */
+async function buscarItensPedidoParaNotificacao(pedidoId) {
+  if (!pedidoId) return [];
+  const res = await query(
+    "SELECT pi.menu_id, pi.quantidade, pi.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? AND LOWER(COALESCE(pi.status, 'pendente')) != 'cancelado'",
+    [pedidoId]
+  );
+  return normalizarItensParaNotificacao(res.rows || []);
+}
+
+/**
  * Calcula alteracoes de quantidade, substituicoes, observacao, preco especial e entrega ao editar um pedido.
  */
 function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPedidoAntes, obsPedidoDepois, req }) {
@@ -3035,14 +3047,16 @@ async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null
     let funcionarioNomeFlag = null;
     let isComandaFlag = 0;
     let mesaTipoFlag = null;
+    let observacaoFlag = null;
 
     // Prioridade: Se temos o ID do pedido, buscamos os dados reais para evitar rotular Delivery como Balcão
     if (pedidoId) {
-      const res = await query("SELECT m.id as mesa_id, m.numero as mesa_numero, m.tipo as mesa_tipo, m.is_comanda, m.is_funcionario as m_is_funcionario, m.funcionario_nome as m_funcionario_nome, p.garcom_id, p.is_comanda as p_is_comanda, p.is_funcionario as p_is_funcionario, p.funcionario_nome as p_funcionario_nome, p.mesa_numero as p_mesa_numero FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [pedidoId]);
+      const res = await query("SELECT m.id as mesa_id, m.numero as mesa_numero, m.tipo as mesa_tipo, m.is_comanda, m.is_funcionario as m_is_funcionario, m.funcionario_nome as m_funcionario_nome, p.garcom_id, p.is_comanda as p_is_comanda, p.is_funcionario as p_is_funcionario, p.funcionario_nome as p_funcionario_nome, p.mesa_numero as p_mesa_numero, p.observacao as p_observacao FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [pedidoId]);
       if (res.rows[0]) {
         garcomId = res.rows[0].garcom_id;
         finalMesaId = finalMesaId || res.rows[0].mesa_id;
         mesaTipoFlag = res.rows[0].mesa_tipo || null;
+        observacaoFlag = res.rows[0].p_observacao || null;
         isComandaFlag = (res.rows[0].is_comanda == 1 || res.rows[0].is_comanda === true || res.rows[0].p_is_comanda == 1 || res.rows[0].p_is_comanda === true) ? 1 : 0;
         const rawNomePedidoOuMesa = res.rows[0].mesa_numero || res.rows[0].p_mesa_numero || '';
         const isBalcaoComanda = (mesaTipoFlag === 'balcao') || /^comanda\s*balc[aã]o\b/i.test(String(rawNomePedidoOuMesa).trim()) || (/balc[aã]o\s+.+/i.test(String(rawNomePedidoOuMesa).trim()));
@@ -3093,6 +3107,7 @@ async function notifyStatus(pedidoId, mesaDbId, status, mesaNumPredefined = null
       mesa_id: finalMesaId, 
       mesa_numero: mesaNum, 
       mesa_tipo: mesaTipoFlag,
+      observacao: observacaoFlag,
       is_comanda: isComandaFlag,
       is_funcionario: isFuncionarioFlag,
       funcionario_nome: funcionarioNomeFlag,
@@ -4513,88 +4528,81 @@ async function notifyDeliveryStatusToBot(number, status, pedidoId, tempo = null,
   }
 }
 
+async function marcarSetorProntoEemitirNotificacao(id, { setor, filtroSql, emoji, nomeLocal }) {
+  const itensProntosRows = (await query(`
+    SELECT pi.menu_id, pi.quantidade, pi.status, COALESCE(m.nome, 'Item') as nome
+    FROM pedido_itens pi
+    LEFT JOIN menu m ON pi.menu_id = m.id
+    WHERE pi.pedido_id = ? AND pi.status = 'pendente'
+    AND pi.menu_id IN (SELECT id FROM menu m WHERE ${filtroSql})
+  `, [id])).rows || [];
+
+  await query(`
+    UPDATE pedido_itens SET status = 'pronto' 
+    WHERE pedido_id = ? AND status = 'pendente' 
+    AND menu_id IN (
+      SELECT id FROM menu m WHERE ${filtroSql}
+    )
+  `, [id]);
+
+  const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+  const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
+  if (todosProntos) {
+    await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
+  }
+
+  const metaPronto = await obterMetaPedidoParaPusher(id);
+  const mesaExibicao = metaPronto.garcom_id === 'DELIVERY'
+    ? `DELIVERY #${id}`
+    : (metaPronto.mesa_numero || 'BALCÃO');
+  const itensProntosPayload = itensProntosRows.length > 0
+    ? normalizarItensParaNotificacao(itensProntosRows)
+    : await buscarItensPedidoParaNotificacao(id);
+
+  await safePusherTrigger('garconnexpress', 'pedido-pronto', {
+    pedido_id: id,
+    mesa_id: metaPronto.mesa_id,
+    mesa_numero: mesaExibicao,
+    mesa_tipo: metaPronto.mesa_tipo,
+    is_comanda: metaPronto.is_comanda,
+    is_funcionario: metaPronto.is_funcionario,
+    funcionario_nome: metaPronto.funcionario_nome,
+    observacao: metaPronto.observacao,
+    garcom_id: metaPronto.garcom_id,
+    setor,
+    itens: itensProntosPayload,
+    mensagem: `${emoji} Pedido ${mesaExibicao} está pronto ${nomeLocal}!`
+  });
+
+  await notifyStatus(id, null, 'pronto', null, null, null, null, {
+    itens: itensProntosPayload,
+    observacao: metaPronto.observacao
+  });
+  await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+}
+
 app.put('/api/pedidos/:id/cozinha-pronto', statusLimiter, isAuthenticated, async (req, res) => {
-  const { id } = req.params;
   try {
     const filterCozinha = await getFilterCozinha();
-    
-    // Marca apenas os itens pendentes da cozinha como 'pronto'
-    await query(`
-      UPDATE pedido_itens SET status = 'pronto' 
-      WHERE pedido_id = ? AND status = 'pendente' 
-      AND menu_id IN (
-        SELECT id FROM menu m WHERE ${filterCozinha}
-      )
-    `, [id]);
-    
-    // Verifica se todos os itens estão pelo menos como 'pronto' ou 'entregue'
-    const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
-    const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
-    
-    if (todosProntos) {
-      await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
-    }
-
-    // Notifica admin e garçom
-    const pedido = (await query("SELECT p.garcom_id, p.cliente_telefone, m.numero as mesa_numero FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.id = ?", [id])).rows[0];
-    let mesaExibicao = 'BALCÃO';
-    if (pedido) {
-      if (pedido.garcom_id === 'DELIVERY') mesaExibicao = `DELIVERY #${id}`;
-      else mesaExibicao = pedido.mesa_numero ? `Mesa ${pedido.mesa_numero}` : 'BALCÃO';
-    }
-    
-    await safePusherTrigger('garconnexpress', 'pedido-pronto', { 
-      pedido_id: id, 
-      mesa_numero: mesaExibicao,
-      garcom_id: pedido ? pedido.garcom_id : null,
-      mensagem: `🍳 Pedido ${mesaExibicao} está pronto na Cozinha!` 
+    await marcarSetorProntoEemitirNotificacao(req.params.id, {
+      setor: 'cozinha',
+      filtroSql: filterCozinha,
+      emoji: '🍳',
+      nomeLocal: 'na Cozinha'
     });
-
-    await notifyStatus(id, null, 'pronto');
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
 app.put('/api/pedidos/:id/churrasco-pronto', statusLimiter, isAuthenticated, async (req, res) => {
-  const { id } = req.params;
   try {
     const filterChurrasco = await getFilterChurrasco();
-    
-    // Marca apenas os itens pendentes do churrasco como 'pronto'
-    await query(`
-      UPDATE pedido_itens SET status = 'pronto' 
-      WHERE pedido_id = ? AND status = 'pendente' 
-      AND menu_id IN (
-        SELECT id FROM menu m WHERE ${filterChurrasco}
-      )
-    `, [id]);
-    
-    // Verifica se todos os itens estão pelo menos como 'pronto' ou 'entregue'
-    const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
-    const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
-    
-    if (todosProntos) {
-      await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
-    }
-
-    // Notifica admin e garçom
-    const pedido = (await query("SELECT p.garcom_id, p.cliente_telefone, m.numero as mesa_numero FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.id = ?", [id])).rows[0];
-    let mesaExibicao = 'BALCÃO';
-    if (pedido) {
-      if (pedido.garcom_id === 'DELIVERY') mesaExibicao = `DELIVERY #${id}`;
-      else mesaExibicao = pedido.mesa_numero ? `Mesa ${pedido.mesa_numero}` : 'BALCÃO';
-    }
-    
-    await safePusherTrigger('garconnexpress', 'pedido-pronto', { 
-      pedido_id: id, 
-      mesa_numero: mesaExibicao,
-      garcom_id: pedido ? pedido.garcom_id : null,
-      mensagem: `🍢 Pedido ${mesaExibicao} está pronto no Churrasqueiro!` 
+    await marcarSetorProntoEemitirNotificacao(req.params.id, {
+      setor: 'churrasqueiro',
+      filtroSql: filterChurrasco,
+      emoji: '🍢',
+      nomeLocal: 'no Churrasqueiro'
     });
-
-    await notifyStatus(id, null, 'pronto');
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
@@ -4788,7 +4796,10 @@ app.put('/api/pedidos/:id/marcar-entregue', statusLimiter, isAuthenticated, asyn
     if (parseInt(pendentesCount) === 0) {
       if (prevStatus !== 'servido') {
         await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [id]);
-        await notifyStatus(id, null, 'servido');
+        const itensServidos = itensMarcadosEntrega.length > 0
+          ? normalizarItensParaNotificacao(itensMarcadosEntrega)
+          : await buscarItensPedidoParaNotificacao(id);
+        await notifyStatus(id, null, 'servido', null, null, null, null, { itens: itensServidos });
       }
     } else {
       const detalhesEntrega = formatarDetalhesItensEntregues(itensMarcadosEntrega);
@@ -4822,7 +4833,10 @@ app.put('/api/pedidos/:id/itens/:itemId/entregar', statusLimiter, isAuthenticate
 
     if (todosEntregues) {
       await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [id]);
-      await notifyStatus(id, null, 'servido');
+      const itensServidos = itemEntregueInfo
+        ? normalizarItensParaNotificacao([itemEntregueInfo])
+        : await buscarItensPedidoParaNotificacao(id);
+      await notifyStatus(id, null, 'servido', null, null, null, null, { itens: itensServidos });
     } else {
       const detalhesEntrega = itemEntregueInfo ? formatarDetalhesItensEntregues([itemEntregueInfo]) : null;
       await notifyStatus(id, null, 'itens_atualizados', null, detalhesEntrega);
@@ -4877,7 +4891,8 @@ app.put('/api/itens/:id/pronto', isAuthenticated, async (req, res) => {
     if (pendentes.length === 0) {
       if (prevStatus !== 'servido') {
         await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [item.pedido_id]);
-        await notifyStatus(item.pedido_id, null, 'servido');
+        const itensServidos = await buscarItensPedidoParaNotificacao(item.pedido_id);
+        await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensServidos });
       }
     } else {
       const detalhesEntrega = formatarDetalhesItensEntregues([item]);
@@ -5741,7 +5756,11 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
       }).catch(console.error);
 
       const temPendente = itensRestantes.some(i => i.status === 'pendente');
-      if (!temPendente) { await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [item.pedido_id]); await notifyStatus(item.pedido_id, null, 'servido'); }
+      if (!temPendente) {
+        await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [item.pedido_id]);
+        const itensRestServ = await buscarItensPedidoParaNotificacao(item.pedido_id);
+        await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensRestServ });
+      }
       else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, false, false, { itens_removidos: itensCanceladosUnico });
     }
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
@@ -7288,6 +7307,9 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
     
     // Sempre notifica a alteração de status (inclusive cancelado, para o painel admin atualizar a tela)
     const mesaTipoStatusPayload = pm ? (pm.mesa_tipo || (isBalcPm ? 'balcao' : null)) : null;
+    const itensDeliveryAguardando = (status === 'aguardando_fechamento' && pm && pm.garcom_id === 'DELIVERY')
+      ? await buscarItensPedidoParaNotificacao(id)
+      : undefined;
     const extraStatusPayload = status === 'entregue'
       ? {
           valor_fechamento: txResult.valorFechamento,
@@ -7300,7 +7322,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
           mesa_tipo: mesaTipoStatusPayload,
           is_comanda: isCom,
           observacao: pm ? (pm.observacao || null) : null,
-          itens: status === 'cancelado' ? (txResult.itensCancelados || []) : undefined
+          itens: status === 'cancelado' ? (txResult.itensCancelados || []) : itensDeliveryAguardando
         };
     await notifyStatus(id, pm ? pm.mesa_id : null, status, mesaNum, null, null, null, extraStatusPayload);
     
@@ -7574,6 +7596,7 @@ const routerCtx = {
   formatarNumeroBalcaoComanda,
   formatarDetalhesItensEntregues,
   normalizarItensParaNotificacao,
+  buscarItensPedidoParaNotificacao,
   calcularDetalhesEdicaoPedido,
   obterMetaPedidoParaPusher,
   getTaxaServicoMultiplicador,

@@ -5,7 +5,9 @@ module.exports = (ctx) => {
     query,
     isAuthenticated,
     safePusherTrigger,
-    notifyStatus
+    notifyStatus,
+    formatarDetalhesItensEntregues,
+    buscarItensPedidoParaNotificacao
   } = ctx;
 
   const router = express.Router();
@@ -14,7 +16,7 @@ module.exports = (ctx) => {
   router.put('/:id/pronto', isAuthenticated, async (req, res) => {
     const { id } = req.params;
     try {
-      const item = (await query("SELECT pedido_id, menu_id, quantidade, observacao FROM pedido_itens WHERE id = ?", [id])).rows[0];
+      const item = (await query("SELECT pi.pedido_id, pi.menu_id, pi.quantidade, pi.observacao, COALESCE(m.nome, 'Item') as nome FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.id = ?", [id])).rows[0];
       if (!item) return res.status(404).json({ error: 'Item não encontrado' });
 
       const itemExistente = (await query(
@@ -36,10 +38,16 @@ module.exports = (ctx) => {
       if (pendentes.length === 0) {
         if (prevStatus !== 'servido') {
           await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [item.pedido_id]);
-          await notifyStatus(item.pedido_id, null, 'servido');
+          const itensServidos = typeof buscarItensPedidoParaNotificacao === 'function'
+            ? await buscarItensPedidoParaNotificacao(item.pedido_id)
+            : [{ menu_id: item.menu_id, nome: item.nome || `Item #${item.menu_id}`, qtd: Number(item.quantidade) || 1 }];
+          await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensServidos });
         }
       } else {
-        await notifyStatus(item.pedido_id, null, 'itens_atualizados');
+        const detalhesEntrega = typeof formatarDetalhesItensEntregues === 'function'
+          ? formatarDetalhesItensEntregues([item])
+          : `✅ Entregue: ${item.quantidade || 1}x ${item.nome || 'Item'}`;
+        await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEntrega);
       }
       
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
