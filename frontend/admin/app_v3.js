@@ -4041,6 +4041,11 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
         };
       }
 
+      const resumoItensLancar = typeof formatarResumoItensNotificacao === 'function'
+        ? formatarResumoItensNotificacao(carrinhoLancar)
+        : '';
+      const sufixoItensLancar = resumoItensLancar ? ` — ${resumoItensLancar}` : '';
+
       carrinhoLancar = [];
       limparCarrinhoLancarStorage();
       renderizarCarrinhoLancar();
@@ -4050,32 +4055,32 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
       if (isDelivery) {
         window.isFechamentoImediatoBalcao = false;
         const isRetLancar = typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal({ observacao: customObs });
-        mostrarToast(isRetLancar ? "🛍️ Pedido de Retirada lançado com sucesso!" : "🛵 Pedido de Delivery lançado com sucesso!");
+        mostrarToast((isRetLancar ? "🛍️ Pedido de Retirada lançado com sucesso!" : "🛵 Pedido de Delivery lançado com sucesso!") + sufixoItensLancar);
         switchTab('ativos');
         switchSubTab('delivery');
       } else if (isBalcaoDireto) {
         window.isFechamentoImediatoBalcao = true;
-        mostrarToast("🏪 Pedido de Balcão lançado com sucesso!");
+        mostrarToast(`🏪 Pedido de Balcão lançado com sucesso!${sufixoItensLancar}`);
         await aprovarFechamento(novoPedidoId, mesaId, 'BALCÃO', dadosPrecarregadosBalcao);
       } else if (isComandaBalcao) {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast(nomeLimpoDestino ? `🏪 Pedido lançado na Comanda Balcão ${nomeLimpoDestino}!` : "🏪 Pedido lançado no Balcão!");
+        mostrarToast((nomeLimpoDestino ? `🏪 Pedido lançado na Comanda Balcão ${nomeLimpoDestino}!` : "🏪 Pedido lançado no Balcão!") + sufixoItensLancar);
         switchTab('ativos');
         switchSubTab('balcao');
       } else if (isFuncionarioMesa) {
         window.isFechamentoImediatoBalcao = false;
         const nomeFuncToast = funcionarioNomeMesa || nomeLimpoDestino || 'Colaborador';
-        mostrarToast(`💼 Pedido lançado com sucesso para Funcionário: ${nomeFuncToast}!`);
+        mostrarToast(`💼 Pedido lançado com sucesso para Funcionário: ${nomeFuncToast}!${sufixoItensLancar}`);
         switchTab('ativos');
         switchSubTab('garcom');
       } else if (isComandaMesa) {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast(nomeLimpoDestino ? `🍽️ Pedido lançado na Comanda ${nomeLimpoDestino}!` : "🍽️ Pedido lançado na Comanda!");
+        mostrarToast((nomeLimpoDestino ? `🍽️ Pedido lançado na Comanda ${nomeLimpoDestino}!` : "🍽️ Pedido lançado na Comanda!") + sufixoItensLancar);
         switchTab('ativos');
         switchSubTab('garcom');
       } else {
         window.isFechamentoImediatoBalcao = false;
-        mostrarToast(nomeLimpoDestino ? `🍽️ Pedido lançado na Mesa ${nomeLimpoDestino}!` : "🍽️ Pedido lançado na Mesa!");
+        mostrarToast((nomeLimpoDestino ? `🍽️ Pedido lançado na Mesa ${nomeLimpoDestino}!` : "🍽️ Pedido lançado na Mesa!") + sufixoItensLancar);
         switchTab('ativos');
         switchSubTab('garcom');
       }
@@ -11003,49 +11008,72 @@ function obterCategoriaNotificacaoPedido(entityOrData, labelFallback = '') {
 }
 window.obterCategoriaNotificacaoPedido = obterCategoriaNotificacaoPedido;
 
+function formatarResumoItensNotificacao(itensRaw) {
+  if (!Array.isArray(itensRaw) || itensRaw.length === 0) return '';
+  return itensRaw
+    .filter(i => i && (Number(i.qtd !== undefined ? i.qtd : i.quantidade) || 0) > 0)
+    .map(i => {
+      const qtd = Number(i.qtd !== undefined ? i.qtd : i.quantidade) || 1;
+      let nome = i.nome;
+      if (!nome && typeof cardapio !== 'undefined' && Array.isArray(cardapio) && i.menu_id !== undefined) {
+        const mItem = cardapio.find(m => m && String(m.id) === String(i.menu_id));
+        if (mItem && mItem.nome) nome = mItem.nome;
+      }
+      return `${qtd}x ${nome || `Item #${i.menu_id || ''}`}`;
+    })
+    .join(', ');
+}
+window.formatarResumoItensNotificacao = formatarResumoItensNotificacao;
+
 function montarDadosNotificacaoNovoPedido(data, p, nomeExibicao) {
   const merged = Object.assign({}, data || {}, p || {});
   if (!merged.mesa_tipo && data && data.mesa_tipo) merged.mesa_tipo = data.mesa_tipo;
   if (!merged.observacao && data && data.observacao) merged.observacao = data.observacao;
   const cat = obterCategoriaNotificacaoPedido(merged, nomeExibicao);
 
+  const itensLista = (data && Array.isArray(data.itens) && data.itens.length > 0)
+    ? data.itens
+    : ((p && Array.isArray(p.itens) && p.itens.length > 0) ? p.itens : []);
+  const resumoItens = formatarResumoItensNotificacao(itensLista);
+  const sufixoItens = resumoItens ? ` — ${resumoItens}` : '';
+
   if (cat.isFuncionario) {
     return {
       sinoTitulo: '💼 CONSUMO DE FUNCIONÁRIO',
-      sinoDesc: `${nomeExibicao} acabou de lançar um consumo.`,
+      sinoDesc: resumoItens ? `${nomeExibicao} — ${resumoItens}` : `${nomeExibicao} acabou de lançar um consumo.`,
       sinoIcone: '💼',
-      toastMsg: `💼 Consumo: ${nomeExibicao}`
+      toastMsg: `💼 Consumo: ${nomeExibicao}${sufixoItens}`
     };
   }
   if (cat.isRetirada) {
     return {
       sinoTitulo: '🛍️ NOVO PEDIDO',
-      sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+      sinoDesc: resumoItens ? `${nomeExibicao} — ${resumoItens}` : `${nomeExibicao} acabou de fazer um pedido.`,
       sinoIcone: '🛍️',
-      toastMsg: `🛍️ Nova Retirada: ${nomeExibicao}`
+      toastMsg: `🛍️ Nova Retirada: ${nomeExibicao}${sufixoItens}`
     };
   }
   if (cat.isDelivery) {
     return {
       sinoTitulo: '🛵 NOVO PEDIDO',
-      sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+      sinoDesc: resumoItens ? `${nomeExibicao} — ${resumoItens}` : `${nomeExibicao} acabou de fazer um pedido.`,
       sinoIcone: '🛵',
-      toastMsg: `🛵 Novo Delivery: ${nomeExibicao}`
+      toastMsg: `🛵 Novo Delivery: ${nomeExibicao}${sufixoItens}`
     };
   }
   if (cat.isBalcao) {
     return {
       sinoTitulo: '🏪 NOVO PEDIDO',
-      sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+      sinoDesc: resumoItens ? `${nomeExibicao} — ${resumoItens}` : `${nomeExibicao} acabou de fazer um pedido.`,
       sinoIcone: '🏪',
-      toastMsg: `🏪 Novo Pedido: ${nomeExibicao}`
+      toastMsg: `🏪 Novo Pedido: ${nomeExibicao}${sufixoItens}`
     };
   }
   return {
     sinoTitulo: '🍽️ NOVO PEDIDO',
-    sinoDesc: `${nomeExibicao} acabou de fazer um pedido.`,
+    sinoDesc: resumoItens ? `${nomeExibicao} — ${resumoItens}` : `${nomeExibicao} acabou de fazer um pedido.`,
     sinoIcone: '🍽️',
-    toastMsg: `🍽️ Novo Pedido: ${nomeExibicao}`
+    toastMsg: `🍽️ Novo Pedido: ${nomeExibicao}${sufixoItens}`
   };
 }
 window.montarDadosNotificacaoNovoPedido = montarDadosNotificacaoNovoPedido;
@@ -11136,20 +11164,15 @@ function montarDadosNotificacaoAtualizacao(data, localLabel, pedMemoria = null) 
   let det = String((data && data.detalhes_edicao) || '').trim();
 
   if (!det && Array.isArray(data && data.itens) && data.itens.length > 0) {
-    const itensPayload = data.itens
-      .filter(i => i && (Number(i.qtd || i.quantidade) || 0) > 0)
-      .map(i => `${i.qtd || i.quantidade || 1}x ${i.nome || `Item #${i.menu_id || ''}`}`);
-    if (itensPayload.length > 0) {
+    const itensPayload = formatarResumoItensNotificacao(data.itens);
+    if (itensPayload) {
       const prefixoItem = (data && data.is_removal) ? '➖ ' : ((data && data.is_addition) ? '➕ ' : 'Itens: ');
-      det = `${prefixoItem}${itensPayload.join(', ')}`;
+      det = `${prefixoItem}${itensPayload}`;
     }
   }
 
   if (!det && pedMemoria && Array.isArray(pedMemoria.itens) && pedMemoria.itens.length > 0) {
-    const resumoItens = pedMemoria.itens
-      .filter(i => i && (Number(i.quantidade || i.qtd) || 0) > 0)
-      .map(i => `${i.quantidade || i.qtd || 1}x ${i.nome || `Item #${i.menu_id || ''}`}`)
-      .join(', ');
+    const resumoItens = formatarResumoItensNotificacao(pedMemoria.itens);
     if (resumoItens) det = `Itens atuais: ${resumoItens}`;
   }
 
@@ -17111,7 +17134,11 @@ async function aceitarRascunhoAdmin(data) {
       window.ultimoPedidoCriadoPeloAdmin = respData.id;
       setTimeout(() => { window.ultimoPedidoCriadoPeloAdmin = null; }, 7000);
       pedidosStatusTaxa[respData.id] = true;
-      mostrarToast(`${catRasc.icone} Pedido de ${nomeRasc} lançado com sucesso!`);
+      const resumoRasc = typeof formatarResumoItensNotificacao === 'function'
+        ? formatarResumoItensNotificacao(itensParaEnviar)
+        : '';
+      const sufixoRasc = resumoRasc ? ` — ${resumoRasc}` : '';
+      mostrarToast(`${catRasc.icone} Pedido de ${nomeRasc} lançado com sucesso!${sufixoRasc}`);
     } else {
       const err = await res.json();
       mostrarAlerta(err.error || "Erro ao processar pedido", "Erro", "❌");
