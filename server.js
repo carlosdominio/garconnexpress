@@ -2780,6 +2780,22 @@ function formatarDetalhesItensEntregues(itensRows) {
 }
 
 /**
+ * Normaliza lista de itens para payload de notificacoes em tempo real.
+ */
+function normalizarItensParaNotificacao(itensRows) {
+  if (!Array.isArray(itensRows) || itensRows.length === 0) return [];
+  const naoCancelados = itensRows.filter(i => i && String(i.status || '').toLowerCase() !== 'cancelado');
+  const fonte = naoCancelados.length > 0 ? naoCancelados : itensRows;
+  return fonte
+    .filter(i => i && (Number(i.qtd !== undefined ? i.qtd : i.quantidade) || 0) > 0)
+    .map(i => ({
+      menu_id: i.menu_id || null,
+      nome: i.nome || `Item #${i.menu_id || ''}`,
+      qtd: Number(i.qtd !== undefined ? i.qtd : i.quantidade) || 1
+    }));
+}
+
+/**
  * Calcula alteracoes de quantidade, substituicoes, observacao, preco especial e entrega ao editar um pedido.
  */
 function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPedidoAntes, obsPedidoDepois, req }) {
@@ -5628,13 +5644,14 @@ app.get('/api/pedidos/:id/itens', ensureDbInitialized, isAuthenticated, async (r
 app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
   const { id } = req.params;
   try {
-    const item = (await query("SELECT pedido_id, menu_id, quantidade, status FROM pedido_itens WHERE id = ?", [id])).rows[0];
+    const item = (await query("SELECT pi.pedido_id, pi.menu_id, pi.quantidade, pi.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.id = ?", [id])).rows[0];
     if (!item) return res.status(404).json({ error: 'Item não encontrado' });
+    const itensCanceladosUnico = [{ menu_id: item.menu_id, nome: item.nome || `Item #${item.menu_id}`, qtd: Number(item.quantidade) || 1 }];
     await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
     await query("DELETE FROM pedido_itens WHERE id = ?", [id]);
     const itensRestantes = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [item.pedido_id])).rows;
     if (itensRestantes.length === 0) {
-      const pedido = (await query("SELECT p.mesa_id, p.mesa_numero, p.is_comanda as p_is_comanda, m.numero, m.tipo as mesa_tipo, m.is_comanda as m_is_comanda, p.garcom_id FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [item.pedido_id])).rows[0];
+      const pedido = (await query("SELECT p.mesa_id, p.mesa_numero, p.is_comanda as p_is_comanda, p.observacao, m.numero, m.tipo as mesa_tipo, m.is_comanda as m_is_comanda, p.garcom_id FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [item.pedido_id])).rows[0];
       await query("DELETE FROM pedidos WHERE id = ?", [item.pedido_id]);
       if (pedido && (pedido.mesa_id || pedido.mesa_numero)) {
         if (pedido.mesa_id) {
@@ -5667,6 +5684,7 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
         mesa_numero: mesaNum,
         mesa_tipo: pedido ? (pedido.mesa_tipo || (isBalcPed ? 'balcao' : null)) : null,
         is_comanda: isCom,
+        itens: itensCanceladosUnico,
         para_cozinha: temCozinha,
         para_churrasco: temChurrasco,
         garcom_id: pedido ? pedido.garcom_id : null,
@@ -5675,19 +5693,19 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
 
       await notifyStatus(item.pedido_id, pedido ? pedido.mesa_id : null, 'cancelado', mesaNum, null, null, null, {
         mesa_tipo: pedido ? (pedido.mesa_tipo || (isBalcPed ? 'balcao' : null)) : null,
-        is_comanda: isCom
+        is_comanda: isCom,
+        observacao: pedido ? (pedido.observacao || null) : null,
+        itens: itensCanceladosUnico
       });
     } else {
-      const pedidoObj = (await query("SELECT p.mesa_id, p.garcom_id, m.numero, m.is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [item.pedido_id])).rows[0];
-      const isCom = pedidoObj ? (pedidoObj.is_comanda ? 1 : 0) : 0;
-      const fmtFn = formatarNomeMesaOuComanda || ((n, c) => (Number(c) === 1 ? `Comanda ${n}` : `Mesa ${n}`));
-      const mesaNum = pedidoObj ? fmtFn(pedidoObj.numero, isCom) : 'BALCÃO';
-      const pMenu = (await query("SELECT nome FROM menu WHERE id = ?", [item.menu_id])).rows[0];
-      const nomeItem = pMenu ? pMenu.nome : `Item #${item.menu_id}`;
+      const metaRem = await obterMetaPedidoParaPusher(item.pedido_id);
+      const isCom = metaRem ? metaRem.is_comanda : 0;
+      const mesaNum = metaRem ? metaRem.mesa_numero : 'BALCÃO';
+      const nomeItem = item.nome || `Item #${item.menu_id}`;
       const detalhesEdicao = `➖ ${item.quantidade}x ${nomeItem}`;
 
-      if (pedidoObj && pedidoObj.mesa_id) {
-        safePusherTrigger('garconnexpress', `item-removido-mesa-${pedidoObj.mesa_id}`, {
+      if (metaRem && metaRem.mesa_id) {
+        safePusherTrigger('garconnexpress', `item-removido-mesa-${metaRem.mesa_id}`, {
           pedido_id: item.pedido_id,
           item_id: id
         }).catch(console.error);
@@ -5700,15 +5718,31 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
         is_removal: true,
         tipo_edicao: 'remocao',
         detalhes_edicao: detalhesEdicao,
+        itens: itensCanceladosUnico,
+        itens_removidos: itensCanceladosUnico,
+        mesa_tipo: metaRem.mesa_tipo,
         is_comanda: isCom,
+        is_funcionario: metaRem.is_funcionario,
+        funcionario_nome: metaRem.funcionario_nome,
         mesa_numero: mesaNum,
-        garcom_id: pedidoObj ? (pedidoObj.garcom_id || 'ADMIN') : 'ADMIN',
-        pedido: { id: item.pedido_id, mesa_numero: mesaNum, is_comanda: isCom, status: 'recebido', garcom_id: pedidoObj ? (pedidoObj.garcom_id || 'ADMIN') : 'ADMIN' }
+        garcom_id: metaRem.garcom_id || 'ADMIN',
+        pedido: {
+          id: item.pedido_id,
+          mesa_id: metaRem.mesa_id,
+          mesa_numero: mesaNum,
+          mesa_tipo: metaRem.mesa_tipo,
+          is_comanda: isCom,
+          is_funcionario: metaRem.is_funcionario,
+          funcionario_nome: metaRem.funcionario_nome,
+          observacao: metaRem.observacao || '',
+          status: 'recebido',
+          garcom_id: metaRem.garcom_id || 'ADMIN'
+        }
       }).catch(console.error);
 
       const temPendente = itensRestantes.some(i => i.status === 'pendente');
       if (!temPendente) { await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [item.pedido_id]); await notifyStatus(item.pedido_id, null, 'servido'); }
-      else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao);
+      else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, false, false, { itens_removidos: itensCanceladosUnico });
     }
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
@@ -5719,7 +5753,8 @@ app.delete('/api/pedidos/:id', isAdmin, async (req, res) => {
   const { id } = req.params;
   try {
     const pedido = (await query("SELECT m.id as mesa_id, p.garcom_id, p.status, m.numero, m.is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
-    const itens = (await query("SELECT menu_id, quantidade, status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+    const itens = (await query("SELECT i.menu_id, i.quantidade, i.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id])).rows;
+    const itensCanceladosDel = normalizarItensParaNotificacao(itens);
     
     if (pedido && pedido.status !== 'cancelado' && pedido.status !== 'entregue') {
       for (const item of itens) await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
@@ -5758,6 +5793,7 @@ app.delete('/api/pedidos/:id', isAdmin, async (req, res) => {
         pedido_id: id, 
         mesa_numero: mesaNum,
         is_comanda: isCom,
+        itens: itensCanceladosDel,
         para_cozinha: temCozinha,
         para_churrasco: temChurrasco,
         garcom_id: pedido.garcom_id,
@@ -6288,7 +6324,8 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
             is_substitution: temSubstituicao,
             tipo_edicao: tipoEdicao,
             detalhes_edicao: detalhesEdicao,
-            itens: adicionados,
+            itens: apenasRemocao ? removidos : adicionados,
+            itens_removidos: removidos,
             mesa_tipo: metaEd.mesa_tipo,
             is_comanda: metaEd.is_comanda,
             is_funcionario: metaEd.is_funcionario,
@@ -6334,7 +6371,8 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
             is_substitution: temSubstituicao,
             tipo_edicao: tipoEdicao,
             detalhes_edicao: detalhesEdicao,
-            itens: adicionados,
+            itens: apenasRemocao ? removidos : adicionados,
+            itens_removidos: removidos,
             mesa_tipo: metaEd.mesa_tipo,
             is_comanda: metaEd.is_comanda,
             is_funcionario: metaEd.is_funcionario,
@@ -7162,8 +7200,10 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
 
       let temCozinhaPendente = false;
       let temChurrascoPendente = false;
+      let itensCancelados = [];
       if (status === 'cancelado' && prevStatus !== 'cancelado' && prevStatus !== 'rascunho') {
-        const itensRes = await tx("SELECT menu_id, quantidade, status FROM pedido_itens WHERE pedido_id = ?", [id]);
+        const itensRes = await tx("SELECT i.menu_id, i.quantidade, i.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id]);
+        itensCancelados = normalizarItensParaNotificacao(itensRes.rows);
         for (const item of itensRes.rows) {
           await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade, tx);
         }
@@ -7178,7 +7218,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         await tx("UPDATE pedido_itens SET status = 'cancelado' WHERE pedido_id = ?", [id]);
       }
 
-      return { code: 200, prevStatus, temCozinhaPendente, temChurrascoPendente, valorFechamento, formaPagamentoFinal };
+      return { code: 200, prevStatus, temCozinhaPendente, temChurrascoPendente, itensCancelados, valorFechamento, formaPagamentoFinal };
     });
 
     if (txResult.error) {
@@ -7189,7 +7229,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
       return res.json({ success: true, already: true });
     }
     const prevStatus = txResult.prevStatus;
-    const pmRow = (await query("SELECT m.id as m_mesa_id, p.mesa_id as p_mesa_id, m.tipo as mesa_tipo, p.garcom_id, p.balcao_imediato, m.numero as m_numero, p.mesa_numero as p_mesa_numero, m.is_comanda as m_is_comanda, p.is_comanda as p_is_comanda, p.is_funcionario as p_is_func, m.is_funcionario as m_is_func FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
+    const pmRow = (await query("SELECT m.id as m_mesa_id, p.mesa_id as p_mesa_id, m.tipo as mesa_tipo, p.garcom_id, p.balcao_imediato, p.observacao, m.numero as m_numero, p.mesa_numero as p_mesa_numero, m.is_comanda as m_is_comanda, p.is_comanda as p_is_comanda, p.is_funcionario as p_is_func, m.is_funcionario as m_is_func FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
     const pm = pmRow ? {
       ...pmRow,
       mesa_id: (pmRow.m_mesa_id !== null && pmRow.m_mesa_id !== undefined) ? pmRow.m_mesa_id : pmRow.p_mesa_id,
@@ -7238,6 +7278,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         mesa_numero: mesaNum,
         mesa_tipo: pm ? (pm.mesa_tipo || (isBalcPm ? 'balcao' : null)) : null,
         is_comanda: isCom,
+        itens: txResult.itensCancelados || [],
         para_cozinha: txResult.temCozinhaPendente,
         para_churrasco: txResult.temChurrascoPendente,
         garcom_id: pm ? pm.garcom_id : null,
@@ -7257,7 +7298,9 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         }
       : {
           mesa_tipo: mesaTipoStatusPayload,
-          is_comanda: isCom
+          is_comanda: isCom,
+          observacao: pm ? (pm.observacao || null) : null,
+          itens: status === 'cancelado' ? (txResult.itensCancelados || []) : undefined
         };
     await notifyStatus(id, pm ? pm.mesa_id : null, status, mesaNum, null, null, null, extraStatusPayload);
     
@@ -7530,6 +7573,7 @@ const routerCtx = {
   formatarNomeMesaOuComanda,
   formatarNumeroBalcaoComanda,
   formatarDetalhesItensEntregues,
+  normalizarItensParaNotificacao,
   calcularDetalhesEdicaoPedido,
   obterMetaPedidoParaPusher,
   getTaxaServicoMultiplicador,

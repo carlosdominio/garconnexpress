@@ -8268,7 +8268,14 @@ async function atualizarStatus(id, status) {
   });
 
   if (res.ok) {
-    mostrarToast(status === 'cancelado' ? "❌ Pedido Cancelado" : "Atualizado!");
+    if (isCancel) {
+      const pedCancRef = pedido || { id, mesa_numero: isDelivery ? `DELIVERY #${id}` : (isBalcao ? 'Balcão' : null), mesa_tipo: isBalcao ? 'balcao' : null, garcom_id: isDelivery ? 'DELIVERY' : null };
+      const labelCanc = formatarLocalPedidoParaNotificacao(pedCancRef, id);
+      const infoCancLocal = montarDadosNotificacaoCancelamento({ pedido_id: id }, labelCanc, pedido);
+      mostrarToast(infoCancLocal.toastMsg);
+    } else {
+      mostrarToast("Atualizado!");
+    }
     carregarPedidos();
   } else {
     if (isCancel && String(window.ultimoCancelamentoComToastLocalId) === String(id)) window.ultimoCancelamentoComToastLocalId = null;
@@ -10504,6 +10511,14 @@ async function tratarSaidaFechamentoBalcao() {
     setTimeout(() => { if (String(window.ultimoCancelamentoComToastLocalId) === String(idPedido)) window.ultimoCancelamentoComToastLocalId = null; }, 10000);
     pedidosCanceladosRecentemente.add(Number(idPedido));
     setTimeout(() => pedidosCanceladosRecentemente.delete(Number(idPedido)), 20000);
+    const pedMemBalcao = Array.isArray(pedidos) ? pedidos.find(p => String(p.id) === String(idPedido)) : null;
+    const pedCancelSnapshot = pedidoParaFecharAdmin
+      ? Object.assign({}, pedidoParaFecharAdmin, {
+          itens: (Array.isArray(itensFechamentoAdmin) && itensFechamentoAdmin.length > 0)
+            ? itensFechamentoAdmin
+            : (pedidoParaFecharAdmin.itens || (pedMemBalcao ? pedMemBalcao.itens : []))
+        })
+      : pedMemBalcao;
     fecharModalFechamentoAdmin(true);
     fecharModalOpcoes();
     pedidoParaFecharAdmin = null;
@@ -10521,7 +10536,9 @@ async function tratarSaidaFechamentoBalcao() {
         } else {
           carregarPedidos();
         }
-        mostrarToast("❌ Pedido de Balcão cancelado com sucesso.", "warning", "Cancelado");
+        const labelBalc = formatarLocalPedidoParaNotificacao(pedCancelSnapshot || { id: idPedido, mesa_numero: 'Balcão', mesa_tipo: 'balcao' }, idPedido);
+        const infoCancBalcao = montarDadosNotificacaoCancelamento({ pedido_id: idPedido }, labelBalc, pedCancelSnapshot);
+        mostrarToast(infoCancBalcao.toastMsg, "warning", "Cancelado");
       } else {
         pedidosCanceladosRecentemente.delete(Number(idPedido));
         mostrarAlerta("Erro ao cancelar pedido no servidor.", "Erro", "❌");
@@ -11163,6 +11180,11 @@ function montarDadosNotificacaoAtualizacao(data, localLabel, pedMemoria = null) 
   const cat = obterCategoriaNotificacaoPedido(merged, localLabel);
   let det = String((data && data.detalhes_edicao) || '').trim();
 
+  if (!det && Array.isArray(data && data.itens_removidos) && data.itens_removidos.length > 0) {
+    const itensRemovidosStr = formatarResumoItensNotificacao(data.itens_removidos);
+    if (itensRemovidosStr) det = `➖ ${itensRemovidosStr}`;
+  }
+
   if (!det && Array.isArray(data && data.itens) && data.itens.length > 0) {
     const itensPayload = formatarResumoItensNotificacao(data.itens);
     if (itensPayload) {
@@ -11220,6 +11242,80 @@ function montarDadosNotificacaoAtualizacao(data, localLabel, pedMemoria = null) 
   };
 }
 window.montarDadosNotificacaoAtualizacao = montarDadosNotificacaoAtualizacao;
+
+function formatarLocalPedidoParaNotificacao(pedido, fallbackId = null) {
+  const ped = pedido || {};
+  const idRef = ped.id || ped.pedido_id || fallbackId || null;
+  if (ped.garcom_id === 'DELIVERY') {
+    const isRet = typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal(ped);
+    return `${isRet ? 'Retirada' : 'DELIVERY'}${idRef ? ` #${idRef}` : ''}`;
+  }
+  const base = typeof formatarNomeLimpoPedidoModal === 'function'
+    ? formatarNomeLimpoPedidoModal(ped)
+    : (ped.mesa_numero || 'Balcão');
+  return `${base}${idRef ? ` (#${idRef})` : ''}`;
+}
+window.formatarLocalPedidoParaNotificacao = formatarLocalPedidoParaNotificacao;
+
+function montarDadosNotificacaoCancelamento(data, localLabel, pedMemoria = null) {
+  const merged = Object.assign({}, pedMemoria || {}, data || {});
+  if (!merged.mesa_tipo && pedMemoria && pedMemoria.mesa_tipo) merged.mesa_tipo = pedMemoria.mesa_tipo;
+  if (!merged.observacao && pedMemoria && pedMemoria.observacao) merged.observacao = pedMemoria.observacao;
+  if (!merged.garcom_id && pedMemoria && pedMemoria.garcom_id) merged.garcom_id = pedMemoria.garcom_id;
+  if (merged.is_comanda === undefined && pedMemoria && pedMemoria.is_comanda !== undefined) merged.is_comanda = pedMemoria.is_comanda;
+  if (merged.is_funcionario === undefined && pedMemoria && pedMemoria.is_funcionario !== undefined) merged.is_funcionario = pedMemoria.is_funcionario;
+
+  const cat = obterCategoriaNotificacaoPedido(merged, localLabel);
+
+  let itensLista = [];
+  if (data && Array.isArray(data.itens) && data.itens.length > 0) {
+    itensLista = data.itens;
+  } else if (pedMemoria && Array.isArray(pedMemoria.itens) && pedMemoria.itens.length > 0) {
+    const temAtivo = pedMemoria.itens.some(i => i && String(i.status || '').toLowerCase() !== 'cancelado');
+    itensLista = temAtivo
+      ? pedMemoria.itens.filter(i => i && String(i.status || '').toLowerCase() !== 'cancelado')
+      : pedMemoria.itens;
+  }
+
+  let resumoItens = formatarResumoItensNotificacao(itensLista);
+  if (!resumoItens && data && data.detalhes_edicao) {
+    resumoItens = String(data.detalhes_edicao).replace(/^[❌🗑️➖\s]+/, '').trim();
+  }
+
+  if (cat.isFuncionario) {
+    const sinoDesc = resumoItens
+      ? `${localLabel}: Consumo cancelado — ${resumoItens}`
+      : `${localLabel}: Consumo cancelado.`;
+    const toastMsg = resumoItens
+      ? `❌ ${localLabel}: Consumo cancelado — ${resumoItens}`
+      : `❌ ${localLabel}: Consumo cancelado`;
+    return {
+      sinoTitulo: '❌ CONSUMO CANCELADO',
+      sinoIcone: '❌',
+      sinoDesc,
+      toastMsg,
+      catIcone: cat.icone,
+      resumoItens
+    };
+  }
+
+  const sinoDesc = resumoItens
+    ? `${localLabel}: Pedido cancelado — ${resumoItens}`
+    : `${localLabel}: Pedido cancelado.`;
+  const toastMsg = resumoItens
+    ? `❌ ${localLabel} cancelado — ${resumoItens}`
+    : `❌ ${localLabel} cancelado`;
+
+  return {
+    sinoTitulo: '❌ PEDIDO CANCELADO',
+    sinoIcone: '❌',
+    sinoDesc,
+    toastMsg,
+    catIcone: cat.icone,
+    resumoItens
+  };
+}
+window.montarDadosNotificacaoCancelamento = montarDadosNotificacaoCancelamento;
 
 async function configurarPusher() {
   if (pusherInstancia) return;
@@ -11694,24 +11790,16 @@ async function configurarPusher() {
         if (pedidoEmEdicao && String(pedidoEmEdicao.id) === String(data.pedido_id)) {
           fecharModal();
         }
-        if (isFunc) {
-          adicionarNotificacao('❌ CONSUMO CANCELADO', `${nMesa}: Consumo cancelado.`, '❌');
-        } else {
-          adicionarNotificacao('❌ PEDIDO CANCELADO', `${nMesa}: Pedido cancelado.`, '❌');
-        }
+        const infoCanc = montarDadosNotificacaoCancelamento(data, nMesa, pedMemEvt);
+        adicionarNotificacao(infoCanc.sinoTitulo, infoCanc.sinoDesc, infoCanc.sinoIcone);
         if (isProprioCancelamentoToastLocal) {
           clearTimeout(timeoutPusher);
           timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
           return;
         }
         tocarNotificacao();
-        if (isFunc) {
-          exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Consumo cancelado.`, tagMesa, '❌');
-          mostrarToast(`❌ ${nMesa}: Consumo cancelado`);
-        } else {
-          exibirNotificacaoNativa('❌ Cancelado', `${nMesa}: Pedido cancelado.`, tagMesa, '❌');
-          mostrarToast(`❌ ${nMesa} cancelado`);
-        }
+        exibirNotificacaoNativa(infoCanc.sinoTitulo, infoCanc.sinoDesc, tagMesa, infoCanc.sinoIcone);
+        mostrarToast(infoCanc.toastMsg);
       }
       else if (data.status === 'servido') {
         const isProprioServido = (window.ultimoPedidoServidoPeloAdmin !== null && window.ultimoPedidoServidoPeloAdmin !== undefined) && (
