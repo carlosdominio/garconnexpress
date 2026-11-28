@@ -395,7 +395,7 @@ function isPedidoBalcao(pedido) {
   // Se o identificador da mesa contiver 'BALC' ou emoji de loja '🏪'
   if (numStr.includes('BALC') || numStr.includes('🏪')) return true;
 
-  if (tipo === 'comanda' || tipo === 'funcionario') return false;
+  if (tipo === 'mesa' || tipo === 'comanda' || tipo === 'funcionario') return false;
 
   // Se não tem mesa vinculada e o identificador for vazio ou 'BALCAO'
   const mesaIdRef = pedido.mesa_id !== undefined ? pedido.mesa_id : (pedido.numero !== undefined ? pedido.id : null);
@@ -9051,17 +9051,19 @@ async function salvarAlteracoes() {
       const data = await res.json();
       const idPed = pedidoEmEdicao.id;
       const idMesa = pedidoEmEdicao.mesa_id;
-      const mesaNum = pedidoEmEdicao.mesa_numero;
       const pMesaStr = `${formatarNomeLimpoPedidoModal(pedidoEmEdicao)} (#${idPed})`;
+      const pedEditRef = Object.assign({}, pedidoEmEdicao, { itens: itensValidos });
+      const infoUpd = montarDadosNotificacaoAtualizacao(
+        Object.assign({}, pedEditRef, { detalhes_edicao: data.detalhes_edicao }),
+        pMesaStr,
+        pedEditRef
+      );
 
-      if (data.detalhes_edicao && data.detalhes_edicao.includes('🔄')) {
-        const msgSubst = data.detalhes_edicao.replace('🔄', '🔄 ' + pMesaStr + ':');
-        exibirNotificacaoNativa('🔄 ITEM SUBSTITUÍDO', msgSubst, `subst-${idPed}`);
-        mostrarToast(msgSubst);
-      } else {
-        const det = data.detalhes_edicao ? `\n(${data.detalhes_edicao})` : '';
-        mostrarToast(`✅ Pedido atualizado!${det}`);
+      markRecentAdditionNotified(idPed);
+      if (infoUpd.detalhes) {
+        adicionarNotificacao(infoUpd.sinoTitulo, infoUpd.sinoDesc, infoUpd.sinoIcone);
       }
+      mostrarToast(infoUpd.toastMsg, 'success');
       
       fecharModal();
       await carregarPedidos(); // Atualiza a lista global de pedidos
@@ -11122,6 +11124,80 @@ function obterMensagemToastEntregaAdmin(pedido, tipoAcao = 'total') {
 }
 window.obterMensagemToastEntregaAdmin = obterMensagemToastEntregaAdmin;
 
+function montarDadosNotificacaoAtualizacao(data, localLabel, pedMemoria = null) {
+  const merged = Object.assign({}, pedMemoria || {}, data || {});
+  if (!merged.mesa_tipo && pedMemoria && pedMemoria.mesa_tipo) merged.mesa_tipo = pedMemoria.mesa_tipo;
+  if (!merged.observacao && pedMemoria && pedMemoria.observacao) merged.observacao = pedMemoria.observacao;
+  if (!merged.garcom_id && pedMemoria && pedMemoria.garcom_id) merged.garcom_id = pedMemoria.garcom_id;
+  if (merged.is_comanda === undefined && pedMemoria && pedMemoria.is_comanda !== undefined) merged.is_comanda = pedMemoria.is_comanda;
+  if (merged.is_funcionario === undefined && pedMemoria && pedMemoria.is_funcionario !== undefined) merged.is_funcionario = pedMemoria.is_funcionario;
+
+  const cat = obterCategoriaNotificacaoPedido(merged, localLabel);
+  let det = String((data && data.detalhes_edicao) || '').trim();
+
+  if (!det && Array.isArray(data && data.itens) && data.itens.length > 0) {
+    const itensPayload = data.itens
+      .filter(i => i && (Number(i.qtd || i.quantidade) || 0) > 0)
+      .map(i => `${i.qtd || i.quantidade || 1}x ${i.nome || `Item #${i.menu_id || ''}`}`);
+    if (itensPayload.length > 0) {
+      const prefixoItem = (data && data.is_removal) ? '➖ ' : ((data && data.is_addition) ? '➕ ' : 'Itens: ');
+      det = `${prefixoItem}${itensPayload.join(', ')}`;
+    }
+  }
+
+  if (!det && pedMemoria && Array.isArray(pedMemoria.itens) && pedMemoria.itens.length > 0) {
+    const resumoItens = pedMemoria.itens
+      .filter(i => i && (Number(i.quantidade || i.qtd) || 0) > 0)
+      .map(i => `${i.quantidade || i.qtd || 1}x ${i.nome || `Item #${i.menu_id || ''}`}`)
+      .join(', ');
+    if (resumoItens) det = `Itens atuais: ${resumoItens}`;
+  }
+
+  const hasSub = det.includes('🔄') || Boolean(data && (data.is_substitution || data.tipo_edicao === 'substituicao'));
+  const hasEnt = det.startsWith('✅ Entregue:');
+  const hasAdd = det.includes('➕');
+  const hasRem = det.includes('➖');
+  const hasAjuste = det.includes('📝') || det.includes('🏷️');
+
+  let sinoTitulo = '✏️ PEDIDO ATUALIZADO';
+  let sinoIcone = '✏️';
+  let acaoLabel = 'Pedido Atualizado';
+
+  if (hasSub && !hasAdd && !hasRem && !hasAjuste) {
+    sinoTitulo = '🔄 ITEM SUBSTITUÍDO';
+    sinoIcone = '🔄';
+    acaoLabel = 'Item Substituído';
+  } else if (hasEnt && !hasAdd && !hasRem && !hasSub && !hasAjuste) {
+    sinoTitulo = '✅ ITEM ENTREGUE';
+    sinoIcone = '✅';
+    acaoLabel = 'Item Entregue';
+  } else if ((hasAdd || (data && data.is_addition && !det)) && !hasRem && !hasSub && !hasAjuste) {
+    sinoTitulo = '➕ ITEM ADICIONADO';
+    sinoIcone = '➕';
+    acaoLabel = 'Item Adicionado';
+  } else if ((hasRem || (data && data.is_removal && !det)) && !hasAdd && !hasSub && !hasAjuste) {
+    sinoTitulo = '🗑️ ITEM REMOVIDO';
+    sinoIcone = '🗑️';
+    acaoLabel = 'Item Removido';
+  }
+
+  const sinoDesc = det ? `${localLabel} — ${det}` : `${localLabel}: Pedido atualizado`;
+  const toastMsg = det
+    ? `${cat.icone} ${acaoLabel}: ${localLabel} — ${det}`
+    : `${cat.icone} ${acaoLabel}: ${localLabel}`;
+
+  return {
+    sinoTitulo,
+    sinoIcone,
+    sinoDesc,
+    acaoLabel,
+    toastMsg,
+    catIcone: cat.icone,
+    detalhes: det
+  };
+}
+window.montarDadosNotificacaoAtualizacao = montarDadosNotificacaoAtualizacao;
+
 async function configurarPusher() {
   if (pusherInstancia) return;
 
@@ -11291,6 +11367,9 @@ async function configurarPusher() {
 
       const mesaId = p ? p.mesa_id : 'geral';
 
+      const pedMemNovo = (Array.isArray(pedidos) && (p ? p.id : (data.pedido_id || data.id)))
+        ? pedidos.find(x => x && String(x.id) === String(p ? p.id : (data.pedido_id || data.id)))
+        : null;
       const isRemoval = !!data.is_removal || (data.tipo_edicao === 'remocao') ||
         (data.detalhes_edicao && data.detalhes_edicao.includes('➖') && !data.detalhes_edicao.includes('➕') && !data.detalhes_edicao.includes('🔄'));
       const isSubstitution = !!data.is_substitution || (data.tipo_edicao === 'substituicao') ||
@@ -11305,36 +11384,18 @@ async function configurarPusher() {
         markRecentAdditionNotified(pedId);
 
         if (!isJaNotificado) {
-          let tituloNotif = '➕ ITEM ADICIONADO';
-          let iconeNotif = '➕';
-          let textoAcao = 'Item Adicionado';
-          let textoPadrao = `Novos itens adicionados em ${nomeExibicao}.`;
-
-          if (isRemoval) {
-            tituloNotif = '🗑️ ITEM REMOVIDO';
-            iconeNotif = '🗑️';
-            textoAcao = 'Item Removido';
-            textoPadrao = `Item removido em ${nomeExibicao}.`;
-          } else if (isSubstitution) {
-            tituloNotif = '🔄 ITEM SUBSTITUÍDO';
-            iconeNotif = '🔄';
-            textoAcao = 'Item Substituído';
-            textoPadrao = `Item substituído em ${nomeExibicao}.`;
-          } else if (isMixed) {
-            tituloNotif = '✏️ PEDIDO ATUALIZADO';
-            iconeNotif = '✏️';
-            textoAcao = 'Pedido Atualizado';
-            textoPadrao = `Itens atualizados em ${nomeExibicao}.`;
-          }
-
-          const descTexto = data.detalhes_edicao ? `${nomeExibicao} — ${data.detalhes_edicao}` : textoPadrao;
-          adicionarNotificacao(tituloNotif, descTexto, iconeNotif);
-          
+          const infoUpd = montarDadosNotificacaoAtualizacao(
+            Object.assign({}, data || {}, p || {}),
+            nomeExibicao,
+            pedMemNovo || p
+          );
           if (!isPropriaEdicaoAdmin) {
             tocarNotificacao(); 
             iniciarPiscarTitulo();
-            exibirNotificacaoNativa(tituloNotif, descTexto, `mod-ped-${pedId}`, iconeNotif);
-            mostrarToast(`${iconeNotif} ${textoAcao}: ${data.detalhes_edicao ? `${nomeExibicao} (${data.detalhes_edicao})` : nomeExibicao}`);
+            exibirNotificacaoNativa(infoUpd.sinoTitulo, infoUpd.sinoDesc, `mod-ped-${pedId}`, infoUpd.sinoIcone);
+            mostrarToast(infoUpd.toastMsg);
+          } else {
+            adicionarNotificacao(infoUpd.sinoTitulo, infoUpd.sinoDesc, infoUpd.sinoIcone);
           }
         }
       } else {
@@ -11779,31 +11840,12 @@ async function configurarPusher() {
         );
         const isAdicaoRecente = isRecentAdditionNotified(data.pedido_id);
         markRecentAdditionNotified(data.pedido_id);
-        const det = data.detalhes_edicao || '';
+        const infoUpd = montarDadosNotificacaoAtualizacao(data, nMesa, pedMemEvt);
         if (!isPropriaEdicaoAdmin && !isAdicaoRecente) {
-          if (det.includes('🔄')) {
-            const msgSub = det.replace('🔄', '🔄 ' + nMesa + ':');
-            exibirNotificacaoNativa('🔄 ITEM SUBSTITUÍDO', msgSub, `mod-ped-${data.pedido_id}`);
-            mostrarToast(msgSub);
-          } else if (det.startsWith('✅ Entregue:')) {
-            const msgEnt = `${nMesa} — ${det}`;
-            exibirNotificacaoNativa('✅ ITEM ENTREGUE', msgEnt, `mod-ped-${data.pedido_id}`);
-            mostrarToast(msgEnt);
-          } else if (det.includes('➕') && !det.includes('➖')) {
-            const msgAdd = `${nMesa} — ${det}`;
-            exibirNotificacaoNativa('➕ ITEM ADICIONADO', msgAdd, `mod-ped-${data.pedido_id}`);
-            mostrarToast(`➕ Item Adicionado: ${msgAdd}`);
-          } else if (det.includes('➖') && !det.includes('➕')) {
-            const msgRem = `${nMesa} — ${det}`;
-            exibirNotificacaoNativa('🗑️ ITEM REMOVIDO', msgRem, `mod-ped-${data.pedido_id}`);
-            mostrarToast(`🗑️ Item Removido: ${msgRem}`);
-          } else {
-            const msgMod = det ? `${nMesa} — ${det}` : `${nMesa}: Pedido atualizado`;
-            exibirNotificacaoNativa('✏️ PEDIDO ATUALIZADO', msgMod, `mod-ped-${data.pedido_id}`);
-            mostrarToast(`✏️ ${msgMod}`);
-          }
-        } else if (isPropriaEdicaoAdmin && !isAdicaoRecente && det && (det.includes('📝') || det.includes('🏷️'))) {
-          adicionarNotificacao('✏️ PEDIDO ATUALIZADO', `${nMesa} — ${det}`, '✏️');
+          exibirNotificacaoNativa(infoUpd.sinoTitulo, infoUpd.sinoDesc, `mod-ped-${data.pedido_id}`, infoUpd.sinoIcone);
+          mostrarToast(infoUpd.toastMsg);
+        } else if (isPropriaEdicaoAdmin && !isAdicaoRecente && infoUpd.detalhes) {
+          adicionarNotificacao(infoUpd.sinoTitulo, infoUpd.sinoDesc, infoUpd.sinoIcone);
         }
       }
 

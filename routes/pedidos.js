@@ -15,6 +15,10 @@ module.exports = (ctx) => {
     sendPushToGarcons,
     notifyDeliveryStatusToBot,
     formatarNomeMesaOuComanda,
+    formatarNumeroBalcaoComanda,
+    formatarDetalhesItensEntregues,
+    calcularDetalhesEdicaoPedido,
+    obterMetaPedidoParaPusher,
     getTaxaServicoMultiplicador,
     abaterEstoquePorFichaTecnica,
     retornarEstoquePorFichaTecnica,
@@ -1054,70 +1058,32 @@ module.exports = (ctx) => {
         .filter(i => i && Number(i.quantidade) > 0)
         .map(i => ({ ...i, quantidade: parseInt(i.quantidade, 10) }));
 
-      const itensAtuais = (await query("SELECT id, menu_id, quantidade, status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+      const itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
       const jaTinhaPendenteAntes = (itensAtuais || []).some(i => i.status === 'pendente' || i.status === 'pronto');
-      const menuItems = (await query("SELECT id, nome, categoria, enviar_cozinha, enviar_churrasco FROM menu")).rows;
+      const pedidoAtualRes = (await query("SELECT observacao, cobrar_taxa, status FROM pedidos WHERE id = ?", [id])).rows[0];
+      const menuItems = (await query("SELECT id, nome, preco, categoria, enviar_cozinha, enviar_churrasco FROM menu")).rows;
       const menuMap = {};
       menuItems.forEach(m => { menuMap[m.id] = m; });
-      
-      const atuaisMap = {};
-      itensAtuais.forEach(i => { atuaisMap[i.menu_id] = (atuaisMap[i.menu_id] || 0) + i.quantidade; });
-      
-      const novosMap = {};
-      (itens || []).forEach(i => { novosMap[i.menu_id] = (novosMap[i.menu_id] || 0) + i.quantidade; });
-      
-      const adicionados = [];
-      const removidos = [];
-      for (const menuId in novosMap) {
-        const novaQtd = novosMap[menuId];
-        const antigaQtd = atuaisMap[menuId] || 0;
-        const pMenu = menuMap[menuId];
-        const nomeItem = pMenu ? pMenu.nome : `Item #${menuId}`;
-        const catItem = pMenu ? pMenu.categoria : '';
-        const envCoz = pMenu ? pMenu.enviar_cozinha : 1;
-        const envChur = pMenu ? pMenu.enviar_churrasco : 0;
-        if (antigaQtd === 0) {
-          adicionados.push({ menu_id: parseInt(menuId, 10), nome: nomeItem, qtd: novaQtd, categoria: catItem, enviar_cozinha: envCoz, enviar_churrasco: envChur });
-        } else if (novaQtd > antigaQtd) {
-          adicionados.push({ menu_id: parseInt(menuId, 10), nome: nomeItem, qtd: novaQtd - antigaQtd, categoria: catItem, enviar_cozinha: envCoz, enviar_churrasco: envChur });
-        } else if (novaQtd < antigaQtd) {
-          removidos.push({ menu_id: parseInt(menuId, 10), nome: nomeItem, qtd: antigaQtd - novaQtd, categoria: catItem, enviar_cozinha: envCoz, enviar_churrasco: envChur });
-        }
-      }
-      for (const menuId in atuaisMap) {
-        if (!novosMap[menuId]) {
-          const antigaQtd = atuaisMap[menuId];
-          const pMenu = menuMap[menuId];
-          const nomeItem = pMenu ? pMenu.nome : `Item #${menuId}`;
-          const catItem = pMenu ? pMenu.categoria : '';
-          removidos.push({ menu_id: parseInt(menuId, 10), nome: nomeItem, qtd: antigaQtd, categoria: catItem });
-        }
-      }
 
-      const substituicoes = [];
-      const alteracoes = [];
-      for (let i = removidos.length - 1; i >= 0; i--) {
-        const rem = removidos[i];
-        const addIdx = adicionados.findIndex(a => a.qtd === rem.qtd);
-        if (addIdx !== -1) {
-          const add = adicionados[addIdx];
-          substituicoes.push(`🔄 Item '${rem.nome}' substituído por '${add.nome}' com sucesso!`);
-          removidos.splice(i, 1);
-          adicionados.splice(addIdx, 1);
-        }
-      }
-      if (removidos.length === 1 && adicionados.length === 1) {
-        const rem = removidos[0];
-        const add = adicionados[0];
-        substituicoes.push(`🔄 ${rem.qtd}x '${rem.nome}' substituído por ${add.qtd}x '${add.nome}' com sucesso!`);
-        removidos.splice(0, 1);
-        adicionados.splice(0, 1);
-      }
-      adicionados.forEach(a => { alteracoes.push(`➕ ${a.qtd}x ${a.nome}`); });
-      removidos.forEach(r => { alteracoes.push(`➖ ${r.qtd}x ${r.nome}`); });
+      const {
+        adicionados,
+        removidos,
+        substituicoes,
+        totalAlteracoes,
+        totalAlteracoesItens,
+        detalhesEdicao
+      } = calcularDetalhesEdicaoPedido({
+        itensAtuais,
+        novosItens: itens,
+        menuMap,
+        obsPedidoAntes: pedidoAtualRes ? pedidoAtualRes.observacao : '',
+        obsPedidoDepois: observacao,
+        req
+      });
 
-      const totalAlteracoes = [...substituicoes, ...alteracoes];
-      const detalhesEdicao = totalAlteracoes.length > 0 ? totalAlteracoes.join(', ') : null;
+      const obsFinalEdicao = observacao !== undefined
+        ? String(observacao || '')
+        : String(pedidoAtualRes ? (pedidoAtualRes.observacao || '') : '');
 
       // Validação de estoque apenas para o que aumentou
       for (const add of adicionados) {
@@ -1163,9 +1129,6 @@ module.exports = (ctx) => {
       const temPendente = (itens || []).some(i => i.status === 'pendente' || i.status === 'pronto');
       const novoStatusPedido = temPendente ? 'recebido' : 'servido';
       const agora = new Date().toISOString();
-      
-      const statusAtualRes = await query("SELECT status FROM pedidos WHERE id = ?", [id]);
-      const statusAnterior = statusAtualRes.rows[0] ? statusAtualRes.rows[0].status : '';
 
       // Se já tinha itens pendentes antes da edição, preserva o tempo já contado (não zera o created_at)
       // Se não havia pendentes e agora há novos itens, inicia o cronômetro para os novos itens (created_at = agora)
@@ -1175,74 +1138,84 @@ module.exports = (ctx) => {
             query,
             "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
             "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-            [total, novoStatusPedido, observacao || '', id],
-            [total, novoStatusPedido, observacao || '', id]
+            [total, novoStatusPedido, obsFinalEdicao, id],
+            [total, novoStatusPedido, obsFinalEdicao, id]
           );
         } else {
           await executarUpdateAberturaMesa(
             query,
             "UPDATE pedidos SET total = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
             "UPDATE pedidos SET total = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-            [total, novoStatusPedido, agora, observacao || '', id],
-            [total, novoStatusPedido, agora, observacao || '', id]
+            [total, novoStatusPedido, agora, obsFinalEdicao, id],
+            [total, novoStatusPedido, agora, obsFinalEdicao, id]
           );
         }
-        
-        const resMesa = await query("SELECT m.id, m.numero, m.is_comanda FROM pedidos p JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id]);
-        const isCom = resMesa.rows[0] ? (resMesa.rows[0].is_comanda ? 1 : 0) : 0;
-        const fmtFn = formatarNomeMesaOuComanda || ((n, c) => (Number(c) === 1 ? `Comanda ${n}` : `Mesa ${n}`));
-        const mesaNum = resMesa.rows[0] ? fmtFn(resMesa.rows[0].numero, isCom) : 'BALCÃO';
-        if (resMesa.rows[0] && resMesa.rows[0].id) {
-          await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [resMesa.rows[0].id]);
+
+        const metaEd = await obterMetaPedidoParaPusher(id);
+        if (metaEd.m_id) {
+          await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [metaEd.m_id]);
         }
-        const pMesa = (await query("SELECT garcom_id FROM pedidos WHERE id = ?", [id])).rows[0];
 
         const apenasRemocao = (removidos || []).length > 0 && (adicionados || []).length === 0 && (substituicoes || []).length === 0;
         const apenasAdicao = (adicionados || []).length > 0 && (removidos || []).length === 0 && (substituicoes || []).length === 0;
         const temSubstituicao = (substituicoes || []).length > 0 && (adicionados || []).length === 0 && (removidos || []).length === 0;
         const tipoEdicao = apenasRemocao ? 'remocao' : (temSubstituicao ? 'substituicao' : (apenasAdicao ? 'adicao' : 'misto'));
 
-        const temItemCozinha = await checkTemItemCozinha((itens || []).map(i => i.menu_id));
-        const temItemChurrasco = await checkTemItemChurrasco((itens || []).map(i => i.menu_id));
-        
-        await Promise.all([
-          notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao),
-          safePusherTrigger('garconnexpress', 'menu-atualizado', {}),
-          safePusherTrigger('garconnexpress', 'novo-pedido', { 
-            para_cozinha: temItemCozinha,
-            para_churrasco: temItemChurrasco,
-            is_addition: !apenasRemocao,
-            is_removal: apenasRemocao,
-            is_substitution: temSubstituicao,
-            tipo_edicao: tipoEdicao,
-            detalhes_edicao: detalhesEdicao,
-            itens: adicionados,
-            is_comanda: isCom,
-            mesa_numero: mesaNum,
-            garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN',
-            pedido: { id: id, mesa_numero: mesaNum, is_comanda: isCom, status: 'recebido', garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN' } 
-          })
-        ]);
+        const idsAdicionados = (adicionados || []).map(a => a.menu_id);
+        const temItemCozinha = idsAdicionados.length > 0 ? await checkTemItemCozinha(idsAdicionados) : false;
+        const temItemChurrasco = idsAdicionados.length > 0 ? await checkTemItemChurrasco(idsAdicionados) : false;
+
+        const promisesPend = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
+        if (detalhesEdicao) {
+          promisesPend.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco));
+        }
+        if (totalAlteracoesItens.length > 0) {
+          promisesPend.push(
+            safePusherTrigger('garconnexpress', 'novo-pedido', { 
+              para_cozinha: temItemCozinha,
+              para_churrasco: temItemChurrasco,
+              is_addition: !apenasRemocao,
+              is_removal: apenasRemocao,
+              is_substitution: temSubstituicao,
+              tipo_edicao: tipoEdicao,
+              detalhes_edicao: detalhesEdicao,
+              itens: adicionados,
+              mesa_tipo: metaEd.mesa_tipo,
+              is_comanda: metaEd.is_comanda,
+              is_funcionario: metaEd.is_funcionario,
+              funcionario_nome: metaEd.funcionario_nome,
+              mesa_numero: metaEd.mesa_numero,
+              garcom_id: metaEd.garcom_id || 'ADMIN',
+              pedido: {
+                id: id,
+                mesa_id: metaEd.mesa_id,
+                mesa_numero: metaEd.mesa_numero,
+                mesa_tipo: metaEd.mesa_tipo,
+                is_comanda: metaEd.is_comanda,
+                is_funcionario: metaEd.is_funcionario,
+                funcionario_nome: metaEd.funcionario_nome,
+                observacao: obsFinalEdicao,
+                status: 'recebido',
+                garcom_id: metaEd.garcom_id || 'ADMIN'
+              }
+            })
+          );
+        }
+        await Promise.all(promisesPend);
       } else {
-        await query("UPDATE pedidos SET total = ?, status = ?, observacao = ? WHERE id = ?", [total, novoStatusPedido, observacao || '', id]);
-        
-        const resMesa = await query("SELECT m.id, m.numero, m.is_comanda FROM pedidos p JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id]);
-        const isCom = resMesa.rows[0] ? (resMesa.rows[0].is_comanda ? 1 : 0) : 0;
-        const fmtFn = formatarNomeMesaOuComanda || ((n, c) => (Number(c) === 1 ? `Comanda ${n}` : `Mesa ${n}`));
-        const mesaNum = resMesa.rows[0] ? fmtFn(resMesa.rows[0].numero, isCom) : 'BALCÃO';
-        const pMesa = (await query("SELECT garcom_id FROM pedidos WHERE id = ?", [id])).rows[0];
+        await query("UPDATE pedidos SET total = ?, status = ?, observacao = ? WHERE id = ?", [total, novoStatusPedido, obsFinalEdicao, id]);
 
+        const metaEd = await obterMetaPedidoParaPusher(id);
         const apenasRemocao = (removidos || []).length > 0 && (adicionados || []).length === 0 && (substituicoes || []).length === 0;
         const apenasAdicao = (adicionados || []).length > 0 && (removidos || []).length === 0 && (substituicoes || []).length === 0;
         const temSubstituicao = (substituicoes || []).length > 0 && (adicionados || []).length === 0 && (removidos || []).length === 0;
         const tipoEdicao = apenasRemocao ? 'remocao' : (temSubstituicao ? 'substituicao' : (apenasAdicao ? 'adicao' : 'misto'));
 
-        const promises = [
-          notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao),
-          safePusherTrigger('garconnexpress', 'menu-atualizado', {})
-        ];
-
-        if (totalAlteracoes.length > 0) {
+        const promises = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
+        if (detalhesEdicao) {
+          promises.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false));
+        }
+        if (totalAlteracoesItens.length > 0) {
           promises.push(
             safePusherTrigger('garconnexpress', 'novo-pedido', { 
               para_cozinha: false,
@@ -1253,10 +1226,24 @@ module.exports = (ctx) => {
               tipo_edicao: tipoEdicao,
               detalhes_edicao: detalhesEdicao,
               itens: adicionados,
-              is_comanda: isCom,
-              mesa_numero: mesaNum,
-              garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN',
-              pedido: { id: id, mesa_numero: mesaNum, is_comanda: isCom, status: 'servido', garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN' } 
+              mesa_tipo: metaEd.mesa_tipo,
+              is_comanda: metaEd.is_comanda,
+              is_funcionario: metaEd.is_funcionario,
+              funcionario_nome: metaEd.funcionario_nome,
+              mesa_numero: metaEd.mesa_numero,
+              garcom_id: metaEd.garcom_id || 'ADMIN',
+              pedido: {
+                id: id,
+                mesa_id: metaEd.mesa_id,
+                mesa_numero: metaEd.mesa_numero,
+                mesa_tipo: metaEd.mesa_tipo,
+                is_comanda: metaEd.is_comanda,
+                is_funcionario: metaEd.is_funcionario,
+                funcionario_nome: metaEd.funcionario_nome,
+                observacao: obsFinalEdicao,
+                status: 'servido',
+                garcom_id: metaEd.garcom_id || 'ADMIN'
+              }
             })
           );
         }
@@ -1272,8 +1259,11 @@ module.exports = (ctx) => {
     const { id } = req.params;
     const { itens, cobrar_taxa, observacao } = req.body;
     try {
-      const pOrig = (await query("SELECT mesa_id, garcom_id, cobrar_taxa FROM pedidos WHERE id = ?", [id])).rows[0];
+      const pOrig = (await query("SELECT mesa_id, garcom_id, cobrar_taxa, observacao FROM pedidos WHERE id = ?", [id])).rows[0];
       const deveTaxa = cobrar_taxa !== undefined ? cobrar_taxa : (pOrig ? pOrig.cobrar_taxa : true);
+      const obsFinalAdd = observacao !== undefined
+        ? String(observacao || '')
+        : String(pOrig ? (pOrig.observacao || '') : '');
       
       const itensAntes = (await query("SELECT id, status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
       const jaTinhaPendenteAntes = (itensAntes || []).some(i => i.status === 'pendente' || i.status === 'pronto');
@@ -1325,9 +1315,6 @@ module.exports = (ctx) => {
       const tot = deveTaxa ? Math.round(sub * taxaMultiplicador * 100) / 100 : sub;
       const agora = new Date().toISOString();
 
-      const statusAtualRes = await query("SELECT status FROM pedidos WHERE id = ?", [id]);
-      const statusAnterior = statusAtualRes.rows[0] ? statusAtualRes.rows[0].status : '';
-
       // Se já tinha itens pendentes antes da adição, preserva o tempo já contado (não zera o created_at)
       // Se não havia pendentes e agora há novos itens, inicia o cronômetro para os novos itens (created_at = agora)
       if (jaTinhaPendenteAntes) {
@@ -1335,21 +1322,21 @@ module.exports = (ctx) => {
           query,
           "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
           "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), observacao || '', id],
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), observacao || '', id]
+          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id],
+          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id]
         );
       } else {
         await executarUpdateAberturaMesa(
           query,
           "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
           "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, observacao || '', id],
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, observacao || '', id]
+          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
+          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
         );
       }
-      const pMesa = (await query("SELECT p.mesa_id, p.garcom_id, m.numero, m.is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
-      if (pMesa && pMesa.mesa_id) {
-        const mesaIdNum = pMesa.mesa_id;
+      const metaAdd = await obterMetaPedidoParaPusher(id);
+      if (metaAdd.mesa_id) {
+        const mesaIdNum = metaAdd.mesa_id;
         await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [mesaIdNum]);
 
         const rascunhos = (await query("SELECT id FROM pedidos WHERE mesa_id = ? AND status = 'rascunho'", [mesaIdNum])).rows;
@@ -1361,9 +1348,6 @@ module.exports = (ctx) => {
         safePusherTrigger('garconnexpress', `rascunho-processado-mesa-${mesaIdNum}`, { success: true }).catch(console.error);
       }
       
-      const isCom = pMesa ? (pMesa.is_comanda ? 1 : 0) : 0;
-      const fmtFn = formatarNomeMesaOuComanda || ((n, c) => (Number(c) === 1 ? `Comanda ${n}` : `Mesa ${n}`));
-      const mesaNum = pMesa ? fmtFn(pMesa.numero, isCom) : 'BALCÃO';
       const temItemCozinha = await checkTemItemCozinha((itens || []).map(i => i.menu_id));
       const temItemChurrasco = await checkTemItemChurrasco((itens || []).map(i => i.menu_id));
 
@@ -1383,9 +1367,10 @@ module.exports = (ctx) => {
         });
       }
       const detalhesEdicao = alteracoes.join(', ');
+      const garcomAdd = metaAdd.garcom_id || 'ADMIN';
 
       await Promise.all([
-        notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao),
+        notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco),
         safePusherTrigger('garconnexpress', 'menu-atualizado', {}),
         safePusherTrigger('garconnexpress', 'novo-pedido', { 
           para_cozinha: temItemCozinha,
@@ -1393,10 +1378,24 @@ module.exports = (ctx) => {
           is_addition: true,
           detalhes_edicao: detalhesEdicao,
           itens: itensAdicionadosPayload,
-          is_comanda: isCom,
-          mesa_numero: mesaNum,
-          garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN',
-          pedido: { id: id, mesa_numero: mesaNum, is_comanda: isCom, status: 'recebido', garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN' } 
+          mesa_tipo: metaAdd.mesa_tipo,
+          is_comanda: metaAdd.is_comanda,
+          is_funcionario: metaAdd.is_funcionario,
+          funcionario_nome: metaAdd.funcionario_nome,
+          mesa_numero: metaAdd.mesa_numero,
+          garcom_id: garcomAdd,
+          pedido: {
+            id: id,
+            mesa_id: metaAdd.mesa_id,
+            mesa_numero: metaAdd.mesa_numero,
+            mesa_tipo: metaAdd.mesa_tipo,
+            is_comanda: metaAdd.is_comanda,
+            is_funcionario: metaAdd.is_funcionario,
+            funcionario_nome: metaAdd.funcionario_nome,
+            observacao: obsFinalAdd,
+            status: 'recebido',
+            garcom_id: garcomAdd
+          }
         })
       ]);
 
@@ -1496,7 +1495,11 @@ module.exports = (ctx) => {
 
       if (txRes.error) return res.status(txRes.code).json({ error: txRes.error });
 
-      await notifyStatus(id, mesa_id, 'itens_atualizados');
+      await notifyStatus(id, mesa_id, 'itens_atualizados', null, null, null, null, {
+        origem_atualizacao: 'pagamento_fracao',
+        valor_pago: valor_pago,
+        forma_pagamento: forma_pagamento
+      });
       
       res.json({ 
         success: true, 
@@ -1561,7 +1564,11 @@ module.exports = (ctx) => {
         });
         await notifyStatus(null, mesa_id, 'liberada'); 
       } else {
-        await notifyStatus(id, mesa_id, 'itens_atualizados'); 
+        await notifyStatus(id, mesa_id, 'itens_atualizados', null, null, null, null, {
+          origem_atualizacao: 'pagamento_parcial',
+          valor_pago: total,
+          forma_pagamento: forma_pagamento
+        }); 
       }
 
       res.json({ success: true });
@@ -1903,8 +1910,16 @@ module.exports = (ctx) => {
     marcarEntregueLocks.add(id);
     try {
       const filterPreparo = await getFilterPreparo();
+      let itensMarcadosEntrega = [];
 
       if (apenasProntos) {
+        itensMarcadosEntrega = (await query(`
+          SELECT pi.menu_id, pi.quantidade, COALESCE(m.nome, 'Item') as nome
+          FROM pedido_itens pi
+          LEFT JOIN menu m ON pi.menu_id = m.id
+          WHERE pi.pedido_id = ?
+          AND (pi.status = 'pronto' OR (pi.status = 'pendente' AND pi.menu_id IN (SELECT id FROM menu m WHERE NOT (${filterPreparo}))))
+        `, [id])).rows || [];
         await query(`
           UPDATE pedido_itens 
           SET status = 'entregue' 
@@ -1929,6 +1944,12 @@ module.exports = (ctx) => {
             });
           }
         }
+        itensMarcadosEntrega = (await query(`
+          SELECT pi.menu_id, pi.quantidade, COALESCE(m.nome, 'Item') as nome
+          FROM pedido_itens pi
+          LEFT JOIN menu m ON pi.menu_id = m.id
+          WHERE pi.pedido_id = ? AND LOWER(COALESCE(pi.status, 'pendente')) NOT IN ('entregue', 'cancelado')
+        `, [id])).rows || [];
         await query("UPDATE pedido_itens SET status = 'entregue' WHERE pedido_id = ? AND status != 'cancelado'", [id]);
       }
 
@@ -1944,7 +1965,10 @@ module.exports = (ctx) => {
         await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [id]);
         await notifyStatus(id, null, 'servido');
       } else {
-        await notifyStatus(id, null, 'itens_atualizados');
+        const detalhesEntrega = formatarDetalhesItensEntregues(itensMarcadosEntrega);
+        if (detalhesEntrega) {
+          await notifyStatus(id, null, 'itens_atualizados', null, detalhesEntrega);
+        }
       }
 
       if (pedidoObj && pedidoObj.mesa_id) {
@@ -1967,6 +1991,7 @@ module.exports = (ctx) => {
   router.put('/:id/itens/:itemId/entregar', statusLimiter || ((req, res, next) => next()), isAuthenticated, async (req, res) => {
     const { id, itemId } = req.params;
     try {
+      const itemEntregueInfo = (await query("SELECT pi.menu_id, pi.quantidade, COALESCE(m.nome, 'Item') as nome FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.id = ? AND pi.pedido_id = ?", [itemId, id])).rows[0];
       await query("UPDATE pedido_itens SET status = 'entregue' WHERE pedido_id = ? AND id = ?", [id, itemId]);
       await consolidarItensPedido(id);
 
@@ -1978,7 +2003,10 @@ module.exports = (ctx) => {
         await query("UPDATE pedidos SET status = 'servido' WHERE id = ?", [id]);
         await notifyStatus(id, null, 'servido');
       } else {
-        await notifyStatus(id, null, 'itens_atualizados');
+        const detalhesEntrega = itemEntregueInfo ? formatarDetalhesItensEntregues([itemEntregueInfo]) : null;
+        if (detalhesEntrega) {
+          await notifyStatus(id, null, 'itens_atualizados', null, detalhesEntrega);
+        }
       }
 
       if (pedidoObj && pedidoObj.mesa_id) {

@@ -2780,48 +2780,58 @@ function formatarDetalhesItensEntregues(itensRows) {
 }
 
 /**
- * Calcula alteracoes de quantidade, substituicoes, observacao e preco especial ao editar um pedido.
+ * Calcula alteracoes de quantidade, substituicoes, observacao, preco especial e entrega ao editar um pedido.
  */
 function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPedidoAntes, obsPedidoDepois, req }) {
   const atuaisMap = {};
-  const obsAtuaisPorMenu = {};
-  const precoAtualPorMenu = {};
-
-  (itensAtuais || []).forEach(i => {
-    atuaisMap[i.menu_id] = (atuaisMap[i.menu_id] || 0) + i.quantidade;
-    if (obsAtuaisPorMenu[i.menu_id] === undefined) {
-      obsAtuaisPorMenu[i.menu_id] = String(i.observacao || '').trim();
-    }
-    if (precoAtualPorMenu[i.menu_id] === undefined && i.preco !== undefined && i.preco !== null) {
-      precoAtualPorMenu[i.menu_id] = parseFloat(i.preco);
-    }
-  });
-
+  const linhasAtuaisPorMenu = {};
   const novosMap = {};
-  const obsNovasPorMenu = {};
-  const precoNovoPorMenu = {};
+  const linhasNovasPorMenu = {};
   const isAdminUser = req && req.user && (req.user.role === 'admin' || req.user.role === 'administrador');
 
+  (itensAtuais || []).forEach(i => {
+    const qty = parseInt(i.quantidade, 10) || 0;
+    if (qty <= 0) return;
+    atuaisMap[i.menu_id] = (atuaisMap[i.menu_id] || 0) + qty;
+    const pMenu = menuMap[i.menu_id];
+    const precoFallback = pMenu ? (parseFloat(pMenu.preco) || 0) : 0;
+    const precoItem = (i.preco !== undefined && i.preco !== null && !isNaN(parseFloat(i.preco))) ? parseFloat(i.preco) : precoFallback;
+    if (!linhasAtuaisPorMenu[i.menu_id]) linhasAtuaisPorMenu[i.menu_id] = [];
+    linhasAtuaisPorMenu[i.menu_id].push({
+      qtd: qty,
+      obs: String(i.observacao || '').trim(),
+      preco: precoItem,
+      status: String(i.status || 'pendente').toLowerCase()
+    });
+  });
+
   (novosItens || []).forEach(i => {
-    novosMap[i.menu_id] = (novosMap[i.menu_id] || 0) + i.quantidade;
-    if (obsNovasPorMenu[i.menu_id] === undefined) {
-      obsNovasPorMenu[i.menu_id] = String(i.observacao || '').trim();
+    const qty = parseInt(i.quantidade, 10) || 0;
+    if (qty <= 0) return;
+    novosMap[i.menu_id] = (novosMap[i.menu_id] || 0) + qty;
+    const pMenu = menuMap[i.menu_id];
+    const precoPadrao = pMenu ? (parseFloat(pMenu.preco) || 0) : 0;
+    let precoFinal = precoPadrao;
+    if (isAdminUser && i.preco !== undefined && i.preco !== null && i.preco !== '') {
+      const parsed = parseFloat(i.preco);
+      if (!isNaN(parsed) && parsed >= 0) precoFinal = Math.round(parsed * 100) / 100;
     }
-    if (precoNovoPorMenu[i.menu_id] === undefined) {
-      const pMenu = menuMap[i.menu_id];
-      const precoPadrao = pMenu ? (parseFloat(pMenu.preco) || 0) : 0;
-      let precoFinal = precoPadrao;
-      if (isAdminUser && i.preco !== undefined && i.preco !== null && i.preco !== '') {
-        const parsed = parseFloat(i.preco);
-        if (!isNaN(parsed) && parsed >= 0) precoFinal = Math.round(parsed * 100) / 100;
-      }
-      precoNovoPorMenu[i.menu_id] = precoFinal;
-    }
+    if (!linhasNovasPorMenu[i.menu_id]) linhasNovasPorMenu[i.menu_id] = [];
+    linhasNovasPorMenu[i.menu_id].push({
+      qtd: qty,
+      obs: String(i.observacao || '').trim(),
+      preco: precoFinal,
+      status: String(i.status || 'pendente').toLowerCase()
+    });
   });
 
   const adicionados = [];
   const removidos = [];
   const ajustesDetalhados = [];
+  const entreguesAlterados = [];
+  const addAjusteUnico = (txt) => {
+    if (txt && !ajustesDetalhados.includes(txt)) ajustesDetalhados.push(txt);
+  };
 
   for (const menuId in novosMap) {
     const novaQtd = novosMap[menuId];
@@ -2839,15 +2849,52 @@ function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPed
       } else if (novaQtd < antigaQtd) {
         removidos.push({ menu_id: parseInt(menuId, 10), nome: nomeItem, qtd: antigaQtd - novaQtd, categoria: catItem, enviar_cozinha: envCoz, enviar_churrasco: envChur });
       }
-      const obsAntes = obsAtuaisPorMenu[menuId] || '';
-      const obsDepois = obsNovasPorMenu[menuId] || '';
-      if (obsAntes !== obsDepois) {
-        ajustesDetalhados.push(obsDepois ? `📝 Obs (${nomeItem}): "${obsDepois}"` : `📝 Obs removida (${nomeItem})`);
+
+      // Pareia linhas com mesma observacao e mesmo preco primeiro (suporta multiplos lancamentos do mesmo item)
+      const restAntes = (linhasAtuaisPorMenu[menuId] || []).map(l => ({ ...l }));
+      const restDepois = (linhasNovasPorMenu[menuId] || []).map(l => ({ ...l }));
+      for (const lDepois of restDepois) {
+        for (const lAntes of restAntes) {
+          if (lDepois.qtd <= 0 || lAntes.qtd <= 0) continue;
+          if (lAntes.obs === lDepois.obs && Math.abs(lAntes.preco - lDepois.preco) < 0.01) {
+            const matchQtd = Math.min(lAntes.qtd, lDepois.qtd);
+            if (lAntes.status !== 'entregue' && lDepois.status === 'entregue') {
+              entreguesAlterados.push(`${matchQtd}x ${nomeItem}`);
+            }
+            lAntes.qtd -= matchQtd;
+            lDepois.qtd -= matchQtd;
+          }
+        }
       }
-      const pAntes = precoAtualPorMenu[menuId];
-      const pDepois = precoNovoPorMenu[menuId];
-      if (pAntes !== undefined && !isNaN(pAntes) && pDepois !== undefined && !isNaN(pDepois) && Math.abs(pAntes - pDepois) >= 0.01) {
-        ajustesDetalhados.push(`🏷️ Preço (${nomeItem}): R$ ${pAntes.toFixed(2)} → R$ ${pDepois.toFixed(2)}`);
+
+      const sobraAntes = restAntes.filter(l => l.qtd > 0);
+      const sobraDepois = restDepois.filter(l => l.qtd > 0);
+      let idxA = 0;
+      let idxD = 0;
+      while (idxA < sobraAntes.length && idxD < sobraDepois.length) {
+        const a = sobraAntes[idxA];
+        const d = sobraDepois[idxD];
+        const pairQtd = Math.min(a.qtd, d.qtd);
+        if (a.obs !== d.obs) {
+          addAjusteUnico(d.obs ? `📝 Obs (${nomeItem}): "${d.obs}"` : `📝 Obs removida (${nomeItem})`);
+        }
+        if (Math.abs(a.preco - d.preco) >= 0.01 && (isAdminUser || d.preco !== a.preco)) {
+          addAjusteUnico(`🏷️ Preço (${nomeItem}): R$ ${a.preco.toFixed(2)} → R$ ${d.preco.toFixed(2)}`);
+        }
+        if (a.status !== 'entregue' && d.status === 'entregue') {
+          entreguesAlterados.push(`${pairQtd}x ${nomeItem}`);
+        }
+        a.qtd -= pairQtd;
+        d.qtd -= pairQtd;
+        if (a.qtd <= 0) idxA++;
+        if (d.qtd <= 0) idxD++;
+      }
+      // Se aumentou a quantidade com observacao nova em um lancamento novo
+      while (idxD < sobraDepois.length) {
+        const d = sobraDepois[idxD++];
+        if (d.qtd > 0 && d.obs) {
+          addAjusteUnico(`📝 Obs (${nomeItem}): "${d.obs}"`);
+        }
       }
     }
   }
@@ -2886,14 +2933,61 @@ function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPed
 
   if (obsPedidoDepois !== undefined && String(obsPedidoAntes || '').trim() !== String(obsPedidoDepois || '').trim()) {
     const obsLimpa = String(obsPedidoDepois || '').trim();
-    ajustesDetalhados.push(obsLimpa ? `📝 Obs pedido: "${obsLimpa}"` : '📝 Obs do pedido removida');
+    addAjusteUnico(obsLimpa ? `📝 Obs pedido: "${obsLimpa}"` : '📝 Obs do pedido removida');
   }
 
   const totalAlteracoesItens = [...substituicoes, ...alteracoes];
+  if (totalAlteracoesItens.length === 0 && ajustesDetalhados.length === 0 && entreguesAlterados.length > 0) {
+    addAjusteUnico(`✅ Entregue: ${entreguesAlterados.join(', ')}`);
+  }
   const totalAlteracoes = [...totalAlteracoesItens, ...ajustesDetalhados];
   const detalhesEdicao = totalAlteracoes.length > 0 ? totalAlteracoes.join(', ') : null;
 
   return { adicionados, removidos, substituicoes, alteracoes, ajustesDetalhados, totalAlteracoes, totalAlteracoesItens, detalhesEdicao };
+}
+
+/**
+ * Busca metadados normalizados de canal/categoria do pedido para eventos Pusher.
+ */
+async function obterMetaPedidoParaPusher(pedidoId) {
+  const resMesa = await query(
+    `SELECT p.mesa_id, p.mesa_numero as p_mesa_numero, p.garcom_id, p.is_comanda as p_is_comanda,
+            p.is_funcionario as p_is_funcionario, p.funcionario_nome as p_funcionario_nome, p.observacao as p_observacao,
+            m.id as m_id, m.numero as m_numero, m.tipo as m_tipo, m.is_comanda as m_is_comanda,
+            m.is_funcionario as m_is_funcionario, m.funcionario_nome as m_funcionario_nome
+     FROM pedidos p
+     LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
+     WHERE p.id = ?`,
+    [pedidoId]
+  );
+  const row = resMesa.rows[0] || {};
+  const rawNome = row.m_numero || row.p_mesa_numero || 'BALCÃO';
+  const isDelivery = row.garcom_id === 'DELIVERY';
+  const isFunc = Boolean(
+    row.p_is_funcionario ||
+    row.m_is_funcionario ||
+    row.m_tipo === 'funcionario' ||
+    /^(func|staff|f-)/i.test(String(rawNome))
+  );
+  const funcNome = isFunc
+    ? (String(row.p_funcionario_nome || row.m_funcionario_nome || rawNome || '').replace(/^((funcion[aá]rio|func|staff|f-|comanda\s*mesa|comanda\s*balc[aã]o|comanda|mesa|balc[aã]o)\s*:?\s*)+/gi, '').trim() || 'Colaborador')
+    : null;
+  const isComanda = (row.m_is_comanda == 1 || row.p_is_comanda == 1 || row.m_tipo === 'comanda') ? 1 : 0;
+  const mesaTipo = row.m_tipo || (isFunc ? 'funcionario' : (!isDelivery && /^(comanda\s*)?balc[aã]o\b/i.test(String(rawNome).trim()) ? 'balcao' : null));
+  const mesaNum = isDelivery
+    ? `DELIVERY #${pedidoId}`
+    : (isFunc ? `FUNC: ${funcNome}` : (mesaTipo === 'balcao' ? formatarNumeroBalcaoComanda(rawNome) : String(rawNome)));
+  return {
+    mesa_id: row.mesa_id || row.m_id || null,
+    m_id: row.m_id || null,
+    mesa_numero: mesaNum,
+    mesa_tipo: mesaTipo,
+    is_comanda: isComanda,
+    is_funcionario: isFunc ? 1 : 0,
+    funcionario_nome: funcNome,
+    observacao: row.p_observacao || '',
+    garcom_id: row.garcom_id || null
+  };
 }
 
 function formatarNomeMesaOuComanda(numero, isComanda = 0) {
@@ -4682,7 +4776,9 @@ app.put('/api/pedidos/:id/marcar-entregue', statusLimiter, isAuthenticated, asyn
       }
     } else {
       const detalhesEntrega = formatarDetalhesItensEntregues(itensMarcadosEntrega);
-      await notifyStatus(id, null, 'itens_atualizados', null, detalhesEntrega);
+      if (detalhesEntrega) {
+        await notifyStatus(id, null, 'itens_atualizados', null, detalhesEntrega);
+      }
     }
     
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
@@ -6137,6 +6233,10 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
     const statusAtualRes = await query("SELECT status FROM pedidos WHERE id = ?", [id]);
     const statusAnterior = statusAtualRes.rows[0] ? statusAtualRes.rows[0].status : '';
 
+    const obsFinalEdicao = observacao !== undefined
+      ? String(observacao || '')
+      : String(pedidoAtualRes ? (pedidoAtualRes.observacao || '') : '');
+
     // Se já tinha itens pendentes antes da edição, preserva o tempo já contado (não zera o created_at)
     // Se não havia pendentes e agora há novos itens, inicia o cronômetro para os novos itens (created_at = agora)
     if (temPendente) {
@@ -6145,31 +6245,23 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
           query,
           "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
           "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          [total, novoStatusPedido, observacao || '', id],
-          [total, novoStatusPedido, observacao || '', id]
+          [total, novoStatusPedido, obsFinalEdicao, id],
+          [total, novoStatusPedido, obsFinalEdicao, id]
         );
       } else {
         await executarUpdateAberturaMesa(
           query,
           "UPDATE pedidos SET total = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
           "UPDATE pedidos SET total = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          [total, novoStatusPedido, agora, observacao || '', id],
-          [total, novoStatusPedido, agora, observacao || '', id]
+          [total, novoStatusPedido, agora, obsFinalEdicao, id],
+          [total, novoStatusPedido, agora, obsFinalEdicao, id]
         );
       }
-      
-      const resMesa = await query("SELECT m.id, m.numero, m.tipo as mesa_tipo, m.is_comanda as m_is_comanda, p.mesa_numero as p_mesa_numero, p.is_comanda as p_is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id]);
-      const rmRow = resMesa.rows[0] || {};
-      const isComEd = (rmRow.m_is_comanda == 1 || rmRow.p_is_comanda == 1) ? 1 : 0;
-      const rawMesaEd = rmRow.numero || rmRow.p_mesa_numero || 'BALCÃO';
-      const mesaTipoEd = rmRow.mesa_tipo || (/^comanda\s*balc[aã]o\b/i.test(String(rawMesaEd)) ? 'balcao' : null);
-      const mesaNum = mesaTipoEd === 'balcao' ? formatarNumeroBalcaoComanda(rawMesaEd) : String(rawMesaEd);
-      if (rmRow.id) {
-        await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [rmRow.id]);
+
+      const metaEd = await obterMetaPedidoParaPusher(id);
+      if (metaEd.m_id) {
+        await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [metaEd.m_id]);
       }
-      
-      // Busca garcom_id para notificação
-      const pMesa = (await query("SELECT garcom_id FROM pedidos WHERE id = ?", [id])).rows[0];
 
       const apenasRemocao = (removidos || []).length > 0 && (adicionados || []).length === 0 && (substituicoes || []).length === 0;
       const apenasAdicao = (adicionados || []).length > 0 && (removidos || []).length === 0 && (substituicoes || []).length === 0;
@@ -6181,11 +6273,11 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       const idsAdicionados = (adicionados || []).map(a => a.menu_id);
       const temItemCozinha = idsAdicionados.length > 0 ? await checkTemItemCozinha(idsAdicionados) : false;
       const temItemChurrasco = idsAdicionados.length > 0 ? await checkTemItemChurrasco(idsAdicionados) : false;
-      
-      const promisesPendente = [
-        notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco),
-        safePusherTrigger('garconnexpress', 'menu-atualizado', {})
-      ];
+
+      const promisesPendente = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
+      if (detalhesEdicao) {
+        promisesPendente.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco));
+      }
       if (totalAlteracoesItens.length > 0) {
         promisesPendente.push(
           safePusherTrigger('garconnexpress', 'novo-pedido', { 
@@ -6197,34 +6289,41 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
             tipo_edicao: tipoEdicao,
             detalhes_edicao: detalhesEdicao,
             itens: adicionados,
-            mesa_tipo: mesaTipoEd,
-            is_comanda: isComEd,
-            pedido: { id: id, mesa_numero: mesaNum, mesa_tipo: mesaTipoEd, is_comanda: isComEd, status: 'recebido', garcom_id: pMesa ? pMesa.garcom_id : null } 
+            mesa_tipo: metaEd.mesa_tipo,
+            is_comanda: metaEd.is_comanda,
+            is_funcionario: metaEd.is_funcionario,
+            funcionario_nome: metaEd.funcionario_nome,
+            mesa_numero: metaEd.mesa_numero,
+            garcom_id: metaEd.garcom_id,
+            pedido: {
+              id: id,
+              mesa_id: metaEd.mesa_id,
+              mesa_numero: metaEd.mesa_numero,
+              mesa_tipo: metaEd.mesa_tipo,
+              is_comanda: metaEd.is_comanda,
+              is_funcionario: metaEd.is_funcionario,
+              funcionario_nome: metaEd.funcionario_nome,
+              observacao: obsFinalEdicao,
+              status: 'recebido',
+              garcom_id: metaEd.garcom_id
+            }
           })
         );
       }
       await Promise.all(promisesPendente);
     } else {
-      await query("UPDATE pedidos SET total = ?, status = ?, observacao = ? WHERE id = ?", [total, novoStatusPedido, observacao || '', id]);
-      
-      const resMesa = await query("SELECT m.id, m.numero, m.tipo as mesa_tipo, m.is_comanda as m_is_comanda, p.mesa_numero as p_mesa_numero, p.is_comanda as p_is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id]);
-      const rmRow = resMesa.rows[0] || {};
-      const isComEd = (rmRow.m_is_comanda == 1 || rmRow.p_is_comanda == 1) ? 1 : 0;
-      const rawMesaEd = rmRow.numero || rmRow.p_mesa_numero || 'BALCÃO';
-      const mesaTipoEd = rmRow.mesa_tipo || (/^comanda\s*balc[aã]o\b/i.test(String(rawMesaEd)) ? 'balcao' : null);
-      const mesaNum = mesaTipoEd === 'balcao' ? formatarNumeroBalcaoComanda(rawMesaEd) : String(rawMesaEd);
-      const pMesa = (await query("SELECT garcom_id FROM pedidos WHERE id = ?", [id])).rows[0];
+      await query("UPDATE pedidos SET total = ?, status = ?, observacao = ? WHERE id = ?", [total, novoStatusPedido, obsFinalEdicao, id]);
 
+      const metaEd = await obterMetaPedidoParaPusher(id);
       const apenasRemocao = (removidos || []).length > 0 && (adicionados || []).length === 0 && (substituicoes || []).length === 0;
       const apenasAdicao = (adicionados || []).length > 0 && (removidos || []).length === 0 && (substituicoes || []).length === 0;
       const temSubstituicao = (substituicoes || []).length > 0 && (adicionados || []).length === 0 && (removidos || []).length === 0;
       const tipoEdicao = apenasRemocao ? 'remocao' : (temSubstituicao ? 'substituicao' : (apenasAdicao ? 'adicao' : 'misto'));
 
-      const promises = [
-        notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false),
-        safePusherTrigger('garconnexpress', 'menu-atualizado', {})
-      ];
-
+      const promises = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
+      if (detalhesEdicao) {
+        promises.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false));
+      }
       if (totalAlteracoesItens.length > 0) {
         promises.push(
           safePusherTrigger('garconnexpress', 'novo-pedido', { 
@@ -6236,9 +6335,24 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
             tipo_edicao: tipoEdicao,
             detalhes_edicao: detalhesEdicao,
             itens: adicionados,
-            mesa_tipo: mesaTipoEd,
-            is_comanda: isComEd,
-            pedido: { id: id, mesa_numero: mesaNum, mesa_tipo: mesaTipoEd, is_comanda: isComEd, status: 'servido', garcom_id: pMesa ? pMesa.garcom_id : null } 
+            mesa_tipo: metaEd.mesa_tipo,
+            is_comanda: metaEd.is_comanda,
+            is_funcionario: metaEd.is_funcionario,
+            funcionario_nome: metaEd.funcionario_nome,
+            mesa_numero: metaEd.mesa_numero,
+            garcom_id: metaEd.garcom_id,
+            pedido: {
+              id: id,
+              mesa_id: metaEd.mesa_id,
+              mesa_numero: metaEd.mesa_numero,
+              mesa_tipo: metaEd.mesa_tipo,
+              is_comanda: metaEd.is_comanda,
+              is_funcionario: metaEd.is_funcionario,
+              funcionario_nome: metaEd.funcionario_nome,
+              observacao: obsFinalEdicao,
+              status: 'servido',
+              garcom_id: metaEd.garcom_id
+            }
           })
         );
       }
@@ -6253,8 +6367,11 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
   const { id } = req.params;
   const { itens, cobrar_taxa, observacao } = req.body;
   try {
-    const pOrig = (await query("SELECT mesa_id, garcom_id, cobrar_taxa FROM pedidos WHERE id = ?", [id])).rows[0];
+    const pOrig = (await query("SELECT mesa_id, garcom_id, cobrar_taxa, observacao FROM pedidos WHERE id = ?", [id])).rows[0];
     const deveTaxa = cobrar_taxa !== undefined ? cobrar_taxa : (pOrig ? pOrig.cobrar_taxa : true);
+    const obsFinalAdd = observacao !== undefined
+      ? String(observacao || '')
+      : String(pOrig ? (pOrig.observacao || '') : '');
     
     const itensAntes = (await query("SELECT id, status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
     const jaTinhaPendenteAntes = (itensAntes || []).some(i => i.status === 'pendente' || i.status === 'pronto');
@@ -6314,10 +6431,6 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
     const tot = deveTaxa ? Math.round(sub * taxaMultiplicador * 100) / 100 : sub;
     const agora = new Date().toISOString();
 
-    // Busca o status atual para saber se deve resetar o cronômetro
-    const statusAtualRes = await query("SELECT status FROM pedidos WHERE id = ?", [id]);
-    const statusAnterior = statusAtualRes.rows[0] ? statusAtualRes.rows[0].status : '';
-
     // Se já tinha itens pendentes antes da adição, preserva o tempo já contado (não zera o created_at)
     // Se não havia pendentes e agora há novos itens, inicia o cronômetro para os novos itens (created_at = agora)
     if (jaTinhaPendenteAntes) {
@@ -6325,21 +6438,21 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
         query,
         "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
         "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), observacao || '', id],
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), observacao || '', id]
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id],
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id]
       );
     } else {
       await executarUpdateAberturaMesa(
         query,
         "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
         "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, observacao || '', id],
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, observacao || '', id]
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
       );
     }
-    const pMesa = (await query("SELECT p.mesa_id, p.garcom_id, m.numero FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
-    if (pMesa && pMesa.mesa_id) {
-      const mesaIdNum = pMesa.mesa_id;
+    const metaAdd = await obterMetaPedidoParaPusher(id);
+    if (metaAdd.mesa_id) {
+      const mesaIdNum = metaAdd.mesa_id;
       await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [mesaIdNum]);
 
       // LIMPA RASCUNHOS: Quando o garçom lança o pedido oficial (adição), removemos o rascunho de bloqueio
@@ -6353,9 +6466,6 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
       // Notifica o cliente que o rascunho foi processado e ele pode pedir mais
       safePusherTrigger('garconnexpress', `rascunho-processado-mesa-${mesaIdNum}`, { success: true }).catch(console.error);
     }
-    
-    // Notifica a cozinha que há novos itens para preparar (com som)
-    const mesaNum = pMesa ? pMesa.numero || 'BALCÃO' : 'BALCÃO';
     
     // Verifica se os NOVOS itens vão para a cozinha ou churrasqueiro
     const temItemCozinha = await checkTemItemCozinha(itens.map(i => i.menu_id));
@@ -6377,6 +6487,7 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
       });
     }
     const detalhesEdicao = alteracoes.join(', ');
+    const garcomAdd = metaAdd.garcom_id || 'ADMIN';
 
     // Notifica em paralelo
     await Promise.all([
@@ -6388,9 +6499,25 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
         is_addition: true,
         detalhes_edicao: detalhesEdicao,
         itens: itensAdicionadosPayload,
+        mesa_tipo: metaAdd.mesa_tipo,
+        is_comanda: metaAdd.is_comanda,
+        is_funcionario: metaAdd.is_funcionario,
+        funcionario_nome: metaAdd.funcionario_nome,
+        mesa_numero: metaAdd.mesa_numero,
         // garcom_id real do pedido: null = sem garçom atribuído (lançado pelo admin), ADMIN = admin direto
-        garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN',
-        pedido: { id: id, mesa_numero: mesaNum, status: 'recebido', garcom_id: pMesa ? (pMesa.garcom_id || 'ADMIN') : 'ADMIN' } 
+        garcom_id: garcomAdd,
+        pedido: {
+          id: id,
+          mesa_id: metaAdd.mesa_id,
+          mesa_numero: metaAdd.mesa_numero,
+          mesa_tipo: metaAdd.mesa_tipo,
+          is_comanda: metaAdd.is_comanda,
+          is_funcionario: metaAdd.is_funcionario,
+          funcionario_nome: metaAdd.funcionario_nome,
+          observacao: obsFinalAdd,
+          status: 'recebido',
+          garcom_id: garcomAdd
+        }
       })
     ]);
 
@@ -7401,6 +7528,10 @@ const routerCtx = {
   sendPushToGarcons,
   notifyDeliveryStatusToBot,
   formatarNomeMesaOuComanda,
+  formatarNumeroBalcaoComanda,
+  formatarDetalhesItensEntregues,
+  calcularDetalhesEdicaoPedido,
+  obterMetaPedidoParaPusher,
   getTaxaServicoMultiplicador,
   consolidarItensPedido,
   abaterEstoquePorFichaTecnica,
