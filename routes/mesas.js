@@ -424,12 +424,12 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
             query(`
               SELECT pi.pedido_id, pi.status, pi.created_at, m.categoria, m.enviar_cozinha, m.enviar_churrasco
               FROM pedido_itens pi
-              JOIN menu m ON pi.menu_id = m.id
+              LEFT JOIN menu m ON pi.menu_id = m.id
               WHERE pi.pedido_id IN (${placeholders}) AND LOWER(COALESCE(pi.status, 'pendente')) IN ('pendente', 'pronto')
             `, activePedidoIds).catch(() => query(`
               SELECT pi.pedido_id, pi.status, m.categoria, m.enviar_cozinha, m.enviar_churrasco
               FROM pedido_itens pi
-              JOIN menu m ON pi.menu_id = m.id
+              LEFT JOIN menu m ON pi.menu_id = m.id
               WHERE pi.pedido_id IN (${placeholders}) AND LOWER(COALESCE(pi.status, 'pendente')) IN ('pendente', 'pronto')
             `, activePedidoIds))
           ]);
