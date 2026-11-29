@@ -3655,6 +3655,28 @@ async function abrirModalPrecoEspecialCarrinho(index) {
     confirmButtonText: '💾 Salvar Preço',
     confirmButtonColor: '#2563eb',
     cancelButtonText: 'Cancelar',
+    didOpen: () => {
+      const input = Swal.getInput();
+      const confirmBtn = Swal.getConfirmButton();
+      if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.style.opacity = '0.45';
+        confirmBtn.style.cursor = 'not-allowed';
+      }
+      if (input && confirmBtn) {
+        const precoOriginal = parseFloat(precoAtual.toFixed(2));
+        const validarMudanca = () => {
+          const val = parseFloat(input.value);
+          const mudou = !isNaN(val) && val >= 0 && Math.abs(val - precoOriginal) > 0.001;
+          confirmBtn.disabled = !mudou;
+          confirmBtn.style.opacity = mudou ? '1' : '0.45';
+          confirmBtn.style.cursor = mudou ? 'pointer' : 'not-allowed';
+        };
+        input.addEventListener('input', validarMudanca);
+        input.addEventListener('change', validarMudanca);
+        input.addEventListener('keyup', validarMudanca);
+      }
+    },
     inputValidator: (value) => {
       if (value === '' || isNaN(value)) return 'Digite um valor válido!';
       if (parseFloat(value) < 0) return 'O preço não pode ser negativo!';
@@ -8909,6 +8931,28 @@ async function abrirModalPrecoEspecialEdicao(index) {
     confirmButtonText: '💾 Salvar Preço',
     confirmButtonColor: '#2563eb',
     cancelButtonText: 'Cancelar',
+    didOpen: () => {
+      const input = Swal.getInput();
+      const confirmBtn = Swal.getConfirmButton();
+      if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.style.opacity = '0.45';
+        confirmBtn.style.cursor = 'not-allowed';
+      }
+      if (input && confirmBtn) {
+        const precoOriginal = parseFloat(precoAtual.toFixed(2));
+        const validarMudanca = () => {
+          const val = parseFloat(input.value);
+          const mudou = !isNaN(val) && val >= 0 && Math.abs(val - precoOriginal) > 0.001;
+          confirmBtn.disabled = !mudou;
+          confirmBtn.style.opacity = mudou ? '1' : '0.45';
+          confirmBtn.style.cursor = mudou ? 'pointer' : 'not-allowed';
+        };
+        input.addEventListener('input', validarMudanca);
+        input.addEventListener('change', validarMudanca);
+        input.addEventListener('keyup', validarMudanca);
+      }
+    },
     inputValidator: (value) => {
       if (value === '' || isNaN(value)) return 'Digite um valor válido!';
       if (parseFloat(value) < 0) return 'O preço não pode ser negativo!';
