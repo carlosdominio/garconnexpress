@@ -3662,19 +3662,55 @@ async function abrirModalPrecoEspecialCarrinho(index) {
   });
 
   if (result.isDenied) {
-    item.preco = precoPadrao;
-    renderizarCarrinhoLancar();
-    mostrarToast(`🔄 Preço restaurado para o padrão (R$ ${precoPadrao.toFixed(2)})`);
+    const mudou = Math.abs(precoAtual - precoPadrao) > 0.001;
+    if (mudou) {
+      item.preco = precoPadrao;
+      renderizarCarrinhoLancar();
+      const selMesa = document.getElementById('lancar-mesa-select');
+      const nomeMesa = (selMesa && selMesa.value) ? `Mesa ${selMesa.value}` : 'Novo Pedido';
+      mostrarToast(`🔄 Preço restaurado para o padrão (R$ ${precoPadrao.toFixed(2)})`);
+      if (typeof adicionarNotificacao === 'function') {
+        adicionarNotificacao(
+          '🔄 PREÇO RESTAURADO',
+          `${nomeMesa} • ${item.nome}: Preço padrão restaurado (R$ ${precoPadrao.toFixed(2)})`,
+          '🔄'
+        );
+      }
+    } else {
+      mostrarToast(`Preço já é o padrão: R$ ${precoPadrao.toFixed(2)}`, 'info');
+    }
   } else if (result.isConfirmed) {
     const novoPreco = parseFloat(result.value);
     if (!isNaN(novoPreco) && novoPreco >= 0) {
-      item.preco = Math.round(novoPreco * 100) / 100;
-      renderizarCarrinhoLancar();
-      const dif = item.preco - precoPadrao;
-      if (Math.abs(dif) > 0.001) {
-        mostrarToast(`🏷️ Preço especial definido: R$ ${item.preco.toFixed(2)}`);
+      const precoFinal = Math.round(novoPreco * 100) / 100;
+      const mudou = Math.abs(precoFinal - precoAtual) > 0.001;
+      if (mudou) {
+        item.preco = precoFinal;
+        renderizarCarrinhoLancar();
+        const selMesa = document.getElementById('lancar-mesa-select');
+        const nomeMesa = (selMesa && selMesa.value) ? `Mesa ${selMesa.value}` : 'Novo Pedido';
+        const dif = item.preco - precoPadrao;
+        if (Math.abs(dif) > 0.001) {
+          mostrarToast(`🏷️ Preço especial definido: R$ ${item.preco.toFixed(2)}`);
+          if (typeof adicionarNotificacao === 'function') {
+            adicionarNotificacao(
+              '🏷️ PREÇO ESPECIAL',
+              `${nomeMesa} • ${item.nome}: Preço especial definido em R$ ${item.preco.toFixed(2)}`,
+              '🏷️'
+            );
+          }
+        } else {
+          mostrarToast(`Preço igual ao padrão: R$ ${item.preco.toFixed(2)}`);
+          if (typeof adicionarNotificacao === 'function') {
+            adicionarNotificacao(
+              '🏷️ PREÇO ESPECIAL',
+              `${nomeMesa} • ${item.nome}: Preço redefinido para o padrão R$ ${item.preco.toFixed(2)}`,
+              '🏷️'
+            );
+          }
+        }
       } else {
-        mostrarToast(`Preço igual ao padrão: R$ ${item.preco.toFixed(2)}`);
+        mostrarToast(`Preço mantido em R$ ${precoAtual.toFixed(2)}`, 'info');
       }
     }
   }
@@ -8630,14 +8666,25 @@ function gerarSnapshotItens(itens) {
   if (!Array.isArray(itens)) return '[]';
   const limpos = itens
     .filter(i => i && Number(i.quantidade) > 0)
-    .map(i => ({
-      id: i.id || null,
-      menu_id: Number(i.menu_id),
-      quantidade: Number(i.quantidade),
-      preco: (i.preco !== undefined && i.preco !== null) ? Number(parseFloat(i.preco).toFixed(2)) : null,
-      observacao: String(i.observacao || '').trim(),
-      status: i.status || 'pendente'
-    }))
+    .map(i => {
+      let precoNorm = null;
+      if (i.preco !== undefined && i.preco !== null && !isNaN(parseFloat(i.preco))) {
+        precoNorm = Number(parseFloat(i.preco).toFixed(2));
+      } else {
+        const itemMenu = Array.isArray(cardapio) ? cardapio.find(m => m.id === i.menu_id) : null;
+        if (itemMenu && itemMenu.preco !== undefined && itemMenu.preco !== null) {
+          precoNorm = Number(parseFloat(itemMenu.preco).toFixed(2));
+        }
+      }
+      return {
+        id: i.id || null,
+        menu_id: Number(i.menu_id),
+        quantidade: Number(i.quantidade),
+        preco: precoNorm,
+        observacao: String(i.observacao || '').trim(),
+        status: i.status || 'pendente'
+      };
+    })
     .sort((a, b) => (a.id || 0) - (b.id || 0) || a.menu_id - b.menu_id);
   return JSON.stringify(limpos);
 }
@@ -8869,21 +8916,53 @@ async function abrirModalPrecoEspecialEdicao(index) {
   });
 
   if (result.isDenied) {
-    item.preco = precoPadrao;
-    temEdicoesLocaisNaoSalvas = true;
-    renderizarItensEdicao();
-    mostrarToast(`🔄 Preço restaurado para o padrão (R$ ${precoPadrao.toFixed(2)})`);
+    const mudou = Math.abs(precoAtual - precoPadrao) > 0.001;
+    if (mudou) {
+      item.preco = precoPadrao;
+      renderizarItensEdicao();
+      const nomeMesa = pedidoEmEdicao ? formatarNomeLimpoPedidoModal(pedidoEmEdicao) : 'Pedido';
+      mostrarToast(`🔄 Preço restaurado para o padrão (R$ ${precoPadrao.toFixed(2)})`);
+      if (typeof adicionarNotificacao === 'function') {
+        adicionarNotificacao(
+          '🔄 PREÇO RESTAURADO',
+          `${nomeMesa} (#${pedidoEmEdicao?.id || ''}) • ${item.nome}: Preço padrão restaurado (R$ ${precoPadrao.toFixed(2)})`,
+          '🔄'
+        );
+      }
+    } else {
+      mostrarToast(`Preço já é o padrão: R$ ${precoPadrao.toFixed(2)}`, 'info');
+    }
   } else if (result.isConfirmed) {
     const novoPreco = parseFloat(result.value);
     if (!isNaN(novoPreco) && novoPreco >= 0) {
-      item.preco = Math.round(novoPreco * 100) / 100;
-      temEdicoesLocaisNaoSalvas = true;
-      renderizarItensEdicao();
-      const dif = item.preco - precoPadrao;
-      if (Math.abs(dif) > 0.001) {
-        mostrarToast(`🏷️ Preço especial definido: R$ ${item.preco.toFixed(2)}`);
+      const precoFinal = Math.round(novoPreco * 100) / 100;
+      const mudou = Math.abs(precoFinal - precoAtual) > 0.001;
+      if (mudou) {
+        item.preco = precoFinal;
+        renderizarItensEdicao();
+        const nomeMesa = pedidoEmEdicao ? formatarNomeLimpoPedidoModal(pedidoEmEdicao) : 'Pedido';
+        const dif = item.preco - precoPadrao;
+        if (Math.abs(dif) > 0.001) {
+          mostrarToast(`🏷️ Preço especial definido: R$ ${item.preco.toFixed(2)}`);
+          if (typeof adicionarNotificacao === 'function') {
+            adicionarNotificacao(
+              '🏷️ PREÇO ESPECIAL',
+              `${nomeMesa} (#${pedidoEmEdicao?.id || ''}) • ${item.nome}: Preço especial definido em R$ ${item.preco.toFixed(2)}`,
+              '🏷️'
+            );
+          }
+        } else {
+          mostrarToast(`Preço igual ao padrão: R$ ${item.preco.toFixed(2)}`);
+          if (typeof adicionarNotificacao === 'function') {
+            adicionarNotificacao(
+              '🏷️ PREÇO ESPECIAL',
+              `${nomeMesa} (#${pedidoEmEdicao?.id || ''}) • ${item.nome}: Preço redefinido para o padrão R$ ${item.preco.toFixed(2)}`,
+              '🏷️'
+            );
+          }
+        }
       } else {
-        mostrarToast(`Preço igual ao padrão: R$ ${item.preco.toFixed(2)}`);
+        mostrarToast(`Preço mantido em R$ ${precoAtual.toFixed(2)}`, 'info');
       }
     }
   }
