@@ -3660,17 +3660,20 @@ async function abrirModalPrecoEspecialCarrinho(index) {
       const confirmBtn = Swal.getConfirmButton();
       if (confirmBtn) {
         confirmBtn.disabled = true;
-        confirmBtn.style.opacity = '0.45';
-        confirmBtn.style.cursor = 'not-allowed';
+        confirmBtn.style.setProperty('opacity', '0.45', 'important');
+        confirmBtn.style.setProperty('cursor', 'not-allowed', 'important');
+        confirmBtn.style.setProperty('pointer-events', 'none', 'important');
       }
       if (input && confirmBtn) {
         const precoOriginal = parseFloat(precoAtual.toFixed(2));
         const validarMudanca = () => {
-          const val = parseFloat(input.value);
-          const mudou = !isNaN(val) && val >= 0 && Math.abs(val - precoOriginal) > 0.001;
+          const raw = String(input.value || '').trim();
+          const val = parseFloat(raw);
+          const mudou = raw !== '' && !isNaN(val) && val >= 0 && Math.abs(val - precoOriginal) > 0.001;
           confirmBtn.disabled = !mudou;
-          confirmBtn.style.opacity = mudou ? '1' : '0.45';
-          confirmBtn.style.cursor = mudou ? 'pointer' : 'not-allowed';
+          confirmBtn.style.setProperty('opacity', mudou ? '1' : '0.45', 'important');
+          confirmBtn.style.setProperty('cursor', mudou ? 'pointer' : 'not-allowed', 'important');
+          confirmBtn.style.setProperty('pointer-events', mudou ? 'auto' : 'none', 'important');
         };
         input.addEventListener('input', validarMudanca);
         input.addEventListener('change', validarMudanca);
@@ -3679,7 +3682,11 @@ async function abrirModalPrecoEspecialCarrinho(index) {
     },
     inputValidator: (value) => {
       if (value === '' || isNaN(value)) return 'Digite um valor válido!';
-      if (parseFloat(value) < 0) return 'O preço não pode ser negativo!';
+      const val = parseFloat(value);
+      if (val < 0) return 'O preço não pode ser negativo!';
+      if (Math.abs(val - precoAtual) < 0.001) {
+        return 'O valor é igual ao preço atual. Altere o valor para salvar.';
+      }
     }
   });
 
@@ -3717,7 +3724,7 @@ async function abrirModalPrecoEspecialCarrinho(index) {
           if (typeof adicionarNotificacao === 'function') {
             adicionarNotificacao(
               '🏷️ PREÇO ESPECIAL',
-              `${nomeMesa} • ${item.nome}: Preço especial definido em R$ ${item.preco.toFixed(2)}`,
+              `${nomeMesa} • ${item.nome}: Preço especial definido: R$ ${item.preco.toFixed(2)}`,
               '🏷️'
             );
           }
@@ -8936,17 +8943,20 @@ async function abrirModalPrecoEspecialEdicao(index) {
       const confirmBtn = Swal.getConfirmButton();
       if (confirmBtn) {
         confirmBtn.disabled = true;
-        confirmBtn.style.opacity = '0.45';
-        confirmBtn.style.cursor = 'not-allowed';
+        confirmBtn.style.setProperty('opacity', '0.45', 'important');
+        confirmBtn.style.setProperty('cursor', 'not-allowed', 'important');
+        confirmBtn.style.setProperty('pointer-events', 'none', 'important');
       }
       if (input && confirmBtn) {
         const precoOriginal = parseFloat(precoAtual.toFixed(2));
         const validarMudanca = () => {
-          const val = parseFloat(input.value);
-          const mudou = !isNaN(val) && val >= 0 && Math.abs(val - precoOriginal) > 0.001;
+          const raw = String(input.value || '').trim();
+          const val = parseFloat(raw);
+          const mudou = raw !== '' && !isNaN(val) && val >= 0 && Math.abs(val - precoOriginal) > 0.001;
           confirmBtn.disabled = !mudou;
-          confirmBtn.style.opacity = mudou ? '1' : '0.45';
-          confirmBtn.style.cursor = mudou ? 'pointer' : 'not-allowed';
+          confirmBtn.style.setProperty('opacity', mudou ? '1' : '0.45', 'important');
+          confirmBtn.style.setProperty('cursor', mudou ? 'pointer' : 'not-allowed', 'important');
+          confirmBtn.style.setProperty('pointer-events', mudou ? 'auto' : 'none', 'important');
         };
         input.addEventListener('input', validarMudanca);
         input.addEventListener('change', validarMudanca);
@@ -8955,21 +8965,30 @@ async function abrirModalPrecoEspecialEdicao(index) {
     },
     inputValidator: (value) => {
       if (value === '' || isNaN(value)) return 'Digite um valor válido!';
-      if (parseFloat(value) < 0) return 'O preço não pode ser negativo!';
+      const val = parseFloat(value);
+      if (val < 0) return 'O preço não pode ser negativo!';
+      if (Math.abs(val - precoAtual) < 0.001) {
+        return 'O valor é igual ao preço atual. Altere o valor para salvar.';
+      }
     }
   });
+
+  let nomeMesa = 'Pedido';
+  if (pedidoEmEdicao) {
+    const nm = formatarNomeLimpoPedidoModal(pedidoEmEdicao);
+    nomeMesa = nm.includes('#') ? nm : `${nm} (#${pedidoEmEdicao.id})`;
+  }
 
   if (result.isDenied) {
     const mudou = Math.abs(precoAtual - precoPadrao) > 0.001;
     if (mudou) {
       item.preco = precoPadrao;
       renderizarItensEdicao();
-      const nomeMesa = pedidoEmEdicao ? formatarNomeLimpoPedidoModal(pedidoEmEdicao) : 'Pedido';
       mostrarToast(`🔄 Preço restaurado para o padrão (R$ ${precoPadrao.toFixed(2)})`);
       if (typeof adicionarNotificacao === 'function') {
         adicionarNotificacao(
           '🔄 PREÇO RESTAURADO',
-          `${nomeMesa} (#${pedidoEmEdicao?.id || ''}) • ${item.nome}: Preço padrão restaurado (R$ ${precoPadrao.toFixed(2)})`,
+          `${nomeMesa} • ${item.nome}: Preço padrão restaurado (R$ ${precoPadrao.toFixed(2)})`,
           '🔄'
         );
       }
@@ -8984,14 +9003,13 @@ async function abrirModalPrecoEspecialEdicao(index) {
       if (mudou) {
         item.preco = precoFinal;
         renderizarItensEdicao();
-        const nomeMesa = pedidoEmEdicao ? formatarNomeLimpoPedidoModal(pedidoEmEdicao) : 'Pedido';
         const dif = item.preco - precoPadrao;
         if (Math.abs(dif) > 0.001) {
           mostrarToast(`🏷️ Preço especial definido: R$ ${item.preco.toFixed(2)}`);
           if (typeof adicionarNotificacao === 'function') {
             adicionarNotificacao(
               '🏷️ PREÇO ESPECIAL',
-              `${nomeMesa} (#${pedidoEmEdicao?.id || ''}) • ${item.nome}: Preço especial definido em R$ ${item.preco.toFixed(2)}`,
+              `${nomeMesa} • ${item.nome}: Preço especial definido: R$ ${item.preco.toFixed(2)}`,
               '🏷️'
             );
           }
@@ -9000,7 +9018,7 @@ async function abrirModalPrecoEspecialEdicao(index) {
           if (typeof adicionarNotificacao === 'function') {
             adicionarNotificacao(
               '🏷️ PREÇO ESPECIAL',
-              `${nomeMesa} (#${pedidoEmEdicao?.id || ''}) • ${item.nome}: Preço redefinido para o padrão R$ ${item.preco.toFixed(2)}`,
+              `${nomeMesa} • ${item.nome}: Preço redefinido para o padrão R$ ${item.preco.toFixed(2)}`,
               '🏷️'
             );
           }

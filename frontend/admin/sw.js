@@ -1,4 +1,4 @@
-const CACHE_NAME = 'admin-cache-v26'; // PWA do Admin
+const CACHE_NAME = 'admin-cache-v30'; // PWA do Admin
 const urlsToCache = [
   'index.html',
   'style.css',
@@ -113,12 +113,20 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Estratégia Network-First para a página principal (garante última versão online)
-  if (event.request.mode === 'navigate' || event.request.url.includes('index.html')) {
+  // Estratégia Network-First para a página principal e scripts vitais (garante sempre a versão mais recente em produção)
+  if (event.request.mode === 'navigate' || event.request.url.includes('index.html') || event.request.url.includes('app_v3.js')) {
     event.respondWith(
-      fetch(event.request).catch(() => {
-        return caches.match(event.request).then(res => res || new Response("", { status: 200, statusText: "OK" }));
-      })
+      fetch(event.request)
+        .then(networkResponse => {
+          if (networkResponse && networkResponse.status === 200) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
+          }
+          return networkResponse;
+        })
+        .catch(() => {
+          return caches.match(event.request).then(res => res || new Response("", { status: 200, statusText: "OK" }));
+        })
     );
     return;
   }
