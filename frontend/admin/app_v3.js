@@ -3695,16 +3695,7 @@ async function abrirModalPrecoEspecialCarrinho(index) {
     if (mudou) {
       item.preco = precoPadrao;
       renderizarCarrinhoLancar();
-      const selMesa = document.getElementById('lancar-mesa-select');
-      const nomeMesa = (selMesa && selMesa.value) ? `Mesa ${selMesa.value}` : 'Novo Pedido';
       mostrarToast(`🔄 Preço restaurado para o padrão (R$ ${precoPadrao.toFixed(2)})`);
-      if (typeof adicionarNotificacao === 'function') {
-        adicionarNotificacao(
-          '🔄 PREÇO RESTAURADO',
-          `${nomeMesa} • ${item.nome}: Preço padrão restaurado (R$ ${precoPadrao.toFixed(2)})`,
-          '🔄'
-        );
-      }
     } else {
       mostrarToast(`Preço já é o padrão: R$ ${precoPadrao.toFixed(2)}`, 'info');
     }
@@ -3716,27 +3707,11 @@ async function abrirModalPrecoEspecialCarrinho(index) {
       if (mudou) {
         item.preco = precoFinal;
         renderizarCarrinhoLancar();
-        const selMesa = document.getElementById('lancar-mesa-select');
-        const nomeMesa = (selMesa && selMesa.value) ? `Mesa ${selMesa.value}` : 'Novo Pedido';
         const dif = item.preco - precoPadrao;
         if (Math.abs(dif) > 0.001) {
           mostrarToast(`🏷️ Preço especial definido: R$ ${item.preco.toFixed(2)}`);
-          if (typeof adicionarNotificacao === 'function') {
-            adicionarNotificacao(
-              '🏷️ PREÇO ESPECIAL',
-              `${nomeMesa} • ${item.nome}: Preço especial definido: R$ ${item.preco.toFixed(2)}`,
-              '🏷️'
-            );
-          }
         } else {
-          mostrarToast(`Preço igual ao padrão: R$ ${item.preco.toFixed(2)}`);
-          if (typeof adicionarNotificacao === 'function') {
-            adicionarNotificacao(
-              '🏷️ PREÇO ESPECIAL',
-              `${nomeMesa} • ${item.nome}: Preço redefinido para o padrão R$ ${item.preco.toFixed(2)}`,
-              '🏷️'
-            );
-          }
+          mostrarToast(`🔄 Preço restaurado para o padrão: R$ ${item.preco.toFixed(2)}`);
         }
       } else {
         mostrarToast(`Preço mantido em R$ ${precoAtual.toFixed(2)}`, 'info');
@@ -4111,6 +4086,40 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
         : '';
       const sufixoItensLancar = resumoItensLancar ? ` — ${resumoItensLancar}` : '';
 
+      const isRetLancar = isDelivery && typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal({ observacao: customObs });
+      if (typeof adicionarNotificacao === 'function' && Array.isArray(carrinhoLancar) && carrinhoLancar.length > 0) {
+        const idSufixo = novoPedidoId ? ` (#${novoPedidoId})` : '';
+        let localNotifCarrinho = 'Pedido';
+        if (isDelivery) {
+          localNotifCarrinho = `${isRetLancar ? 'Retirada' : 'Delivery'}${novoPedidoId ? ` #${novoPedidoId}` : ''}`;
+        } else if (isBalcaoDireto) {
+          localNotifCarrinho = `Balcão${idSufixo}`;
+        } else if (isComandaBalcao) {
+          localNotifCarrinho = `${nomeLimpoDestino ? `Comanda Balcão ${nomeLimpoDestino}` : 'Balcão'}${idSufixo}`;
+        } else if (isFuncionarioMesa) {
+          localNotifCarrinho = `Funcionário: ${funcionarioNomeMesa || nomeLimpoDestino || 'Colaborador'}${idSufixo}`;
+        } else if (isComandaMesa) {
+          localNotifCarrinho = `${nomeLimpoDestino ? `Comanda ${nomeLimpoDestino}` : 'Comanda'}${idSufixo}`;
+        } else {
+          localNotifCarrinho = `${nomeLimpoDestino ? `Mesa ${nomeLimpoDestino}` : `Mesa ${valorMesaOriginal}`}${idSufixo}`;
+        }
+
+        carrinhoLancar.forEach(ci => {
+          if (!ci || Number(ci.quantidade) <= 0) return;
+          const itemMenu = Array.isArray(cardapio) ? cardapio.find(m => String(m.id) === String(ci.menu_id)) : null;
+          if (!itemMenu || itemMenu.preco === undefined || itemMenu.preco === null) return;
+          const pPadrao = Number(parseFloat(itemMenu.preco).toFixed(2));
+          const pItem = Number(parseFloat(ci.preco !== undefined && ci.preco !== null ? ci.preco : pPadrao).toFixed(2));
+          if (!isNaN(pItem) && !isNaN(pPadrao) && Math.abs(pItem - pPadrao) >= 0.01) {
+            adicionarNotificacao(
+              '🏷️ PREÇO ESPECIAL',
+              `${localNotifCarrinho} • ${ci.nome || itemMenu.nome}: Preço especial definido: R$ ${pItem.toFixed(2)}`,
+              '🏷️'
+            );
+          }
+        });
+      }
+
       carrinhoLancar = [];
       limparCarrinhoLancarStorage();
       renderizarCarrinhoLancar();
@@ -4119,7 +4128,6 @@ async function enviarPedidoLoteAdmin(skipDeliveryForm = false, skipConfirmation 
       // Redirecionamento correto conforme o canal/tipo do pedido
       if (isDelivery) {
         window.isFechamentoImediatoBalcao = false;
-        const isRetLancar = typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal({ observacao: customObs });
         mostrarToast((isRetLancar ? "🛍️ Pedido de Retirada lançado com sucesso!" : "🛵 Pedido de Delivery lançado com sucesso!") + sufixoItensLancar);
         switchTab('ativos');
         switchSubTab('delivery');
@@ -9072,25 +9080,12 @@ async function abrirModalPrecoEspecialEdicao(index) {
     }
   });
 
-  let nomeMesa = 'Pedido';
-  if (pedidoEmEdicao) {
-    const nm = formatarNomeLimpoPedidoModal(pedidoEmEdicao);
-    nomeMesa = nm.includes('#') ? nm : `${nm} (#${pedidoEmEdicao.id})`;
-  }
-
   if (result.isDenied) {
     const mudou = Math.abs(precoAtual - precoPadrao) > 0.001;
     if (mudou) {
       item.preco = precoPadrao;
       renderizarItensEdicao();
-      mostrarToast(`🔄 Preço restaurado para o padrão (R$ ${precoPadrao.toFixed(2)})`);
-      if (typeof adicionarNotificacao === 'function') {
-        adicionarNotificacao(
-          '🔄 PREÇO RESTAURADO',
-          `${nomeMesa} • ${item.nome}: Preço padrão restaurado (R$ ${precoPadrao.toFixed(2)})`,
-          '🔄'
-        );
-      }
+      mostrarToast(`🔄 Preço restaurado na edição (R$ ${precoPadrao.toFixed(2)}) — clique em Salvar Alterações para confirmar`);
     } else {
       mostrarToast(`Preço já é o padrão: R$ ${precoPadrao.toFixed(2)}`, 'info');
     }
@@ -9104,23 +9099,9 @@ async function abrirModalPrecoEspecialEdicao(index) {
         renderizarItensEdicao();
         const dif = item.preco - precoPadrao;
         if (Math.abs(dif) > 0.001) {
-          mostrarToast(`🏷️ Preço especial definido: R$ ${item.preco.toFixed(2)}`);
-          if (typeof adicionarNotificacao === 'function') {
-            adicionarNotificacao(
-              '🏷️ PREÇO ESPECIAL',
-              `${nomeMesa} • ${item.nome}: Preço especial definido: R$ ${item.preco.toFixed(2)}`,
-              '🏷️'
-            );
-          }
+          mostrarToast(`🏷️ Preço especial aplicado (R$ ${item.preco.toFixed(2)}) — clique em Salvar Alterações para confirmar`);
         } else {
-          mostrarToast(`Preço igual ao padrão: R$ ${item.preco.toFixed(2)}`);
-          if (typeof adicionarNotificacao === 'function') {
-            adicionarNotificacao(
-              '🏷️ PREÇO ESPECIAL',
-              `${nomeMesa} • ${item.nome}: Preço redefinido para o padrão R$ ${item.preco.toFixed(2)}`,
-              '🏷️'
-            );
-          }
+          mostrarToast(`🔄 Preço igual ao padrão (R$ ${item.preco.toFixed(2)}) — clique em Salvar Alterações para confirmar`);
         }
       } else {
         mostrarToast(`Preço mantido em R$ ${precoAtual.toFixed(2)}`, 'info');
@@ -9304,6 +9285,69 @@ let ultimoPedidoEditadoPeloAdmin = null;
 let timerIgnoreEdit = null;
 
 let isSalvandoAlteracoesAdmin = false;
+
+function detectarAlteracoesPrecoSalvasEdicao(itensAntes, itensDepois, menuList) {
+  const antesPorId = new Map();
+  const antesSemIdPorMenu = new Map();
+  (Array.isArray(itensAntes) ? itensAntes : []).forEach(a => {
+    if (!a) return;
+    if (a.id !== null && a.id !== undefined) {
+      antesPorId.set(String(a.id), a);
+    } else {
+      const mKey = String(a.menu_id);
+      if (!antesSemIdPorMenu.has(mKey)) antesSemIdPorMenu.set(mKey, []);
+      antesSemIdPorMenu.get(mKey).push(a);
+    }
+  });
+
+  const alteracoes = [];
+  (Array.isArray(itensDepois) ? itensDepois : []).forEach(d => {
+    if (!d || Number(d.quantidade) <= 0) return;
+    const itemMenu = (Array.isArray(menuList) ? menuList.find(m => String(m.id) === String(d.menu_id)) : null) || {};
+    const temPrecoMenu = itemMenu.preco !== undefined && itemMenu.preco !== null && !isNaN(parseFloat(itemMenu.preco));
+    const precoPadrao = temPrecoMenu
+      ? Number(parseFloat(itemMenu.preco).toFixed(2))
+      : null;
+    const precoDepois = (d.preco !== undefined && d.preco !== null && !isNaN(parseFloat(d.preco)))
+      ? Number(parseFloat(d.preco).toFixed(2))
+      : precoPadrao;
+    if (precoDepois === null) return;
+
+    let itemAntes = null;
+    if (d.id !== null && d.id !== undefined && antesPorId.has(String(d.id))) {
+      itemAntes = antesPorId.get(String(d.id));
+    } else {
+      const listaSemId = antesSemIdPorMenu.get(String(d.menu_id));
+      if (listaSemId && listaSemId.length > 0) {
+        itemAntes = listaSemId.shift();
+      }
+    }
+
+    if (itemAntes) {
+      const precoAntes = (itemAntes.preco !== undefined && itemAntes.preco !== null && !isNaN(parseFloat(itemAntes.preco)))
+        ? Number(parseFloat(itemAntes.preco).toFixed(2))
+        : precoPadrao;
+      if (precoAntes !== null && Math.abs(precoDepois - precoAntes) >= 0.01) {
+        const isEspecial = temPrecoMenu ? Math.abs(precoDepois - precoPadrao) >= 0.01 : true;
+        alteracoes.push({
+          nome: d.nome || itemMenu.nome || 'Item',
+          precoDepois,
+          precoPadrao: precoPadrao !== null ? precoPadrao : precoDepois,
+          isEspecial
+        });
+      }
+    } else if (temPrecoMenu && Math.abs(precoDepois - precoPadrao) >= 0.01) {
+      alteracoes.push({
+        nome: d.nome || itemMenu.nome || 'Item',
+        precoDepois,
+        precoPadrao,
+        isEspecial: true
+      });
+    }
+  });
+  return alteracoes;
+}
+
 async function salvarAlteracoes() {
   if (!pedidoEmEdicao || isSalvandoAlteracoesAdmin) return;
   
@@ -9316,9 +9360,15 @@ async function salvarAlteracoes() {
   atualizarEstadoBotaoSalvarEdicao();
 
   const idEditado = pedidoEmEdicao.id;
+  let itensAntesSnapshot = [];
+  try {
+    itensAntesSnapshot = JSON.parse(itensEdicaoSnapshotOriginal || '[]');
+  } catch (_) {}
+
   ultimoPedidoEditadoPeloAdmin = idEditado;
   if (timerIgnoreEdit) clearTimeout(timerIgnoreEdit);
   timerIgnoreEdit = setTimeout(() => { ultimoPedidoEditadoPeloAdmin = null; }, 5000);
+  markRecentAdditionNotified(idEditado);
 
   try {
     const itensValidos = (itensEmEdicao || []).filter(i => i && Number(i.quantidade) > 0);
@@ -9333,7 +9383,8 @@ async function salvarAlteracoes() {
       const data = await res.json();
       const idPed = pedidoEmEdicao.id;
       const idMesa = pedidoEmEdicao.mesa_id;
-      const pMesaStr = `${formatarNomeLimpoPedidoModal(pedidoEmEdicao)} (#${idPed})`;
+      const nmBase = formatarNomeLimpoPedidoModal(pedidoEmEdicao);
+      const pMesaStr = (nmBase.includes(`#${idPed}`) || nmBase.includes('#')) ? nmBase : `${nmBase} (#${idPed})`;
       const pedEditRef = Object.assign({}, pedidoEmEdicao, { itens: itensValidos });
       const infoUpd = montarDadosNotificacaoAtualizacao(
         Object.assign({}, pedEditRef, { detalhes_edicao: data.detalhes_edicao }),
@@ -9342,9 +9393,48 @@ async function salvarAlteracoes() {
       );
 
       markRecentAdditionNotified(idPed);
-      if (infoUpd.detalhes) {
+
+      const alteracoesPrecoSalvas = detectarAlteracoesPrecoSalvasEdicao(itensAntesSnapshot, itensValidos, cardapio);
+      if (alteracoesPrecoSalvas.length > 0) {
+        const segmentosRaw = String(data.detalhes_edicao || '')
+          .split(/,\s*(?=[➕➖🔄📝✅🏷️])/)
+          .filter(Boolean);
+        const detalhesSemPreco = segmentosRaw
+          .filter(s => !s.trim().startsWith('🏷️ Preço ('))
+          .join(', ')
+          .trim();
+
+        if (detalhesSemPreco) {
+          const infoOutros = montarDadosNotificacaoAtualizacao(
+            Object.assign({}, pedEditRef, { detalhes_edicao: detalhesSemPreco }),
+            pMesaStr,
+            pedEditRef
+          );
+          if (infoOutros.detalhes) {
+            adicionarNotificacao(infoOutros.sinoTitulo, infoOutros.sinoDesc, infoOutros.sinoIcone);
+          }
+        }
+
+        alteracoesPrecoSalvas.forEach(alt => {
+          if (typeof adicionarNotificacao !== 'function') return;
+          if (alt.isEspecial) {
+            adicionarNotificacao(
+              '🏷️ PREÇO ESPECIAL',
+              `${pMesaStr} • ${alt.nome}: Preço especial definido: R$ ${alt.precoDepois.toFixed(2)}`,
+              '🏷️'
+            );
+          } else {
+            adicionarNotificacao(
+              '🔄 PREÇO RESTAURADO',
+              `${pMesaStr} • ${alt.nome}: Preço padrão restaurado (R$ ${alt.precoPadrao.toFixed(2)})`,
+              '🔄'
+            );
+          }
+        });
+      } else if (infoUpd.detalhes) {
         adicionarNotificacao(infoUpd.sinoTitulo, infoUpd.sinoDesc, infoUpd.sinoIcone);
       }
+
       mostrarToast(infoUpd.toastMsg, 'success');
       
       fecharModal(true);
@@ -9358,6 +9448,7 @@ async function salvarAlteracoes() {
         }, 100);
       }
     } else {
+      if (typeof recentAdditionNotifiedMap !== 'undefined') recentAdditionNotifiedMap.delete(String(idEditado));
       const err = await res.json();
       const msg = err.error || "Erro ao salvar alterações";
       if (msg.includes("⚠️")) {
@@ -9367,6 +9458,7 @@ async function salvarAlteracoes() {
       }
     }
   } catch (e) {
+    if (typeof recentAdditionNotifiedMap !== 'undefined') recentAdditionNotifiedMap.delete(String(idEditado));
     mostrarAlerta("Erro de rede");
   } finally {
     isSalvandoAlteracoesAdmin = false;
