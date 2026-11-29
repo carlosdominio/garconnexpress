@@ -7678,7 +7678,8 @@ async function exibirPedidos() {
 
       // USAR ITENS QUE JÁ VEM NO OBJETO PEDIDO (ECONOMIZA N FETCHS)
       const itens = pedido.itens || [];
-      const itensPendentes = itens.filter(i => i.status === 'pendente');
+      // FIX #2: itens prontos devem aparecer no card junto com pendentes (não ficavam invisíveis)
+      const itensPendentes = itens.filter(i => i.status === 'pendente' || i.status === 'pronto');
       const itensProntos = itens.filter(i => i.status === 'pronto');
       const itensEntregues = itens.filter(i => i.status === 'entregue');
       

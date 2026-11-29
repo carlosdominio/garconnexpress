@@ -3655,12 +3655,19 @@ async function lazyInitDb() {
               ALTER TABLE menu ADD COLUMN IF NOT EXISTS visivel_delivery BOOLEAN DEFAULT TRUE;
               ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS pausado INTEGER DEFAULT 0;
               ALTER TABLE garcons ADD COLUMN IF NOT EXISTS pausado BOOLEAN DEFAULT FALSE;
-              ALTER TABLE pedido_itens ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
             `);
-            try {
-              await db.query("UPDATE pedido_itens SET created_at = COALESCE(created_at, (SELECT p.created_at FROM pedidos p WHERE p.id = pedido_itens.pedido_id)) WHERE created_at IS NULL");
-            } catch (eBackfill) {}
           } catch(e) {}
+
+          // FIX #5: created_at de pedido_itens isolado para não silenciar a migração inteira caso falhe
+          try {
+            await db.query(`ALTER TABLE pedido_itens ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP`);
+          } catch(e) {
+            console.warn('⚠️ Aviso ao adicionar created_at em pedido_itens:', e.message);
+          }
+
+          try {
+            await db.query("UPDATE pedido_itens SET created_at = COALESCE(created_at, (SELECT p.created_at FROM pedidos p WHERE p.id = pedido_itens.pedido_id)) WHERE created_at IS NULL");
+          } catch (eBackfill) {}
 
           // Pausado por colaborador (true = fora da fila, false = na fila)
           try {
@@ -5257,10 +5264,11 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
 
     const pedidoIds = pedidos.map(p => p.id);
     const placeholders = pedidoIds.map(() => '?').join(',');
+    // FIX #4: LEFT JOIN para não esconder itens cujo menu foi removido
     const itensRes = await query(`
-      SELECT pi.*, m.nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
+      SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
       FROM pedido_itens pi
-      JOIN menu m ON pi.menu_id = m.id
+      LEFT JOIN menu m ON pi.menu_id = m.id
       WHERE pi.pedido_id IN (${placeholders})
     `, pedidoIds);
 
@@ -5612,7 +5620,8 @@ app.get('/api/pedidos/:id/itens', ensureDbInitialized, isAuthenticated, async (r
       return res.status(404).json({ error: 'Pedido não encontrado' });
     }
     await consolidarItensPedido(req.params.id);
-    const result = await query(`SELECT pi.*, m.nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]);
+    // FIX #4: LEFT JOIN para não esconder itens cujo menu foi removido
+    const result = await query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]);
     res.json(result.rows);
   } catch (error) {
     console.error('Erro ao buscar itens do pedido:', error);
@@ -6229,28 +6238,41 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
     const agora = new Date().toISOString();
     const timestampsPreservados = mapearCreatedAtParaReinsercao(itens, itensAtuais, agora);
 
-    await query("DELETE FROM pedido_itens WHERE pedido_id = ?", [id]);
+    // FIX #1: DELETE + INSERT dentro de transação para evitar perda permanente de itens
     let novoSub = 0;
-    if (itens.length > 0) {
-      const isAdminUser = req.user && (req.user.role === 'admin' || req.user.role === 'administrador');
-      const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
-      const values = [];
-      for (let idx = 0; idx < itens.length; idx++) {
-        const item = itens[idx];
-        const pMenu = (await query("SELECT preco FROM menu WHERE id = ?", [item.menu_id])).rows[0];
-        const precoPadrao = pMenu ? (parseFloat(pMenu.preco) || 0) : 0;
-        let precoFinal = precoPadrao;
-        if (isAdminUser && item.preco !== undefined && item.preco !== null && item.preco !== '') {
-          const parsed = parseFloat(item.preco);
-          if (!isNaN(parsed) && parsed >= 0) {
-            precoFinal = Math.round(parsed * 100) / 100;
+    await runInTransaction(async (tx) => {
+      await tx("DELETE FROM pedido_itens WHERE pedido_id = ?", [id]);
+      if (itens.length > 0) {
+        const isAdminUser = req.user && (req.user.role === 'admin' || req.user.role === 'administrador');
+        const values = [];
+        for (let idx = 0; idx < itens.length; idx++) {
+          const item = itens[idx];
+          const pMenu = (await query("SELECT preco FROM menu WHERE id = ?", [item.menu_id])).rows[0];
+          const precoPadrao = pMenu ? (parseFloat(pMenu.preco) || 0) : 0;
+          let precoFinal = precoPadrao;
+          if (isAdminUser && item.preco !== undefined && item.preco !== null && item.preco !== '') {
+            const parsed = parseFloat(item.preco);
+            if (!isNaN(parsed) && parsed >= 0) {
+              precoFinal = Math.round(parsed * 100) / 100;
+            }
           }
+          values.push(id, item.menu_id, item.quantidade, item.observacao || '', item.status || 'pendente', precoFinal, timestampsPreservados[idx]);
+          novoSub += (precoFinal * item.quantidade);
         }
-        values.push(id, item.menu_id, item.quantidade, item.observacao || '', item.status || 'pendente', precoFinal, timestampsPreservados[idx]);
-        novoSub += (precoFinal * item.quantidade);
+        const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
+        try {
+          await tx(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES ${placeholders}`, values);
+        } catch (eCol) {
+          // Fallback: coluna created_at pode não existir ainda — insere sem ela
+          const placeholdersSem = itens.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+          const valuesSem = [];
+          for (let idx = 0; idx < itens.length; idx++) {
+            valuesSem.push(id, itens[idx].menu_id, itens[idx].quantidade, itens[idx].observacao || '', itens[idx].status || 'pendente', values[idx * 7 + 5]);
+          }
+          await tx(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES ${placeholdersSem}`, valuesSem);
+        }
       }
-      await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES ${placeholders}`, values);
-    }
+    });
     const pedido = (await query("SELECT cobrar_taxa FROM pedidos WHERE id = ?", [id])).rows[0];
     const taxaMultiplicador = await getTaxaServicoMultiplicador();
     const total = (pedido && pedido.cobrar_taxa) ? Math.round(novoSub * taxaMultiplicador * 100) / 100 : novoSub;
@@ -6462,6 +6484,10 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
         }
       } else {
         await query('INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [id, item.menu_id, item.quantidade, item.observacao || '', 'pendente', precoFinal, agoraItem]);
+      } catch (eIns) {
+        // Fallback: coluna created_at pode não existir ainda
+        await query('INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES (?, ?, ?, ?, ?, ?)', [id, item.menu_id, item.quantidade, item.observacao || '', 'pendente', precoFinal]);
+      }
       }
       await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade);
     }
