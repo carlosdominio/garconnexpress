@@ -1,4 +1,8 @@
 const express = require('express');
+const {
+  pickMinIsoTimestamp,
+  mapearCreatedAtParaReinsercao
+} = require('../utils/setores');
 
 module.exports = (ctx) => {
   const {
@@ -86,13 +90,25 @@ module.exports = (ctx) => {
   const consolidarItensPedido = ctxConsolidarItensPedido || (async (pedidoId, customQuery = query) => {
     if (!pedidoId) return;
     try {
-      const itens = (await customQuery(`
-        SELECT pi.id, pi.menu_id, pi.quantidade, pi.observacao, pi.status, COALESCE(pi.preco, m.preco) as preco
-        FROM pedido_itens pi
-        LEFT JOIN menu m ON pi.menu_id = m.id
-        WHERE (pi.pedido_id = ? OR CAST(pi.pedido_id AS TEXT) = ?)
-        ORDER BY pi.id ASC
-      `, [pedidoId, String(pedidoId)])).rows || [];
+      let itensRes;
+      try {
+        itensRes = await customQuery(`
+          SELECT pi.id, pi.menu_id, pi.quantidade, pi.observacao, pi.status, pi.created_at, COALESCE(pi.preco, m.preco) as preco
+          FROM pedido_itens pi
+          LEFT JOIN menu m ON pi.menu_id = m.id
+          WHERE (pi.pedido_id = ? OR CAST(pi.pedido_id AS TEXT) = ?)
+          ORDER BY pi.id ASC
+        `, [pedidoId, String(pedidoId)]);
+      } catch (errCreatedCol) {
+        itensRes = await customQuery(`
+          SELECT pi.id, pi.menu_id, pi.quantidade, pi.observacao, pi.status, COALESCE(pi.preco, m.preco) as preco
+          FROM pedido_itens pi
+          LEFT JOIN menu m ON pi.menu_id = m.id
+          WHERE (pi.pedido_id = ? OR CAST(pi.pedido_id AS TEXT) = ?)
+          ORDER BY pi.id ASC
+        `, [pedidoId, String(pedidoId)]);
+      }
+      const itens = itensRes.rows || [];
 
       if (itens.length <= 1) return;
 
@@ -110,15 +126,26 @@ module.exports = (ctx) => {
         if (vistos[chave]) {
           houveMesclagem = true;
           const novaQtd = Number(vistos[chave].quantidade) + Number(item.quantidade);
-          await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?) WHERE id = ?", [
-            novaQtd,
-            parseFloat(item.preco || 0),
-            vistos[chave].id
-          ]);
+          const minCreatedAt = pickMinIsoTimestamp(vistos[chave].created_at, item.created_at);
+          try {
+            await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?), created_at = COALESCE(?, created_at) WHERE id = ?", [
+              novaQtd,
+              parseFloat(item.preco || 0),
+              minCreatedAt,
+              vistos[chave].id
+            ]);
+          } catch (errUpdCol) {
+            await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?) WHERE id = ?", [
+              novaQtd,
+              parseFloat(item.preco || 0),
+              vistos[chave].id
+            ]);
+          }
           await customQuery("DELETE FROM pedido_itens WHERE id = ?", [item.id]);
           vistos[chave].quantidade = novaQtd;
+          vistos[chave].created_at = minCreatedAt;
         } else {
-          vistos[chave] = { id: item.id, quantidade: Number(item.quantidade) };
+          vistos[chave] = { id: item.id, quantidade: Number(item.quantidade), created_at: item.created_at || null };
         }
       }
 
@@ -217,7 +244,7 @@ module.exports = (ctx) => {
       const pedidoIds = pedidos.map(p => p.id);
       const placeholders = pedidoIds.map(() => '?').join(',');
       const itensRes = await query(`
-        SELECT pi.*, m.nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.imagem
+        SELECT pi.*, m.nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
         FROM pedido_itens pi
         JOIN menu m ON pi.menu_id = m.id
         WHERE pi.pedido_id IN (${placeholders})
@@ -581,6 +608,10 @@ module.exports = (ctx) => {
       await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
       await query("DELETE FROM pedido_itens WHERE id = ?", [id]);
       const itensRestantes = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [item.pedido_id])).rows;
+      const eraPendente = !['pronto', 'entregue', 'cancelado'].includes(String(item.status || '').toLowerCase());
+      const temCozinha = eraPendente ? await checkTemItemCozinha([item.menu_id]) : false;
+      const temChurrasco = eraPendente ? await checkTemItemChurrasco([item.menu_id]) : false;
+
       if (itensRestantes.length === 0) {
         const pedido = (await query("SELECT p.mesa_id, p.mesa_numero, p.is_comanda, p.observacao, m.numero, m.tipo, m.is_comanda as mesa_is_comanda, p.garcom_id FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT) OR CAST(p.mesa_numero AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [item.pedido_id])).rows[0];
         await query("DELETE FROM pedidos WHERE id = ?", [item.pedido_id]);
@@ -605,10 +636,6 @@ module.exports = (ctx) => {
             mensagem: "Seu pedido foi cancelado e a mesa liberada. O acesso foi encerrado." 
           });
         }
-        
-        const eraPendente = !['pronto', 'entregue', 'cancelado'].includes(String(item.status || '').toLowerCase());
-        const temCozinha = eraPendente ? await checkTemItemCozinha([item.menu_id]) : false;
-        const temChurrasco = eraPendente ? await checkTemItemChurrasco([item.menu_id]) : false;
 
         const numRaw = pedido ? (pedido.numero || pedido.mesa_numero || 'BALCÃO') : 'BALCÃO';
         const isCom = ehComanda ? 1 : 0;
@@ -654,8 +681,8 @@ module.exports = (ctx) => {
         }
 
         safePusherTrigger('garconnexpress', 'novo-pedido', {
-          para_cozinha: false,
-          para_churrasco: false,
+          para_cozinha: temCozinha,
+          para_churrasco: temChurrasco,
           is_addition: false,
           is_removal: true,
           tipo_edicao: 'remocao',
@@ -688,7 +715,7 @@ module.exports = (ctx) => {
           const itensRestServ = await buscarItensPedidoParaNotificacao(item.pedido_id);
           await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensRestServ });
         }
-        else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, false, false, { itens_removidos: itensCanceladosUnico });
+        else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, temCozinha, temChurrasco, { itens_removidos: itensCanceladosUnico });
       }
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
@@ -1000,12 +1027,13 @@ module.exports = (ctx) => {
 
         // 6. INSERT dos itens do pedido
         if (itens && itens.length > 0) {
-          const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+          const itemCreatedAt = new Date().toISOString();
+          const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
           const values = [];
           for (const item of itens) {
-            values.push(txPedidoId, item.menu_id, item.quantidade, item.observacao || '', 'pendente', item.preco_unitario || 0);
+            values.push(txPedidoId, item.menu_id, item.quantidade, item.observacao || '', 'pendente', item.preco_unitario || 0, itemCreatedAt);
           }
-          await tx(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES ${placeholders}`, values);
+          await tx(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES ${placeholders}`, values);
 
           // 7. Abate de estoque (dentro da transação — atômico com o INSERT)
           for (const item of itens) {
@@ -1119,7 +1147,12 @@ module.exports = (ctx) => {
         .filter(i => i && Number(i.quantidade) > 0)
         .map(i => ({ ...i, quantidade: parseInt(i.quantidade, 10) }));
 
-      const itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+      let itensAtuais;
+      try {
+        itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco, created_at FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+      } catch (eCol) {
+        itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+      }
       const jaTinhaPendenteAntes = (itensAtuais || []).some(i => i.status === 'pendente' || i.status === 'pronto');
       const pedidoAtualRes = (await query("SELECT observacao, cobrar_taxa, status FROM pedidos WHERE id = ?", [id])).rows[0];
       const menuItems = (await query("SELECT id, nome, preco, categoria, enviar_cozinha, enviar_churrasco FROM menu")).rows;
@@ -1130,6 +1163,8 @@ module.exports = (ctx) => {
         adicionados,
         removidos,
         substituicoes,
+        substituidosNovos,
+        substituidosAntigos,
         totalAlteracoes,
         totalAlteracoesItens,
         detalhesEdicao
@@ -1162,13 +1197,17 @@ module.exports = (ctx) => {
         await abaterEstoquePorFichaTecnica(add.menu_id, add.qtd);
       }
 
+      const agora = new Date().toISOString();
+      const timestampsPreservados = mapearCreatedAtParaReinsercao(itens, itensAtuais, agora);
+
       await query("DELETE FROM pedido_itens WHERE pedido_id = ?", [id]);
       let novoSub = 0;
       if (itens && itens.length > 0) {
         const isAdminUser = req.user && (req.user.role === 'admin' || req.user.role === 'administrador');
-        const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+        const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
         const values = [];
-        for (const item of itens) {
+        for (let idx = 0; idx < itens.length; idx++) {
+          const item = itens[idx];
           const pMenu = (await query("SELECT preco FROM menu WHERE id = ?", [item.menu_id])).rows[0];
           const precoPadrao = pMenu ? (parseFloat(pMenu.preco) || 0) : 0;
           let precoFinal = precoPadrao;
@@ -1178,10 +1217,10 @@ module.exports = (ctx) => {
               precoFinal = Math.round(parsed * 100) / 100;
             }
           }
-          values.push(id, item.menu_id, item.quantidade, item.observacao || '', item.status || 'pendente', precoFinal);
+          values.push(id, item.menu_id, item.quantidade, item.observacao || '', item.status || 'pendente', precoFinal, timestampsPreservados[idx]);
           novoSub += (precoFinal * item.quantidade);
         }
-        await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES ${placeholders}`, values);
+        await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES ${placeholders}`, values);
       }
       const pedido = (await query("SELECT cobrar_taxa FROM pedidos WHERE id = ?", [id])).rows[0];
       const taxaMultiplicador = await getTaxaServicoMultiplicador();
@@ -1189,7 +1228,6 @@ module.exports = (ctx) => {
       
       const temPendente = (itens || []).some(i => i.status === 'pendente' || i.status === 'pronto');
       const novoStatusPedido = temPendente ? 'recebido' : 'servido';
-      const agora = new Date().toISOString();
 
       // Se já tinha itens pendentes antes da edição, preserva o tempo já contado (não zera o created_at)
       // Se não havia pendentes e agora há novos itens, inicia o cronômetro para os novos itens (created_at = agora)
@@ -1222,9 +1260,9 @@ module.exports = (ctx) => {
         const temSubstituicao = (substituicoes || []).length > 0 && (adicionados || []).length === 0 && (removidos || []).length === 0;
         const tipoEdicao = apenasRemocao ? 'remocao' : (temSubstituicao ? 'substituicao' : (apenasAdicao ? 'adicao' : 'misto'));
 
-        const idsAdicionados = (adicionados || []).map(a => a.menu_id);
-        const temItemCozinha = idsAdicionados.length > 0 ? await checkTemItemCozinha(idsAdicionados) : false;
-        const temItemChurrasco = idsAdicionados.length > 0 ? await checkTemItemChurrasco(idsAdicionados) : false;
+        const idsAlteradosSetor = [...adicionados, ...(substituidosNovos || []), ...(substituidosAntigos || [])].map(a => a.menu_id);
+        const temItemCozinha = idsAlteradosSetor.length > 0 ? await checkTemItemCozinha(idsAlteradosSetor) : false;
+        const temItemChurrasco = idsAlteradosSetor.length > 0 ? await checkTemItemChurrasco(idsAlteradosSetor) : false;
 
         const promisesPend = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
         if (detalhesEdicao) {
@@ -1367,9 +1405,17 @@ module.exports = (ctx) => {
           }
         }
 
+        const agoraItem = new Date().toISOString();
         const exist = await query('SELECT id, quantidade, preco FROM pedido_itens WHERE pedido_id = ? AND menu_id = ? AND observacao = ? AND status = ? AND ABS(COALESCE(preco, ?) - ?) < 0.01', [id, item.menu_id, item.observacao || '', 'pendente', precoFinal, precoFinal]);
-        if (exist.rows.length > 0) await query('UPDATE pedido_itens SET quantidade = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, exist.rows[0].id]);
-        else await query('INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES (?, ?, ?, ?, ?, ?)', [id, item.menu_id, item.quantidade, item.observacao || '', 'pendente', precoFinal]);
+        if (exist.rows.length > 0) {
+          try {
+            await query('UPDATE pedido_itens SET quantidade = ?, created_at = COALESCE(created_at, ?) WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, agoraItem, exist.rows[0].id]);
+          } catch (eUpd) {
+            await query('UPDATE pedido_itens SET quantidade = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, exist.rows[0].id]);
+          }
+        } else {
+          await query('INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [id, item.menu_id, item.quantidade, item.observacao || '', 'pendente', precoFinal, agoraItem]);
+        }
         await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade);
       }
       const tItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id])).rows;

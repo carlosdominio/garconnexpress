@@ -303,12 +303,12 @@ module.exports = (ctx) => {
       }
 
       if (itens.length > 0) {
-        const placeholders = itens.map(() => '(?, ?, ?, ?, ?)').join(', ');
+        const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
         const values = [];
         for (const item of itens) {
-          values.push(pedidoRascunhoId, item.menu_id, item.quantidade, '', 'rascunho');
+          values.push(pedidoRascunhoId, item.menu_id, item.quantidade, '', 'rascunho', agora);
         }
-        await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status) VALUES ${placeholders}`, values);
+        await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, created_at) VALUES ${placeholders}`, values);
       }
 
       const itensFormatados = itens.map(i => `${i.quantidade}x ${i.nome}`).join('\n');

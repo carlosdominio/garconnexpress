@@ -1,4 +1,9 @@
 const express = require('express');
+const {
+  carregarConfigSetores,
+  normalizarDataIsoUtc,
+  resumirSetoresItens
+} = require('../utils/setores');
 
 module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, checkAndNotifyDelayedOrders, isAdmin, isAuthenticated) => {
   const router = express.Router();
@@ -379,18 +384,32 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         `); 
       } 
 
+      const criarSetoresVazios = () => ({
+        cozinha: { pendentes: 0, prontos: 0, created_at: null },
+        churrasco: { pendentes: 0, prontos: 0, created_at: null },
+        bar: { pendentes: 0, prontos: 0, created_at: null }
+      });
+
       const mesasRows = (mesasResult.rows || []).map(m => {
         const numTrim = String(m.numero || '').trim();
         if (/^\d+$/.test(numTrim) && m.tipo !== 'comanda' && m.tipo !== 'balcao' && !numTrim.toLowerCase().startsWith('comanda')) {
           m.is_comanda = 0;
           if (!m.tipo || m.tipo === '') m.tipo = 'mesa';
         }
+        if (m.pedido_created_at) {
+          m.pedido_created_at = normalizarDataIsoUtc(m.pedido_created_at) || m.pedido_created_at;
+        }
+        if (m.fechamento_solicitado_em) {
+          m.fechamento_solicitado_em = normalizarDataIsoUtc(m.fechamento_solicitado_em) || m.fechamento_solicitado_em;
+        }
         m.tem_itens_churrasco = 0;
         m.tem_itens_cozinha = 0;
+        m.tem_itens_bar = 0;
+        m.setores = criarSetoresVazios();
         return m;
       });
 
-      // Enriquecimento seguro de setores (churrasco / cozinha) sem alterar a query principal
+      // Enriquecimento seguro por setor (churrasco / cozinha / bar) seguindo regras oficiais do Admin
       try {
         const activePedidoIds = [...new Set(
           mesasRows
@@ -400,48 +419,38 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
 
         if (activePedidoIds.length > 0) {
           const placeholders = activePedidoIds.map(() => '?').join(',');
-          const itensRes = await query(`
-            SELECT pi.pedido_id, pi.status, m.categoria, m.enviar_cozinha, m.enviar_churrasco 
-            FROM pedido_itens pi 
-            JOIN menu m ON pi.menu_id = m.id 
-            WHERE pi.pedido_id IN (${placeholders}) AND pi.status = 'pendente'
-          `, activePedidoIds);
+          const [configSetores, itensRes] = await Promise.all([
+            carregarConfigSetores(query),
+            query(`
+              SELECT pi.pedido_id, pi.status, pi.created_at, m.categoria, m.enviar_cozinha, m.enviar_churrasco
+              FROM pedido_itens pi
+              JOIN menu m ON pi.menu_id = m.id
+              WHERE pi.pedido_id IN (${placeholders}) AND LOWER(COALESCE(pi.status, 'pendente')) IN ('pendente', 'pronto')
+            `, activePedidoIds).catch(() => query(`
+              SELECT pi.pedido_id, pi.status, m.categoria, m.enviar_cozinha, m.enviar_churrasco
+              FROM pedido_itens pi
+              JOIN menu m ON pi.menu_id = m.id
+              WHERE pi.pedido_id IN (${placeholders}) AND LOWER(COALESCE(pi.status, 'pendente')) IN ('pendente', 'pronto')
+            `, activePedidoIds))
+          ]);
 
-          const itensRows = itensRes.rows || [];
-          const pedidosChurrascoSet = new Set();
-          const pedidosCozinhaSet = new Set();
-
-          for (const item of itensRows) {
-            const cat = String(item.categoria || '').trim().toUpperCase();
-            const isChurrasco = (
-              item.enviar_churrasco === 1 || item.enviar_churrasco === true || 
-              item.enviar_churrasco === '1' || item.enviar_churrasco === 'true' ||
-              cat.includes('CHURRASCO') || cat.includes('ESPET') || cat.includes('CARNE') || cat.includes('GRELH')
-            );
-            if (isChurrasco) {
-              pedidosChurrascoSet.add(item.pedido_id);
-            } else {
-              const isBebida = (
-                cat.includes('BEBIDA') || cat.includes('CERVEJA') || cat.includes('REFRIGERANTE') || 
-                cat.includes('SUCO') || cat.includes('DRINK') || cat.includes('AGUA') || cat.includes('ÁGUA') || cat.includes('DOSE')
-              );
-              const isCozinha = (
-                item.enviar_cozinha === 1 || item.enviar_cozinha === true || item.enviar_cozinha === '1' || item.enviar_cozinha === 'true' ||
-                (!isBebida && item.enviar_cozinha !== 0 && item.enviar_cozinha !== false && item.enviar_cozinha !== '0' && item.enviar_cozinha !== 'false')
-              );
-              if (isCozinha) {
-                pedidosCozinhaSet.add(item.pedido_id);
-              }
-            }
+          const itensPorPedido = new Map();
+          for (const item of (itensRes.rows || [])) {
+            const key = String(item.pedido_id);
+            if (!itensPorPedido.has(key)) itensPorPedido.set(key, []);
+            itensPorPedido.get(key).push(item);
           }
 
           for (const m of mesasRows) {
-            if (m.pedido_id && pedidosChurrascoSet.has(m.pedido_id)) {
-              m.tem_itens_churrasco = 1;
-            }
-            if (m.pedido_id && pedidosCozinhaSet.has(m.pedido_id)) {
-              m.tem_itens_cozinha = 1;
-            }
+            if (!m.pedido_id) continue;
+            const itensPedido = itensPorPedido.get(String(m.pedido_id));
+            if (!itensPedido || itensPedido.length === 0) continue;
+
+            const resumo = resumirSetoresItens(itensPedido, configSetores, m.pedido_created_at);
+            m.tem_itens_churrasco = resumo.tem_itens_churrasco;
+            m.tem_itens_cozinha = resumo.tem_itens_cozinha;
+            m.tem_itens_bar = resumo.tem_itens_bar;
+            m.setores = resumo.setores;
           }
         }
       } catch (errEnrich) {

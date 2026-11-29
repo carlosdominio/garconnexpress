@@ -531,8 +531,8 @@ function isItemParaCozinha(item) {
     if (envCozinha === 0 || envCozinha === false || envCozinha === '0' || envCozinha === 'false') return false;
     if (envCozinha === 1 || envCozinha === true || envCozinha === '1' || envCozinha === 'true') return true;
 
-    // 2. Regra por Categoria: Se for NULL/Indefinido, verifica se a categoria está na lista da cozinha.
-    if (configCozinhaCategorias.length > 0) {
+    // 2. Regra por Categoria: Se for NULL/Indefinido e a config foi carregada do servidor, usa estritamente a lista do Admin.
+    if (configCozinhaLoaded) {
         return configCozinhaCategorias.includes(cat);
     }
 
@@ -2329,10 +2329,110 @@ function calcularMinutos(dataIso) {
   }
 }
 
+const CONFIG_SETORES_PRAZOS = {
+  cozinha: { icone: '🍳', label: 'Cozinha', limite: 20 },
+  churrasco: { icone: '🍢', label: 'Churrasco', limite: 25 },
+  bar: { icone: '⚡', label: 'Bar/Bebidas', limite: 10 }
+};
+
+function obterCronometrosSetoresMesa(mesa) {
+  if (!mesa || mesa.solicitou_fechamento || mesa.status === 'fechando') return [];
+  if (mesa.pedido_status === 'servido') return [];
+
+  const resultado = [];
+  const setoresObj = (mesa.setores && typeof mesa.setores === 'object') ? mesa.setores : null;
+  const ordem = ['cozinha', 'churrasco', 'bar'];
+
+  if (setoresObj) {
+    for (const chave of ordem) {
+      const cfg = CONFIG_SETORES_PRAZOS[chave];
+      const info = setoresObj[chave];
+      if (!info) continue;
+      const pendentes = Number(info.pendentes) || 0;
+      const prontos = Number(info.prontos) || 0;
+      if (pendentes > 0) {
+        const refTs = info.created_at || mesa.pedido_created_at;
+        const minutos = refTs ? calcularMinutos(refTs) : 0;
+        resultado.push({
+          setor: chave,
+          icone: cfg.icone,
+          label: cfg.label,
+          limite: cfg.limite,
+          estado: 'pendente',
+          minutos,
+          atrasado: minutos >= cfg.limite
+        });
+      } else if (prontos > 0 && chave !== 'bar') {
+        resultado.push({
+          setor: chave,
+          icone: cfg.icone,
+          label: cfg.label,
+          limite: cfg.limite,
+          estado: 'pronto',
+          minutos: 0,
+          atrasado: false
+        });
+      }
+    }
+  }
+
+  // Fallback retrocompatível caso o payload ainda não traga `setores`
+  if (resultado.length === 0) {
+    const refTs = mesa.pedido_created_at;
+    const temAlgumaFlag = !!(mesa.tem_itens_cozinha || mesa.tem_itens_churrasco || mesa.tem_itens_bar);
+    if (!refTs && !temAlgumaFlag) return [];
+
+    const adicionarFallback = (chave, estado) => {
+      const cfg = CONFIG_SETORES_PRAZOS[chave];
+      const minutos = refTs ? calcularMinutos(refTs) : 0;
+      resultado.push({
+        setor: chave,
+        icone: cfg.icone,
+        label: cfg.label,
+        limite: cfg.limite,
+        estado,
+        minutos,
+        atrasado: estado === 'pendente' && minutos >= cfg.limite
+      });
+    };
+
+    if (mesa.tem_itens_cozinha) adicionarFallback('cozinha', 'pendente');
+    if (mesa.tem_itens_churrasco) adicionarFallback('churrasco', 'pendente');
+    if (mesa.tem_itens_bar) adicionarFallback('bar', 'pendente');
+
+    if (resultado.length === 0 && (mesa.pedido_status === 'pronto' || mesa.tem_itens_prontos)) {
+      if (refTs) {
+        resultado.push({
+          setor: 'pronto',
+          icone: '🔥',
+          label: 'Pronto',
+          limite: 20,
+          estado: 'pronto',
+          minutos: 0,
+          atrasado: false
+        });
+      }
+    } else if (resultado.length === 0 && refTs) {
+      adicionarFallback('bar', 'pendente');
+    }
+  }
+
+  return resultado;
+}
+
+function mesaTemAtrasoPreparo(mesa) {
+  return obterCronometrosSetoresMesa(mesa).some(s => s.estado === 'pendente' && s.atrasado);
+}
+
 function obterInfoAtrasoMesa(mesa) {
   if (!mesa) return { limite: 10, setor: 'balcao', icone: '⚡', label: 'Bar/Bebidas' };
   if (mesa.solicitou_fechamento || mesa.status === 'fechando') {
     return { limite: 5, setor: 'fechamento', icone: '🛎️', label: 'Fechamento' };
+  }
+  const pendentes = obterCronometrosSetoresMesa(mesa).filter(s => s.estado === 'pendente');
+  const atrasado = pendentes.find(s => s.atrasado);
+  if (atrasado) {
+    return { limite: atrasado.limite, setor: atrasado.setor, icone: atrasado.icone, label: atrasado.label };
   }
   if (mesa.tem_itens_churrasco) {
     return { limite: 25, setor: 'churrasco', icone: '🍢', label: 'Churrasco' };
@@ -2584,11 +2684,9 @@ function exibirMesas() {
       if (m.tem_rascunho) return 1;
       // 2. Pronto para entrega (comida/bebida pronta na cozinha ou churrasco)
       if (m.pedido_status === 'pronto' || m.tem_itens_prontos) return 2;
-      // 3. Aguardando entrega em atraso (conforme limite setorial: 25m churrasco, 20m cozinha, 10m bar)
-      if (m.pedido_created_at && m.pedido_status !== 'servido') {
-        const mins = calcularMinutos(m.pedido_created_at);
-        const info = obterInfoAtrasoMesa(m);
-        if (mins >= info.limite) return 3;
+      // 3. Aguardando entrega em atraso (conforme limite setorial independente: 20m cozinha, 25m churrasco, 10m bar)
+      if ((m.pedido_created_at || m.tem_itens_pendentes) && m.pedido_status !== 'servido') {
+        if (mesaTemAtrasoPreparo(m)) return 3;
         // 4. Aguardando entrega normal (< limite)
         return 4;
       }
@@ -2623,13 +2721,9 @@ function exibirMesas() {
   // --- ATUALIZAÇÃO: BLINK DE CATEGORIAS EM ATRASO ---
   let temAtrasoOcupadas = false;
   for (const m of ocupadasAtivas) {
-    if (m.pedido_created_at && m.pedido_status !== 'servido' && m.pedido_status !== 'pronto') {
-      const minutos = calcularMinutos(m.pedido_created_at);
-      const infoAtraso = obterInfoAtrasoMesa(m);
-      if (minutos >= infoAtraso.limite) {
-        temAtrasoOcupadas = true;
-        break;
-      }
+    if (m.pedido_status !== 'servido' && m.pedido_status !== 'pronto' && mesaTemAtrasoPreparo(m)) {
+      temAtrasoOcupadas = true;
+      break;
     }
   }
 
@@ -2716,10 +2810,14 @@ function exibirMesas() {
   // OTIMIZAÇÃO: Evita re-renderizações do DOM (layout thrashing) se nada mudou estruturalmente nem os minutos decorridos
   const estadoAtualKey = JSON.stringify(mesasExibidas.map(m => {
     let minutos = 0;
+    let setoresKey = '';
     if (m.solicitou_fechamento || m.status === 'fechando') {
       if (m.fechamento_solicitado_em) minutos = calcularMinutos(m.fechamento_solicitado_em);
-    } else if (m.pedido_created_at && m.pedido_status !== 'servido') {
-      minutos = calcularMinutos(m.pedido_created_at);
+    } else if (m.pedido_status !== 'servido') {
+      if (m.pedido_created_at) minutos = calcularMinutos(m.pedido_created_at);
+      setoresKey = obterCronometrosSetoresMesa(m)
+        .map(s => `${s.setor}:${s.estado}:${s.minutos}:${s.atrasado ? 1 : 0}`)
+        .join('|');
     }
     return {
       id: m.id,
@@ -2736,6 +2834,8 @@ function exibirMesas() {
       tem_itens_pendentes: m.tem_itens_pendentes,
       tem_itens_churrasco: m.tem_itens_churrasco,
       tem_itens_cozinha: m.tem_itens_cozinha,
+      tem_itens_bar: m.tem_itens_bar,
+      setores_key: setoresKey,
       is_funcionario: m.is_funcionario,
       funcionario_nome: m.funcionario_nome,
       minutos: minutos
@@ -2841,18 +2941,31 @@ function exibirMesas() {
           cronometroHtml = `<div class="cronometro" style="background:#e74c3c; color:white;">⏱️ ${minutosEspera} min <span style="opacity:0.85; font-size:0.75rem; margin-left:3px;" title="Fechamento">🛎️ 5m</span></div>`;
           if (minutosEspera >= 5) classeAlerta = 'alerta-atraso-liberar';
         }
-      } else if (mesa.pedido_created_at && mesa.pedido_status !== 'servido') {
-        const minutos = calcularMinutos(mesa.pedido_created_at);
-        const infoAtraso = obterInfoAtrasoMesa(mesa);
+      } else if ((mesa.pedido_created_at || mesa.tem_itens_pendentes || mesa.tem_itens_prontos) && mesa.pedido_status !== 'servido') {
         const isMesaFuncCheck = !!mesa.is_funcionario || (mesa.tipo === 'funcionario') || /^(func|staff|f-)/i.test(mesa.numero || '');
-        if (!isMesaFuncCheck) {
-          cronometroHtml = `<div class="cronometro">⏱️ ${minutos} min <span style="opacity:0.85; font-size:0.75rem; margin-left:3px;" title="${infoAtraso.label}">${infoAtraso.icone} ${infoAtraso.limite}m</span></div>`;
+        const cronoSetores = obterCronometrosSetoresMesa(mesa);
+        const temSetorPendente = cronoSetores.some(s => s.estado === 'pendente');
+        const temAtrasoSetorial = !isMesaFuncCheck && cronoSetores.some(s => s.estado === 'pendente' && s.atrasado);
+
+        if (!isMesaFuncCheck && cronoSetores.length > 0) {
+          if (cronoSetores.length === 1 && cronoSetores[0].estado === 'pendente') {
+            const s0 = cronoSetores[0];
+            cronometroHtml = `<div class="cronometro ${s0.atrasado ? 'cronometro-atrasado' : ''}">⏱️ ${s0.minutos} min <span style="opacity:0.85; font-size:0.75rem; margin-left:3px;" title="${s0.label}">${s0.icone} ${s0.limite}m</span></div>`;
+          } else {
+            const chipsHtml = cronoSetores.map(s => {
+              if (s.estado === 'pronto') {
+                return `<span class="cronometro-chip pronto" title="${s.label}: Pronto para entrega">${s.icone} Pronto</span>`;
+              }
+              return `<span class="cronometro-chip ${s.atrasado ? 'atrasado' : ''}" title="${s.label}: ${s.minutos} min (limite ${s.limite}m)">${s.icone} ${s.minutos}/${s.limite}m</span>`;
+            }).join('');
+            cronometroHtml = `<div class="cronometros-setores">${chipsHtml}</div>`;
+          }
         }
         if (mesa.pedido_status !== 'pronto' && !mesa.tem_itens_prontos) {
           statusTexto = '⏳ AGUARDANDO ENTREGA';
-          if (!isMesaFuncCheck && minutos >= infoAtraso.limite && mesa.status !== 'fechando' && !mesa.solicitou_fechamento) {
+          if (temAtrasoSetorial && mesa.status !== 'fechando' && !mesa.solicitou_fechamento) {
             classeAlerta = 'alerta-atraso-ocupada';
-          } else {
+          } else if (temSetorPendente) {
             classeAlerta = 'pendente-entrega';
           }
         }
@@ -3524,10 +3637,19 @@ function renderizarItensMesaGarcom() {
   
   const renderLinhaItem = (item) => {
     const isPronto = item.status === 'pronto';
-    const emPreparo = item.status === 'pendente' && isItemParaCozinha(item);
+    const isChurrasco = isItemParaChurrasco(item);
+    const isCozinha = isItemParaCozinha(item);
+    const emPreparo = item.status === 'pendente' && (isCozinha || isChurrasco);
     
     let bgColor = '#ffffff';
     let statusLabel = '';
+    const setorTagHtml = item.status !== 'entregue'
+      ? (isChurrasco
+          ? '<span style="background:#fff3e0; color:#d35400; border:1px solid #fed7aa; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700; white-space:nowrap; display:inline-block; vertical-align:middle;">🍢 Churrasco</span>'
+          : (isCozinha
+              ? '<span style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700; white-space:nowrap; display:inline-block; vertical-align:middle;">🍳 Cozinha</span>'
+              : '<span style="background:#f1f5f9; color:#475569; border:1px solid #cbd5e1; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700; white-space:nowrap; display:inline-block; vertical-align:middle;">⚡ Bar</span>'))
+      : '';
     
     if (item.status === 'entregue') {
       bgColor = '#f8f9fa';
@@ -3554,6 +3676,7 @@ function renderizarItensMesaGarcom() {
               <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                 <span style="font-weight: 700; color: #1e293b; font-size: 0.95rem; line-height: 1.2;">${item.nome}</span>
                 ${statusLabel}
+                ${setorTagHtml}
               </div>
               ${item.observacao ? `<small style="color:#ea580c; display:block; margin-top:2px; font-weight: 600;">Obs: ${item.observacao}</small>` : ''}
             </div>
@@ -4176,24 +4299,28 @@ async function finalizarEDesocupar() {
     const itens = await resItens.json();
     showLoading(false);
     
-    // Separa itens por tipo de pendência
-    const emPreparo = itens.filter(i => i.status === 'pendente' && isItemParaCozinha(i));
-    const prontosParaEntrega = itens.filter(i => (i.status === 'pendente' && !i.enviar_cozinha) || i.status === 'pronto');
+    // Separa itens por tipo de pendência (Cozinha e Churrasqueiro)
+    const emPreparo = itens.filter(i => i.status === 'pendente' && (isItemParaCozinha(i) || isItemParaChurrasco(i)));
+    const prontosParaEntrega = itens.filter(i => (i.status === 'pendente' && !isItemParaCozinha(i) && !isItemParaChurrasco(i)) || i.status === 'pronto');
     const temPendentesGeral = emPreparo.length > 0 || prontosParaEntrega.length > 0;
 
     if (emPreparo.length > 0) {
-      // MODAL ESPECÍFICO PARA COZINHA (SOLICITADO PELO USUÁRIO)
+      const temCoz = emPreparo.some(i => isItemParaCozinha(i));
+      const temChur = emPreparo.some(i => isItemParaChurrasco(i));
+      const iconeAlerta = (temCoz && temChur) ? '🍳🍢' : (temChur ? '🍢' : '🍳');
+      const localAlerta = (temCoz && temChur) ? 'NA COZINHA / CHURRASQUEIRO' : (temChur ? 'NO CHURRASQUEIRO' : 'NA COZINHA');
+      const tituloAlerta = (temCoz && temChur) ? 'Atenção: Cozinha / Churrasqueiro Ativo' : (temChur ? 'Atenção: Churrasqueiro Ativo' : 'Atenção: Cozinha Ativa');
       const msgHtml = `
         <div style="text-align: center;">
-          <div style="font-size: 3rem; margin-bottom: 1rem;">🍳</div>
-          <p style="font-weight: bold; color: #e74c3c; font-size: 1.1rem; margin-bottom: 10px;">PEDIDO EM PREPARO NA COZINHA!</p>
-          <p style="color: #2c3e50; margin-bottom: 15px;">Existem <strong>${emPreparo.length} itens</strong> sendo preparados agora. Você não pode fechar a conta enquanto a cozinha não finalizar!</p>
+          <div style="font-size: 3rem; margin-bottom: 1rem;">${iconeAlerta}</div>
+          <p style="font-weight: bold; color: #e74c3c; font-size: 1.1rem; margin-bottom: 10px;">PEDIDO EM PREPARO ${localAlerta}!</p>
+          <p style="color: #2c3e50; margin-bottom: 15px;">Existem <strong>${emPreparo.length} itens</strong> sendo preparados agora. Você não pode fechar a conta enquanto o preparo não finalizar!</p>
           <div style="background: #fff5f5; padding: 10px; border-radius: 8px; border: 1px solid #feb2b2; text-align: left; font-size: 0.9rem;">
-            ${emPreparo.map(i => `• ${i.quantidade}x ${i.nome}`).join('<br>')}
+            ${emPreparo.map(i => `• ${isItemParaChurrasco(i) ? '🍢' : '🍳'} ${i.quantidade}x ${i.nome}`).join('<br>')}
           </div>
         </div>
       `;
-      return await mostrarAlerta(msgHtml, "Atenção: Cozinha Ativa", "⚠️");
+      return await mostrarAlerta(msgHtml, tituloAlerta, "⚠️");
     }
 
     if (prontosParaEntrega.length > 0) {
@@ -4535,6 +4662,9 @@ async function exibirMenu(categoria, queryTexto = '') {
           itemAtual.nome = menuItem.nome;
           itemAtual.preco = menuItem.preco;
           itemAtual.imagem = menuItem.imagem || '';
+          itemAtual.categoria = menuItem.categoria || '';
+          itemAtual.enviar_cozinha = menuItem.enviar_cozinha;
+          itemAtual.enviar_churrasco = menuItem.enviar_churrasco;
         }
         itemIdSendoSubstituido = null;
         
@@ -4603,10 +4733,10 @@ function exibirResumoPedido() {
     setTimeout(() => badge.style.transform = 'scale(1)', 200);
   }
 
-  // Verifica se há pelo menos um item que vai para a cozinha
+  // Verifica se há pelo menos um item que vai para a cozinha ou churrasqueiro
   const temItemCozinha = pedidoAtual.some(itemNoPedido => {
     const itemInfo = menu.find(m => m.id === itemNoPedido.menu_id);
-    return itemInfo && (itemInfo.enviar_cozinha === 1 || itemInfo.enviar_cozinha === true);
+    return itemInfo && (isItemParaCozinha(itemInfo) || isItemParaChurrasco(itemInfo));
   });
 
   container.innerHTML = pedidoAtual.map((item, index) => `
@@ -4651,7 +4781,7 @@ function exibirResumoPedido() {
       const totalEl = document.getElementById('total-pedido');
       const obsHtml = `
         <div id="container-obs-geral" style="margin-top:15px; background:#fdf9f3; padding:12px; border-radius:10px; border:1px solid #f3e5ab;">
-          <label style="display:block; font-size:0.9rem; font-weight:bold; color:#d35400; margin-bottom:6px;">📝 Observação p/ Cozinha (Geral):</label>
+          <label style="display:block; font-size:0.9rem; font-weight:bold; color:#d35400; margin-bottom:6px;">📝 Observação p/ Cozinha/Churrasco (Geral):</label>
           <textarea id="obs-geral-pedido" 
                     placeholder="Ex: Capricha no tempero, cliente com pressa..." 
                     style="width:100%; border:1px solid #f3e5ab; border-radius:8px; padding:10px; font-size:0.95rem; font-family:inherit; min-height:60px; resize:none;"

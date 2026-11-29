@@ -23,6 +23,13 @@ const cookieParser = require('cookie-parser');
 const ioClient = require('socket.io-client');
 const webpush = require('web-push');
 const admin = require('firebase-admin');
+const {
+  carregarConfigSetores,
+  isItemParaCozinha: isItemParaCozinhaComConfig,
+  isItemParaChurrasco: isItemParaChurrascoComConfig,
+  pickMinIsoTimestamp,
+  mapearCreatedAtParaReinsercao
+} = require('./utils/setores');
 
 // Configuração de ambiente
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -1143,27 +1150,22 @@ async function safePusherTrigger(channel, event, data) {
           }
         }
 
+        // Carrega regras de setores configuradas no Admin para montar o resumo do push com precisão
+        let configSetoresPush = {};
+        try {
+          configSetoresPush = await carregarConfigSetores(query);
+        } catch (errCfgPush) {
+          configSetoresPush = {};
+        }
+
         // Formata o resumo de itens filtrando estritamente pelo setor de preparo
         const formatarResumoItens = (itens, setor = 'todos', maxItens = 3) => {
           if (!Array.isArray(itens) || itens.length === 0) return '';
           let filtrados = itens;
           if (setor === 'cozinha') {
-            const catsBebidas = ['BEBIDAS', 'BEBIDA', 'CERVEJAS', 'CERVEJA', 'REFRIGERANTES', 'REFRIGERANTE', 'SUCOS', 'SUCO', 'DRINKS', 'DRINK', 'AGUA', 'ÁGUA', 'DOSES', 'DOSE', 'SOBREMESAS', 'SOBREMESA'];
-            filtrados = itens.filter(i => {
-              const cat = (i.categoria || '').toUpperCase().trim();
-              if (catsBebidas.includes(cat)) return false;
-              if (i.enviar_cozinha === 0 || i.enviar_cozinha === false || i.enviar_cozinha === '0') return false;
-              if (i.enviar_churrasco === 1 || i.enviar_churrasco === true || i.enviar_churrasco === '1') return false;
-              if (cat.includes('CHURRAS') || cat.includes('ESPET') || cat.includes('CARNE') || cat.includes('GRELH')) return false;
-              return true;
-            });
+            filtrados = itens.filter(i => isItemParaCozinhaComConfig(i, configSetoresPush));
           } else if (setor === 'churrasqueiro') {
-            filtrados = itens.filter(i => {
-              if (i.enviar_churrasco === 1 || i.enviar_churrasco === true || i.enviar_churrasco === '1') return true;
-              const cat = (i.categoria || '').toUpperCase().trim();
-              if (cat.includes('CHURRAS') || cat.includes('ESPET') || cat.includes('CARNE') || cat.includes('GRELH')) return true;
-              return false;
-            });
+            filtrados = itens.filter(i => isItemParaChurrascoComConfig(i, configSetoresPush));
           }
           if (filtrados.length === 0) return '';
           const primeiros = filtrados.slice(0, maxItens).map(i => `${i.qtd || i.quantidade || 1}x ${i.nome || i.titulo || 'Item'}`);
@@ -2468,13 +2470,25 @@ async function getTaxaServicoMultiplicador() {
 async function consolidarItensPedido(pedidoId, customQuery = query) {
   if (!pedidoId) return;
   try {
-    const itens = (await customQuery(`
-      SELECT pi.id, pi.menu_id, pi.quantidade, pi.observacao, pi.status, COALESCE(pi.preco, m.preco) as preco
-      FROM pedido_itens pi
-      LEFT JOIN menu m ON pi.menu_id = m.id
-      WHERE (pi.pedido_id = ? OR CAST(pi.pedido_id AS TEXT) = ?)
-      ORDER BY pi.id ASC
-    `, [pedidoId, String(pedidoId)])).rows || [];
+    let itensRes;
+    try {
+      itensRes = await customQuery(`
+        SELECT pi.id, pi.menu_id, pi.quantidade, pi.observacao, pi.status, pi.created_at, COALESCE(pi.preco, m.preco) as preco
+        FROM pedido_itens pi
+        LEFT JOIN menu m ON pi.menu_id = m.id
+        WHERE (pi.pedido_id = ? OR CAST(pi.pedido_id AS TEXT) = ?)
+        ORDER BY pi.id ASC
+      `, [pedidoId, String(pedidoId)]);
+    } catch (errCreatedCol) {
+      itensRes = await customQuery(`
+        SELECT pi.id, pi.menu_id, pi.quantidade, pi.observacao, pi.status, COALESCE(pi.preco, m.preco) as preco
+        FROM pedido_itens pi
+        LEFT JOIN menu m ON pi.menu_id = m.id
+        WHERE (pi.pedido_id = ? OR CAST(pi.pedido_id AS TEXT) = ?)
+        ORDER BY pi.id ASC
+      `, [pedidoId, String(pedidoId)]);
+    }
+    const itens = itensRes.rows || [];
 
     if (itens.length <= 1) return;
 
@@ -2492,15 +2506,26 @@ async function consolidarItensPedido(pedidoId, customQuery = query) {
       if (vistos[chave]) {
         houveMesclagem = true;
         const novaQtd = Number(vistos[chave].quantidade) + Number(item.quantidade);
-        await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?) WHERE id = ?", [
-          novaQtd,
-          parseFloat(item.preco || 0),
-          vistos[chave].id
-        ]);
+        const minCreatedAt = pickMinIsoTimestamp(vistos[chave].created_at, item.created_at);
+        try {
+          await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?), created_at = COALESCE(?, created_at) WHERE id = ?", [
+            novaQtd,
+            parseFloat(item.preco || 0),
+            minCreatedAt,
+            vistos[chave].id
+          ]);
+        } catch (errUpdCol) {
+          await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?) WHERE id = ?", [
+            novaQtd,
+            parseFloat(item.preco || 0),
+            vistos[chave].id
+          ]);
+        }
         await customQuery("DELETE FROM pedido_itens WHERE id = ?", [item.id]);
         vistos[chave].quantidade = novaQtd;
+        vistos[chave].created_at = minCreatedAt;
       } else {
-        vistos[chave] = { id: item.id, quantidade: Number(item.quantidade) };
+        vistos[chave] = { id: item.id, quantidade: Number(item.quantidade), created_at: item.created_at || null };
       }
     }
 
@@ -2938,6 +2963,8 @@ function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPed
   }
 
   const substituicoes = [];
+  const substituidosNovos = [];
+  const substituidosAntigos = [];
   const alteracoes = [];
   for (let i = removidos.length - 1; i >= 0; i--) {
     const rem = removidos[i];
@@ -2945,6 +2972,8 @@ function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPed
     if (addIdx !== -1) {
       const add = adicionados[addIdx];
       substituicoes.push(`🔄 Item '${rem.nome}' substituído por '${add.nome}' com sucesso!`);
+      substituidosNovos.push(add);
+      substituidosAntigos.push(rem);
       removidos.splice(i, 1);
       adicionados.splice(addIdx, 1);
     }
@@ -2953,6 +2982,8 @@ function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPed
     const rem = removidos[0];
     const add = adicionados[0];
     substituicoes.push(`🔄 ${rem.qtd}x '${rem.nome}' substituído por ${add.qtd}x '${add.nome}' com sucesso!`);
+    substituidosNovos.push(add);
+    substituidosAntigos.push(rem);
     removidos.splice(0, 1);
     adicionados.splice(0, 1);
   }
@@ -2971,7 +3002,7 @@ function calcularDetalhesEdicaoPedido({ itensAtuais, novosItens, menuMap, obsPed
   const totalAlteracoes = [...totalAlteracoesItens, ...ajustesDetalhados];
   const detalhesEdicao = totalAlteracoes.length > 0 ? totalAlteracoes.join(', ') : null;
 
-  return { adicionados, removidos, substituicoes, alteracoes, ajustesDetalhados, totalAlteracoes, totalAlteracoesItens, detalhesEdicao };
+  return { adicionados, removidos, substituicoes, substituidosNovos, substituidosAntigos, alteracoes, ajustesDetalhados, totalAlteracoes, totalAlteracoesItens, detalhesEdicao };
 }
 
 /**
@@ -3277,7 +3308,7 @@ async function initDb() {
     `CREATE TABLE IF NOT EXISTS mesas (id SERIAL PRIMARY KEY, numero TEXT NOT NULL, status TEXT DEFAULT 'livre', garcom_id TEXT, is_comanda INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
     `CREATE TABLE IF NOT EXISTS menu (id SERIAL PRIMARY KEY, nome TEXT NOT NULL, categoria TEXT NOT NULL, preco REAL NOT NULL, preco_original REAL, descricao TEXT, imagem TEXT, estoque INTEGER DEFAULT -1, validade DATE, enviar_cozinha BOOLEAN DEFAULT TRUE, enviar_churrasco BOOLEAN DEFAULT NULL, visivel BOOLEAN DEFAULT TRUE, visivel_delivery BOOLEAN DEFAULT TRUE, em_promocao BOOLEAN DEFAULT FALSE)`,
     `CREATE TABLE IF NOT EXISTS pedidos (id SERIAL PRIMARY KEY, mesa_id INTEGER, garcom_id TEXT, status TEXT DEFAULT 'recebido', total REAL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, forma_pagamento TEXT, desconto REAL DEFAULT 0, acrescimo REAL DEFAULT 0, valor_recebido REAL DEFAULT 0, troco REAL DEFAULT 0, cobrar_taxa BOOLEAN DEFAULT TRUE, num_pessoas INTEGER DEFAULT 1, valor_por_pessoa REAL, observacao TEXT, pago_parcial REAL DEFAULT 0, transferencia_origem TEXT)`,
-    `CREATE TABLE IF NOT EXISTS pedido_itens (id SERIAL PRIMARY KEY, pedido_id INTEGER, menu_id INTEGER, quantidade INTEGER, observacao TEXT, status TEXT DEFAULT 'pendente')`,
+    `CREATE TABLE IF NOT EXISTS pedido_itens (id SERIAL PRIMARY KEY, pedido_id INTEGER, menu_id INTEGER, quantidade INTEGER, observacao TEXT, status TEXT DEFAULT 'pendente', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
     `CREATE TABLE IF NOT EXISTS pagamentos (id SERIAL PRIMARY KEY, pedido_id INTEGER, valor REAL, forma_pagamento TEXT, recebido REAL, troco REAL, data TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
     `CREATE TABLE IF NOT EXISTS garcons (id SERIAL PRIMARY KEY, nome TEXT NOT NULL, usuario TEXT UNIQUE NOT NULL, senha TEXT NOT NULL DEFAULT '123', telefone TEXT, comissao REAL DEFAULT 0, is_online BOOLEAN DEFAULT FALSE, pausado BOOLEAN DEFAULT FALSE, last_assigned_at TIMESTAMP, cargo TEXT DEFAULT 'garcom', ativo BOOLEAN DEFAULT TRUE)`,
     `CREATE TABLE IF NOT EXISTS usuarios_admin (id SERIAL PRIMARY KEY, usuario TEXT UNIQUE NOT NULL, senha TEXT NOT NULL)`,
@@ -3443,6 +3474,20 @@ async function initDb() {
       console.error("❌ ERRO NA MIGRAÇÃO DE COLUNAS PARA TEXT NO POSTGRES:", e.message);
     }
     await addCol('pedido_itens', 'preco', 'REAL');
+    // Migração segura de created_at em pedido_itens (SQLite não aceita DEFAULT CURRENT_TIMESTAMP em ALTER TABLE ADD COLUMN)
+    try {
+      if (isPostgres) {
+        await query("ALTER TABLE pedido_itens ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP");
+      } else {
+        const piCols = await query("PRAGMA table_info(pedido_itens)");
+        if (piCols.rows && !piCols.rows.some(col => col.name === 'created_at')) {
+          await query("ALTER TABLE pedido_itens ADD COLUMN created_at TIMESTAMP");
+        }
+      }
+      await query("UPDATE pedido_itens SET created_at = COALESCE(created_at, (SELECT p.created_at FROM pedidos p WHERE p.id = pedido_itens.pedido_id)) WHERE created_at IS NULL");
+    } catch (ePiCol) {
+      console.warn('Aviso ao migrar created_at em pedido_itens:', ePiCol.message);
+    }
     await addCol('push_subscriptions', 'app_type', "TEXT DEFAULT 'garcom'");
     await addCol('push_subscriptions', 'is_native', 'INTEGER DEFAULT 0'); // 1 = token FCM nativo (Capacitor), 0 = Web Push
     await addCol('push_subscriptions', 'pausado', 'INTEGER DEFAULT 0'); // 1 = fora da fila / de folga, 0 = ativo na fila
@@ -3610,7 +3655,11 @@ async function lazyInitDb() {
               ALTER TABLE menu ADD COLUMN IF NOT EXISTS visivel_delivery BOOLEAN DEFAULT TRUE;
               ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS pausado INTEGER DEFAULT 0;
               ALTER TABLE garcons ADD COLUMN IF NOT EXISTS pausado BOOLEAN DEFAULT FALSE;
+              ALTER TABLE pedido_itens ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
             `);
+            try {
+              await db.query("UPDATE pedido_itens SET created_at = COALESCE(created_at, (SELECT p.created_at FROM pedidos p WHERE p.id = pedido_itens.pedido_id)) WHERE created_at IS NULL");
+            } catch (eBackfill) {}
           } catch(e) {}
 
           // Pausado por colaborador (true = fora da fila, false = na fila)
@@ -3664,6 +3713,11 @@ async function lazyInitDb() {
           if (cols.rows && !cols.rows.some(col => col.name === 'abertura_mesa')) {
             await query("ALTER TABLE pedidos ADD COLUMN abertura_mesa TIMESTAMP");
           }
+          const piCols = await query("PRAGMA table_info(pedido_itens)");
+          if (piCols.rows && !piCols.rows.some(col => col.name === 'created_at')) {
+            await query("ALTER TABLE pedido_itens ADD COLUMN created_at TIMESTAMP");
+          }
+          await query("UPDATE pedido_itens SET created_at = COALESCE(created_at, (SELECT p.created_at FROM pedidos p WHERE p.id = pedido_itens.pedido_id)) WHERE created_at IS NULL");
         } catch(e) {}
       }
 
@@ -4406,108 +4460,18 @@ app.get('/api/setor/status-fila', isAuthenticated, async (req, res) => {
 
 async function checkTemItemCozinha(itensIds) {
   if (!itensIds || itensIds.length === 0) return false;
-  
-  const configCozinha = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_cozinha'");
-  const catsCozinha = configCozinha.rows[0]?.valor ? JSON.parse(configCozinha.rows[0].valor).map(c => String(c).trim().toUpperCase()) : [];
-
-  const configC = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_churrasco'");
-  const catsChurrasco = configC.rows[0]?.valor ? JSON.parse(configC.rows[0].valor).map(c => String(c).trim().toUpperCase()) : [];
-
+  const configSetores = await carregarConfigSetores(query);
   const uniqueIds = [...new Set(itensIds)];
   const menuItemsRes = await query(`SELECT id, enviar_cozinha, enviar_churrasco, categoria FROM menu WHERE id IN (${uniqueIds.map(() => '?').join(',')})`, uniqueIds);
-  
-  for (const m of menuItemsRes.rows) {
-    const envCozinha = m.enviar_cozinha;
-    const envChurrasco = m.enviar_churrasco;
-    const categoria = String(m.categoria || '').trim().toUpperCase();
-
-    // Se estiver explicitamente marcado para churrasco, pertence ao churrasqueiro e não à cozinha
-    const isChurrascoExplicit = (envChurrasco === 1 || envChurrasco === true || envChurrasco === '1' || envChurrasco === 'true');
-    if (isChurrascoExplicit) continue;
-
-    // Se a categoria pertencer ao churrasco (configurada ou fallback textual), não é da cozinha
-    if (catsChurrasco.length > 0) {
-      if (catsChurrasco.includes(categoria)) continue;
-    } else if (categoria.includes('CHURRASCO') || categoria.includes('ESPET') || categoria.includes('CARNE') || categoria.includes('GRELH')) {
-      continue;
-    }
-
-    // Se o item estiver explicitamente desmarcado da cozinha, ignora
-    const isExplicitNo = (envCozinha === 0 || envCozinha === false || envCozinha === '0' || envCozinha === 'false');
-    if (isExplicitNo) continue;
-    
-    // Se estiver explicitamente marcado para a cozinha, envia
-    const isExplicitYes = (envCozinha === 1 || envCozinha === true || envCozinha === '1' || envCozinha === 'true');
-    if (isExplicitYes) return true;
-
-    // Se houver categorias configuradas para cozinha no sistema_config
-    if (catsCozinha.length > 0) {
-      if (catsCozinha.includes(categoria)) return true;
-      continue; // Não está na lista de categorias da cozinha
-    }
-
-    // Se NÃO houver categorias configuradas (lista vazia), bloqueia categorias conhecidas de bar / bebidas / sobremesas
-    const isBebidaOuBar = (
-      categoria.includes('BEBIDA') || 
-      categoria.includes('CERVEJA') || 
-      categoria.includes('REFRIGERANTE') || 
-      categoria.includes('SUCO') || 
-      categoria.includes('DRINK') || 
-      categoria.includes('AGUA') || 
-      categoria.includes('ÁGUA') || 
-      categoria.includes('DOSE') || 
-      categoria.includes('BAR') || 
-      categoria.includes('VINHO') || 
-      categoria.includes('WHISKY') || 
-      categoria.includes('VODKA') || 
-      categoria.includes('CACHAÇA') || 
-      categoria.includes('CACHACA') || 
-      categoria.includes('CHOPP') || 
-      categoria.includes('ENERGÉTICO') || 
-      categoria.includes('ENERGETICO') || 
-      categoria.includes('SOBREMESA')
-    );
-    if (isBebidaOuBar) continue;
-
-    // Caso não seja bebida nem churrasco, assume que é comida/cozinha
-    return true;
-  }
-  return false;
+  return (menuItemsRes.rows || []).some(m => isItemParaCozinhaComConfig(m, configSetores));
 }
 
 async function checkTemItemChurrasco(itensIds) {
   if (!itensIds || itensIds.length === 0) return false;
-  const configC = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_churrasco'");
-  const catsChurrasco = configC.rows[0]?.valor ? JSON.parse(configC.rows[0].valor).map(c => c.trim().toUpperCase()) : [];
-
+  const configSetores = await carregarConfigSetores(query);
   const uniqueIds = [...new Set(itensIds)];
   const menuItemsRes = await query(`SELECT id, enviar_churrasco, categoria FROM menu WHERE id IN (${uniqueIds.map(() => '?').join(',')})`, uniqueIds);
-
-  for (const m of menuItemsRes.rows) {
-    const envChurrasco = m.enviar_churrasco;
-    const categoria = String(m.categoria || '').trim().toUpperCase();
-
-    // 1. Override explícito de item
-    if (envChurrasco === 1 || envChurrasco === true || envChurrasco === '1' || envChurrasco === 'true') {
-      return true;
-    }
-    if (envChurrasco === 0 || envChurrasco === false || envChurrasco === '0' || envChurrasco === 'false') {
-      continue;
-    }
-
-    // 2. Regra por categorias configuradas
-    if (catsChurrasco.length > 0) {
-      if (catsChurrasco.includes(categoria)) {
-        return true;
-      }
-    } else {
-      // Fallback sem configuração: apenas termos explícitos de churrascaria
-      if (categoria.includes('CHURRASCO') || categoria.includes('ESPET') || categoria.includes('CARNE') || categoria.includes('GRELH')) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return (menuItemsRes.rows || []).some(m => isItemParaChurrascoComConfig(m, configSetores));
 }
 
 async function notifyDeliveryStatusToBot(number, status, pedidoId, tempo = null, mensagem = null) {
@@ -4661,7 +4625,7 @@ async function getFilterCozinha() {
       isChurrascoCat = '0'; // Se configurado e vazio, nenhuma categoria é churrasco
     }
   } else {
-    isChurrascoCat = "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%')";
+    isChurrascoCat = "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%' OR UPPER(TRIM(m.categoria)) LIKE '%CARNE%' OR UPPER(TRIM(m.categoria)) LIKE '%GRELH%')";
   }
 
   return `(
@@ -4695,7 +4659,7 @@ async function getFilterChurrasco() {
         fallbackCheck = '0'; // Se configurado e vazio, não envia nada ao churrasqueiro por categoria
       }
     } else {
-      fallbackCheck = "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%')";
+      fallbackCheck = "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%' OR UPPER(TRIM(m.categoria)) LIKE '%CARNE%' OR UPPER(TRIM(m.categoria)) LIKE '%GRELH%')";
     }
 
     return `(
@@ -4708,7 +4672,7 @@ async function getFilterChurrasco() {
     )`;
   } catch (err) {
     console.error('⚠️ Erro ao obter categorias do churrasco:', err.message);
-    return "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%')";
+    return "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%' OR UPPER(TRIM(m.categoria)) LIKE '%CARNE%' OR UPPER(TRIM(m.categoria)) LIKE '%GRELH%')";
   }
 }
 
@@ -5294,7 +5258,7 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
     const pedidoIds = pedidos.map(p => p.id);
     const placeholders = pedidoIds.map(() => '?').join(',');
     const itensRes = await query(`
-      SELECT pi.*, m.nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.imagem
+      SELECT pi.*, m.nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
       FROM pedido_itens pi
       JOIN menu m ON pi.menu_id = m.id
       WHERE pi.pedido_id IN (${placeholders})
@@ -5665,6 +5629,10 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
     await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
     await query("DELETE FROM pedido_itens WHERE id = ?", [id]);
     const itensRestantes = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [item.pedido_id])).rows;
+    const eraPendente = !['pronto', 'entregue', 'cancelado'].includes(String(item.status || '').toLowerCase());
+    const temCozinha = eraPendente ? await checkTemItemCozinha([item.menu_id]) : false;
+    const temChurrasco = eraPendente ? await checkTemItemChurrasco([item.menu_id]) : false;
+
     if (itensRestantes.length === 0) {
       const pedido = (await query("SELECT p.mesa_id, p.mesa_numero, p.is_comanda as p_is_comanda, p.observacao, m.numero, m.tipo as mesa_tipo, m.is_comanda as m_is_comanda, p.garcom_id FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [item.pedido_id])).rows[0];
       await query("DELETE FROM pedidos WHERE id = ?", [item.pedido_id]);
@@ -5679,10 +5647,6 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
           mensagem: "Seu pedido foi cancelado e a mesa liberada. O acesso foi encerrado." 
         });
       }
-      
-      const eraPendente = !['pronto', 'entregue', 'cancelado'].includes(String(item.status || '').toLowerCase());
-      const temCozinha = eraPendente ? await checkTemItemCozinha([item.menu_id]) : false;
-      const temChurrasco = eraPendente ? await checkTemItemChurrasco([item.menu_id]) : false;
 
       const numRaw = pedido ? (pedido.numero || pedido.mesa_numero || 'BALCÃO') : 'BALCÃO';
       const isCom = pedido ? ((pedido.m_is_comanda || pedido.p_is_comanda) ? 1 : 0) : 0;
@@ -5727,8 +5691,8 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
       }
 
       safePusherTrigger('garconnexpress', 'novo-pedido', {
-        para_cozinha: false,
-        para_churrasco: false,
+        para_cozinha: temCozinha,
+        para_churrasco: temChurrasco,
         is_addition: false,
         is_removal: true,
         tipo_edicao: 'remocao',
@@ -5761,7 +5725,7 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
         const itensRestServ = await buscarItensPedidoParaNotificacao(item.pedido_id);
         await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensRestServ });
       }
-      else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, false, false, { itens_removidos: itensCanceladosUnico });
+      else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, temCozinha, temChurrasco, { itens_removidos: itensCanceladosUnico });
     }
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
@@ -6083,12 +6047,13 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
         }
 
         if (itens.length > 0) {
-          const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+          const itemCreatedAt = new Date().toISOString();
+          const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
           const values = [];
           for (const item of itens) {
-            values.push(localPedidoId, item.menu_id, item.quantidade, item.observacao || '', 'pendente', item.preco_unitario || 0);
+            values.push(localPedidoId, item.menu_id, item.quantidade, item.observacao || '', 'pendente', item.preco_unitario || 0, itemCreatedAt);
           }
-          await tx(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES ${placeholders}`, values);
+          await tx(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES ${placeholders}`, values);
 
           for (const item of itens) {
             await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade, tx);
@@ -6213,7 +6178,12 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       .filter(i => i && Number(i.quantidade) > 0)
       .map(i => ({ ...i, quantidade: parseInt(i.quantidade, 10) }));
 
-    const itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+    let itensAtuais;
+    try {
+      itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco, created_at FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+    } catch (eCol) {
+      itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+    }
     const jaTinhaPendenteAntes = (itensAtuais || []).some(i => i.status === 'pendente' || i.status === 'pronto');
     const pedidoAtualRes = (await query("SELECT observacao, cobrar_taxa, status FROM pedidos WHERE id = ?", [id])).rows[0];
     
@@ -6226,6 +6196,8 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       adicionados,
       removidos,
       substituicoes,
+      substituidosNovos,
+      substituidosAntigos,
       totalAlteracoes,
       totalAlteracoesItens,
       detalhesEdicao
@@ -6254,13 +6226,17 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       await abaterEstoquePorFichaTecnica(add.menu_id, add.qtd);
     }
 
+    const agora = new Date().toISOString();
+    const timestampsPreservados = mapearCreatedAtParaReinsercao(itens, itensAtuais, agora);
+
     await query("DELETE FROM pedido_itens WHERE pedido_id = ?", [id]);
     let novoSub = 0;
     if (itens.length > 0) {
       const isAdminUser = req.user && (req.user.role === 'admin' || req.user.role === 'administrador');
-      const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+      const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
       const values = [];
-      for (const item of itens) {
+      for (let idx = 0; idx < itens.length; idx++) {
+        const item = itens[idx];
         const pMenu = (await query("SELECT preco FROM menu WHERE id = ?", [item.menu_id])).rows[0];
         const precoPadrao = pMenu ? (parseFloat(pMenu.preco) || 0) : 0;
         let precoFinal = precoPadrao;
@@ -6270,10 +6246,10 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
             precoFinal = Math.round(parsed * 100) / 100;
           }
         }
-        values.push(id, item.menu_id, item.quantidade, item.observacao || '', item.status || 'pendente', precoFinal);
+        values.push(id, item.menu_id, item.quantidade, item.observacao || '', item.status || 'pendente', precoFinal, timestampsPreservados[idx]);
         novoSub += (precoFinal * item.quantidade);
       }
-      await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES ${placeholders}`, values);
+      await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES ${placeholders}`, values);
     }
     const pedido = (await query("SELECT cobrar_taxa FROM pedidos WHERE id = ?", [id])).rows[0];
     const taxaMultiplicador = await getTaxaServicoMultiplicador();
@@ -6282,7 +6258,6 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
     // Determina o status do pedido com base nos itens:
     const temPendente = itens.some(i => i.status === 'pendente' || i.status === 'pronto');
     const novoStatusPedido = temPendente ? 'recebido' : 'servido';
-    const agora = new Date().toISOString();
     
     // Busca o status atual para saber se deve resetar o cronômetro
     const statusAtualRes = await query("SELECT status FROM pedidos WHERE id = ?", [id]);
@@ -6323,11 +6298,11 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       const temSubstituicao = (substituicoes || []).length > 0 && (adicionados || []).length === 0 && (removidos || []).length === 0;
       const tipoEdicao = apenasRemocao ? 'remocao' : (temSubstituicao ? 'substituicao' : (apenasAdicao ? 'adicao' : 'misto'));
 
-      // Apenas itens EFETIVAMENTE ADICIONADOS ou com quantidade aumentada disparam notificação de preparo para Cozinha ou Churrasqueiro!
+      // Itens adicionados, substituídos (novos ou trocados) disparam notificação de preparo/atualização para Cozinha ou Churrasqueiro!
       // Itens que já existiam e foram entregues no passado NÃO alertam a cozinha/churrasco novamente.
-      const idsAdicionados = (adicionados || []).map(a => a.menu_id);
-      const temItemCozinha = idsAdicionados.length > 0 ? await checkTemItemCozinha(idsAdicionados) : false;
-      const temItemChurrasco = idsAdicionados.length > 0 ? await checkTemItemChurrasco(idsAdicionados) : false;
+      const idsAlteradosSetor = [...adicionados, ...(substituidosNovos || []), ...(substituidosAntigos || [])].map(a => a.menu_id);
+      const temItemCozinha = idsAlteradosSetor.length > 0 ? await checkTemItemCozinha(idsAlteradosSetor) : false;
+      const temItemChurrasco = idsAlteradosSetor.length > 0 ? await checkTemItemChurrasco(idsAlteradosSetor) : false;
 
       const promisesPendente = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
       if (detalhesEdicao) {
@@ -6477,9 +6452,17 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
         }
       }
 
+      const agoraItem = new Date().toISOString();
       const exist = await query('SELECT id, quantidade, preco FROM pedido_itens WHERE pedido_id = ? AND menu_id = ? AND observacao = ? AND status = ? AND ABS(COALESCE(preco, ?) - ?) < 0.01', [id, item.menu_id, item.observacao || '', 'pendente', precoFinal, precoFinal]);
-      if (exist.rows.length > 0) await query('UPDATE pedido_itens SET quantidade = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, exist.rows[0].id]);
-      else await query('INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES (?, ?, ?, ?, ?, ?)', [id, item.menu_id, item.quantidade, item.observacao || '', 'pendente', precoFinal]);
+      if (exist.rows.length > 0) {
+        try {
+          await query('UPDATE pedido_itens SET quantidade = ?, created_at = COALESCE(created_at, ?) WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, agoraItem, exist.rows[0].id]);
+        } catch (eUpd) {
+          await query('UPDATE pedido_itens SET quantidade = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, exist.rows[0].id]);
+        }
+      } else {
+        await query('INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [id, item.menu_id, item.quantidade, item.observacao || '', 'pendente', precoFinal, agoraItem]);
+      }
       await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade);
     }
     const tItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id])).rows;
@@ -8322,12 +8305,12 @@ app.post('/api/cliente/enviar-rascunho', isAuthenticated, async (req, res) => {
 
     // Insere os itens do rascunho para que o cliente possa vê-los em "Meus Pedidos"
     if (itens.length > 0) {
-      const placeholders = itens.map(() => '(?, ?, ?, ?, ?)').join(', ');
+      const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
       const values = [];
       for (const item of itens) {
-        values.push(pedidoRascunhoId, item.menu_id, item.quantidade, '', 'rascunho');
+        values.push(pedidoRascunhoId, item.menu_id, item.quantidade, '', 'rascunho', agora);
       }
-      await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status) VALUES ${placeholders}`, values);
+      await query(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, created_at) VALUES ${placeholders}`, values);
     }
 
     const itensFormatados = itens.map(i => `${i.quantidade}x ${i.nome}`).join('\n');
@@ -9641,7 +9624,7 @@ app.get('/api/diag', isAdmin, async (req, res) => {
         `CREATE TABLE IF NOT EXISTS mesas (id SERIAL PRIMARY KEY, numero TEXT NOT NULL, status TEXT DEFAULT 'livre', garcom_id TEXT, is_comanda INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
         `CREATE TABLE IF NOT EXISTS menu (id SERIAL PRIMARY KEY, nome TEXT NOT NULL, categoria TEXT NOT NULL, preco REAL NOT NULL, preco_original REAL, descricao TEXT, imagem TEXT, estoque INTEGER DEFAULT -1, validade DATE, enviar_cozinha BOOLEAN DEFAULT TRUE, visivel BOOLEAN DEFAULT TRUE, visivel_delivery BOOLEAN DEFAULT TRUE, em_promocao BOOLEAN DEFAULT FALSE)`,
         `CREATE TABLE IF NOT EXISTS pedidos (id SERIAL PRIMARY KEY, mesa_id INTEGER, garcom_id TEXT, status TEXT DEFAULT 'recebido', total REAL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, forma_pagamento TEXT, desconto REAL DEFAULT 0, acrescimo REAL DEFAULT 0, valor_recebido REAL DEFAULT 0, troco REAL DEFAULT 0, cobrar_taxa BOOLEAN DEFAULT TRUE, num_pessoas INTEGER DEFAULT 1, valor_por_pessoa REAL, observacao TEXT, pago_parcial REAL DEFAULT 0, transferencia_origem TEXT)`,
-        `CREATE TABLE IF NOT EXISTS pedido_itens (id SERIAL PRIMARY KEY, pedido_id INTEGER, menu_id INTEGER, quantidade INTEGER, observacao TEXT, status TEXT DEFAULT 'pendente')`,
+        `CREATE TABLE IF NOT EXISTS pedido_itens (id SERIAL PRIMARY KEY, pedido_id INTEGER, menu_id INTEGER, quantidade INTEGER, observacao TEXT, status TEXT DEFAULT 'pendente', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
         `CREATE TABLE IF NOT EXISTS pagamentos (id SERIAL PRIMARY KEY, pedido_id INTEGER, valor REAL, forma_pagamento TEXT, recebido REAL, troco REAL, data TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
         `CREATE TABLE IF NOT EXISTS garcons (id SERIAL PRIMARY KEY, nome TEXT NOT NULL, usuario TEXT UNIQUE NOT NULL, senha TEXT NOT NULL DEFAULT '123', telefone TEXT, comissao REAL DEFAULT 0, is_online BOOLEAN DEFAULT FALSE, pausado BOOLEAN DEFAULT FALSE, last_assigned_at TIMESTAMP, cargo TEXT DEFAULT 'garcom', ativo BOOLEAN DEFAULT TRUE)`,
         `CREATE TABLE IF NOT EXISTS usuarios_admin (id SERIAL PRIMARY KEY, usuario TEXT UNIQUE NOT NULL, senha TEXT NOT NULL)`,

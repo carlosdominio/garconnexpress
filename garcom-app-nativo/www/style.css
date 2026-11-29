@@ -474,6 +474,60 @@ main {
 
 }
 
+.cronometro.cronometro-atrasado {
+  background: rgba(120, 12, 12, 0.75);
+  border-color: rgba(255, 255, 255, 0.55);
+}
+
+.cronometros-setores {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 3px;
+  margin-top: 4px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.cronometro-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 0.69rem;
+  line-height: 1.15;
+  font-weight: 800;
+  padding: 2px 5px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.34);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  white-space: nowrap;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.cronometro-chip.atrasado {
+  background: #b91c1c;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.75);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.mesa.alerta-atraso-ocupada .cronometro-chip.atrasado {
+  background: #1e293b;
+  color: #fef08a;
+  border-color: #fef08a;
+}
+
+.cronometro-chip.pronto {
+  background: #15803d;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.7);
+}
+
 
 
 .alerta-atraso {
