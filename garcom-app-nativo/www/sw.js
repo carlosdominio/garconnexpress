@@ -1,4 +1,4 @@
-const CACHE_NAME = 'garcom-cache-v19'; // Incrementado para forçar atualização de layout e setores
+const CACHE_NAME = 'garcom-cache-v20'; // Incrementado para forçar atualização de modais de funcionário e setores
 const urlsToCache = [
   'index.html',
   'style.css',

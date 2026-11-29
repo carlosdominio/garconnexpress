@@ -3062,6 +3062,10 @@ async function mostrarOpcoesMesa(mesa) {
   atualizarBloqueioScroll();
 }
 
+function isMesaFuncionario(m) {
+  return !!m && (!!m.is_funcionario || m.tipo === 'funcionario' || /^(func|staff|f-)/i.test(m.numero || ''));
+}
+
 function atualizarVisibilidadeOpcoesMesa(mesa) {
   const btnRascunho = document.getElementById('btn-opcoes-rascunho');
   const btnConfirmarEntrega = document.getElementById('btn-opcoes-confirmar-entrega');
@@ -3120,14 +3124,18 @@ function atualizarVisibilidadeOpcoesMesa(mesa) {
     if (btnCriarComanda) btnCriarComanda.style.display = 'none';
   } else if (mesa.status === 'ocupada') {
     // CATEGORIA OCUPADA:
+    const isMesaFunc = isMesaFuncionario(mesa);
     const temPedidoAtivo = Boolean(pedidoAbertoNaMesa || mesa.pedido_id);
     const statusPed = (mesa.pedido_status || (pedidoAbertoNaMesa && pedidoAbertoNaMesa.status) || '').toLowerCase();
     const jaEntregue = statusPed === 'servido' || statusPed === 'fechado' || statusPed === 'pago' || statusPed === 'concluido' || statusPed === 'cancelado';
     const temItensProntos = Boolean(mesa.tem_itens_prontos && Number(mesa.tem_itens_prontos) > 0);
     const temItensPendentes = Boolean(mesa.tem_itens_pendentes && Number(mesa.tem_itens_pendentes) > 0);
+    const temPreparoAtivoFunc = Boolean(temItensProntos || statusPed === 'pronto' || mesa.tem_itens_cozinha || mesa.tem_itens_churrasco);
 
-    // Só exibe o botão se NÃO estiver já entregue/servido e houver itens pendentes ou prontos
-    const precisaEntregar = temPedidoAtivo && !estaFechando && !jaEntregue && (temItensProntos || temItensPendentes || statusPed === 'recebido' || statusPed === 'em_preparo' || statusPed === 'pronto');
+    // Para mesas normais exige entrega quando há pendências; para funcionário só exibe confirmar entrega se houver preparo/pronto na cozinha/churrasqueiro
+    const precisaEntregar = isMesaFunc
+      ? (temPedidoAtivo && !estaFechando && !jaEntregue && temPreparoAtivoFunc)
+      : (temPedidoAtivo && !estaFechando && !jaEntregue && (temItensProntos || temItensPendentes || statusPed === 'recebido' || statusPed === 'em_preparo' || statusPed === 'pronto'));
 
     if (btnConfirmarEntrega) {
       if (precisaEntregar) {
@@ -3154,10 +3162,11 @@ function atualizarVisibilidadeOpcoesMesa(mesa) {
       btnAdd.innerText = pedidoAbertoNaMesa ? '➕ Adicionar mais itens' : `📝 Abrir ${labelEntidade} / Pedido`;
     }
     if (btnFecharConta) {
-      // Bloqueia e oculta 'Fechar Conta (Liberar)' enquanto o pedido ainda estiver aguardando entrega / em preparo
-      const podeFecharConta = pedidoAbertoNaMesa && mesa.status !== 'fechando' && !precisaEntregar && jaEntregue;
+      // Bloqueia 'Fechar Conta (Liberar)' enquanto houver entrega pendente em mesas de clientes; para funcionário libera diretamente
+      const podeFecharConta = isMesaFunc
+        ? Boolean(pedidoAbertoNaMesa && mesa.status !== 'fechando')
+        : Boolean(pedidoAbertoNaMesa && mesa.status !== 'fechando' && !precisaEntregar && jaEntregue);
       btnFecharConta.style.display = podeFecharConta ? 'block' : 'none';
-      const isMesaFunc = !!mesa.is_funcionario || (mesa.tipo === 'funcionario') || /^(func|staff|f-)/i.test(mesa.numero || '');
       if (isMesaFunc) {
         btnFecharConta.innerText = '💰 Fechar Funcionário (Liberar)';
         btnFecharConta.style.background = '#8e44ad';
@@ -3630,6 +3639,7 @@ async function verItensDaMesa(isSilencioso = false) {
 }
 
 function renderizarItensMesaGarcom() {
+  const isFResumo = isMesaFuncionario(mesaAtual);
   const pendentes = itensEmEdicaoGarcom.filter(i => { const s = (i.status || '').toLowerCase(); return s === 'pendente' || s === 'pronto'; });
   const entregues = itensEmEdicaoGarcom.filter(i => (i.status || '').toLowerCase() === 'entregue');
   
@@ -3653,13 +3663,16 @@ function renderizarItensMesaGarcom() {
     
     if (item.status === 'entregue') {
       bgColor = '#f8f9fa';
-      statusLabel = '<span style="background:#27ae60; color:white; padding:2px 6px; border-radius:4px; font-size:10px; margin-left:5px; white-space:nowrap; display:inline-block; vertical-align:middle;">JÁ NA MESA</span>';
+      statusLabel = `<span style="background:#27ae60; color:white; padding:2px 6px; border-radius:4px; font-size:10px; margin-left:5px; white-space:nowrap; display:inline-block; vertical-align:middle;">${isFResumo ? 'ENTREGUE' : 'JÁ NA MESA'}</span>`;
     } else if (isPronto) {
       bgColor = '#e8f8f5';
       statusLabel = '<span style="background:#2ecc71; color:white; padding:2px 6px; border-radius:4px; font-size:10px; margin-left:5px; white-space:nowrap; display:inline-block; vertical-align:middle;">PRONTO</span>';
     } else if (emPreparo) {
       bgColor = '#fff9f0';
       statusLabel = '<span style="background:#f39c12; color:white; padding:2px 6px; border-radius:4px; font-size:10px; margin-left:5px; white-space:nowrap; display:inline-block; vertical-align:middle;">EM PREPARO</span>';
+    } else if (isFResumo) {
+      bgColor = '#faf5ff';
+      statusLabel = '<span style="background:#8e44ad; color:white; padding:2px 6px; border-radius:4px; font-size:10px; margin-left:5px; white-space:nowrap; display:inline-block; vertical-align:middle;">CONSUMIDO</span>';
     } else {
       statusLabel = '<span style="background:#7f8c8d; color:white; padding:2px 6px; border-radius:4px; font-size:10px; margin-left:5px; white-space:nowrap; display:inline-block; vertical-align:middle;">AGUARDANDO</span>';
     }
@@ -3712,19 +3725,24 @@ function renderizarItensMesaGarcom() {
 
   if (pendentes.length > 0) {
     const temProntos = pendentes.some(i => i.status === 'pronto');
-    html += `<h4 style="color:#e74c3c; margin-bottom:10px; border-bottom:2px solid #e74c3c; padding-bottom: 4px; font-weight: 800; font-size: 0.9rem;">⏳ PARA ENTREGAR AGORA</h4>`;
+    const temPreparoOuProntoFunc = pendentes.some(i => i.status === 'pronto' || isItemParaCozinha(i) || isItemParaChurrasco(i));
+    html += isFResumo
+      ? `<h4 style="color:#8e44ad; margin-bottom:10px; border-bottom:2px solid #8e44ad; padding-bottom: 4px; font-weight: 800; font-size: 0.9rem;">💼 CONSUMO NO TURNO</h4>`
+      : `<h4 style="color:#e74c3c; margin-bottom:10px; border-bottom:2px solid #e74c3c; padding-bottom: 4px; font-weight: 800; font-size: 0.9rem;">⏳ PARA ENTREGAR AGORA</h4>`;
     if (temProntos) {
       html += `<button class="btn-opcoes" onclick="confirmarEntregaProntaGarcom()" style="background-color: #27ae60; color: white; margin: 0 0 10px 0; width: 100%; font-weight: 800; animation: pulsar-verde 1.5s infinite; border: 2px solid #2ecc71;">CONFIRMAR ENTREGA DOS PRONTOS (COZINHA/CHURRASQUEIRO)</button>`;
     }
     html += pendentes.map(renderLinhaItem).join('');
-    html += `<button class="btn-opcoes" onclick="marcarComoServido(${pedidoAbertoNaMesa.id})" style="background-color: #27ae60; margin: 1rem 0; width: 100%;">ENTREGUEI ESTES ITENS</button>`;
+    if (!isFResumo || temPreparoOuProntoFunc) {
+      html += `<button class="btn-opcoes" onclick="marcarComoServido(${pedidoAbertoNaMesa.id})" style="background-color: #27ae60; margin: 1rem 0; width: 100%;">ENTREGUEI ESTES ITENS</button>`;
+    }
   }
 
   if (entregues.length > 0) {
     const isMin = (window.secaoEntreguesMinimizada === undefined) ? true : window.secaoEntreguesMinimizada;
     html += `
       <div style="margin: 20px 0 10px 0; border-bottom: 2px solid #27ae60; padding-bottom: 4px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; user-select: none;" onclick="toggleSecaoEntreguesGarcom()">
-        <h4 style="color:#27ae60; margin: 0; font-weight: 800; font-size: 0.9rem;">✅ JÁ ESTÃO NA MESA (${entregues.length})</h4>
+        <h4 style="color:#27ae60; margin: 0; font-weight: 800; font-size: 0.9rem;">${isFResumo ? `✅ JÁ ENTREGUE (${entregues.length})` : `✅ JÁ ESTÃO NA MESA (${entregues.length})`}</h4>
         <span style="color:#27ae60; font-size: 0.85rem; font-weight: bold;">${isMin ? 'Mostrar ➕' : 'Recolher ➖'}</span>
       </div>
       <div id="secao-entregues-container" style="display: ${isMin ? 'none' : 'block'};">
@@ -4299,37 +4317,62 @@ async function finalizarEDesocupar() {
     const itens = await resItens.json();
     showLoading(false);
     
+    const isFFechar = isMesaFuncionario(mesaAtual);
+
     // Separa itens por tipo de pendência (Cozinha e Churrasqueiro)
     const emPreparo = itens.filter(i => i.status === 'pendente' && (isItemParaCozinha(i) || isItemParaChurrasco(i)));
     const prontosParaEntrega = itens.filter(i => (i.status === 'pendente' && !isItemParaCozinha(i) && !isItemParaChurrasco(i)) || i.status === 'pronto');
-    const temPendentesGeral = emPreparo.length > 0 || prontosParaEntrega.length > 0;
 
     if (emPreparo.length > 0) {
       const temCoz = emPreparo.some(i => isItemParaCozinha(i));
       const temChur = emPreparo.some(i => isItemParaChurrasco(i));
       const iconeAlerta = (temCoz && temChur) ? '🍳🍢' : (temChur ? '🍢' : '🍳');
       const localAlerta = (temCoz && temChur) ? 'NA COZINHA / CHURRASQUEIRO' : (temChur ? 'NO CHURRASQUEIRO' : 'NA COZINHA');
-      const tituloAlerta = (temCoz && temChur) ? 'Atenção: Cozinha / Churrasqueiro Ativo' : (temChur ? 'Atenção: Churrasqueiro Ativo' : 'Atenção: Cozinha Ativa');
-      const msgHtml = `
-        <div style="text-align: center;">
-          <div style="font-size: 3rem; margin-bottom: 1rem;">${iconeAlerta}</div>
-          <p style="font-weight: bold; color: #e74c3c; font-size: 1.1rem; margin-bottom: 10px;">PEDIDO EM PREPARO ${localAlerta}!</p>
-          <p style="color: #2c3e50; margin-bottom: 15px;">Existem <strong>${emPreparo.length} itens</strong> sendo preparados agora. Você não pode fechar a conta enquanto o preparo não finalizar!</p>
-          <div style="background: #fff5f5; padding: 10px; border-radius: 8px; border: 1px solid #feb2b2; text-align: left; font-size: 0.9rem;">
-            ${emPreparo.map(i => `• ${isItemParaChurrasco(i) ? '🍢' : '🍳'} ${i.quantidade}x ${i.nome}`).join('<br>')}
+      const tituloAlerta = isFFechar
+        ? 'Atenção: Colaborador com Preparo Ativo'
+        : ((temCoz && temChur) ? 'Atenção: Cozinha / Churrasqueiro Ativo' : (temChur ? 'Atenção: Churrasqueiro Ativo' : 'Atenção: Cozinha Ativa'));
+      const listaPreparoHtml = emPreparo.map(i => `• ${isItemParaChurrasco(i) ? '🍢' : '🍳'} ${i.quantidade}x ${i.nome}`).join('<br>');
+
+      if (isFFechar) {
+        const msgFuncHtml = `
+          <div style="text-align: center;">
+            <div style="font-size: 2.5rem; margin-bottom: 0.75rem;">${iconeAlerta}</div>
+            <p style="font-weight: bold; color: #e67e22; font-size: 1rem; margin-bottom: 8px;">PREPARO EM ANDAMENTO ${localAlerta}</p>
+            <p style="color: #2c3e50; margin-bottom: 12px; font-size: 0.9rem;">Este colaborador ainda possui <strong>${emPreparo.length} item(ns)</strong> em preparo. Deseja encerrar e fechar mesmo assim?</p>
+            <div style="background: #fff7ed; padding: 10px; border-radius: 8px; border: 1px solid #fed7aa; text-align: left; font-size: 0.9rem;">
+              ${listaPreparoHtml}
+            </div>
           </div>
-        </div>
-      `;
-      return await mostrarAlerta(msgHtml, tituloAlerta, "⚠️");
+        `;
+        const okFunc = await mostrarConfirmacao(msgFuncHtml, tituloAlerta, 'Sim, Fechar Mesmo Assim', 'Voltar', '⚠️');
+        if (!okFunc) return;
+      } else {
+        const msgHtml = `
+          <div style="text-align: center;">
+            <div style="font-size: 3rem; margin-bottom: 1rem;">${iconeAlerta}</div>
+            <p style="font-weight: bold; color: #e74c3c; font-size: 1.1rem; margin-bottom: 10px;">PEDIDO EM PREPARO ${localAlerta}!</p>
+            <p style="color: #2c3e50; margin-bottom: 15px;">Existem <strong>${emPreparo.length} itens</strong> sendo preparados agora. Você não pode fechar a conta enquanto o preparo não finalizar!</p>
+            <div style="background: #fff5f5; padding: 10px; border-radius: 8px; border: 1px solid #feb2b2; text-align: left; font-size: 0.9rem;">
+              ${listaPreparoHtml}
+            </div>
+          </div>
+        `;
+        return await mostrarAlerta(msgHtml, tituloAlerta, "⚠️");
+      }
     }
 
-    if (prontosParaEntrega.length > 0) {
+    if (!isFFechar && prontosParaEntrega.length > 0) {
       // Outras situações de pendência (bebidas ou prontos)
       return await mostrarAlerta(`Existem <strong>${prontosParaEntrega.length} itens</strong> que já estão prontos mas ainda não foram marcados como entregues. Entregue-os primeiro para poder fechar a conta!`, "Itens não Entregues", "⚠️");
     }
 
     const subtotal = itens.reduce((sum, i) => sum + (i.preco * i.quantidade), 0);
-    const totalComTaxa = Math.round(subtotal * 1.10 * 100) / 100;
+    const cobrarTaxaPed = isFFechar
+      ? false
+      : ((pedidoAbertoNaMesa && pedidoAbertoNaMesa.cobrar_taxa !== undefined && pedidoAbertoNaMesa.cobrar_taxa !== null)
+          ? (pedidoAbertoNaMesa.cobrar_taxa == 1 || pedidoAbertoNaMesa.cobrar_taxa === true)
+          : true);
+    const totalComTaxa = cobrarTaxaPed ? Math.round(subtotal * 1.10 * 100) / 100 : subtotal;
 
     const elTotal = document.getElementById('total-fechamento-garcom');
     if (elTotal) elTotal.textContent = `R$ ${totalComTaxa.toFixed(2)}`;

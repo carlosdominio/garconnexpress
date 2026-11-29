@@ -7802,22 +7802,51 @@ async function exibirPedidos() {
         <div class="pedido-itens" style="margin-top:12px;">
           ${itensPendentes.length > 0 ? `
             <div style="margin-bottom: 12px;">
-              <small style="color: #e74c3c; font-weight: 900; text-transform: uppercase; letter-spacing: 0.5px; display:block; margin-bottom:5px;">🔥 PARA ENTREGAR:</small>
-              ${itensPendentes.map(item => `
-                <div class="pedido-item" style="border-left:4px solid #e74c3c; background:#fff5f5; border-radius:6px; padding:6px 10px; margin-bottom:5px; box-shadow:0 1px 3px rgba(0,0,0,0.05);">
-                  <div style="display:flex; justify-content:space-between; align-items:center;">
+              <small style="color: ${isFuncionario ? '#8e44ad' : '#e74c3c'}; font-weight: 900; text-transform: uppercase; letter-spacing: 0.5px; display:block; margin-bottom:5px;">${isFuncionario ? '💼 CONSUMO NO TURNO:' : '🔥 PARA ENTREGAR:'}</small>
+              ${itensPendentes.map(item => {
+                const isItemPronto = item.status === 'pronto';
+                const isItemCoz = isItemParaCozinha(item);
+                const isItemChur = isItemParaChurrasco(item);
+                const emPrepSetor = !isItemPronto && (isItemCoz || isItemChur);
+                let bordaCard = '#e74c3c';
+                let bgCard = '#fff5f5';
+                let badgeHtml = `<span style="font-size:0.65rem; font-weight:bold; background:#e74c3c; color:white; padding:2px 6px; border-radius:4px;">⏳ PENDENTE</span>`;
+
+                if (isFuncionario) {
+                  if (isItemPronto) {
+                    bordaCard = '#27ae60';
+                    bgCard = '#f0fdf4';
+                    badgeHtml = `<span style="font-size:0.65rem; font-weight:bold; background:#27ae60; color:white; padding:2px 6px; border-radius:4px;">🔥 PRONTO</span>`;
+                  } else if (emPrepSetor) {
+                    bordaCard = '#e67e22';
+                    bgCard = '#fff7ed';
+                    badgeHtml = `<span style="font-size:0.65rem; font-weight:bold; background:#e67e22; color:white; padding:2px 6px; border-radius:4px;">${isItemChur ? '🍢 NA BRASA' : '🍳 PREPARANDO'}</span>`;
+                  } else {
+                    bordaCard = '#8e44ad';
+                    bgCard = '#faf5ff';
+                    badgeHtml = `<span style="font-size:0.65rem; font-weight:bold; background:#8e44ad; color:white; padding:2px 6px; border-radius:4px;">💼 CONSUMIDO</span>`;
+                  }
+                } else if (isItemPronto) {
+                  bordaCard = '#27ae60';
+                  bgCard = '#f0fdf4';
+                  badgeHtml = `<span style="font-size:0.65rem; font-weight:bold; background:#27ae60; color:white; padding:2px 6px; border-radius:4px;">🔥 PRONTO</span>`;
+                }
+
+                return `
+                <div class="pedido-item" style="border-left:4px solid ${bordaCard}; background:${bgCard}; border-radius:6px; padding:6px 10px; margin-bottom:5px; box-shadow:0 1px 3px rgba(0,0,0,0.05);">
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
                     <strong style="font-size:0.95rem;">${item.quantidade}x ${item.nome} <span class="item-valor" data-base-valor="${(item.preco * item.quantidade).toFixed(2)}" style="font-size:0.75rem; color:#7f8c8d; font-weight:normal;">(R$ ${(item.preco * item.quantidade * (cobrarTaxaNoPedido && !isDelivery ? 1.1 : 1)).toFixed(2)})</span></strong>
-                    <span style="font-size:0.65rem; font-weight:bold; background:#e74c3c; color:white; padding:2px 6px; border-radius:4px;">⏳ PENDENTE</span>
+                    ${badgeHtml}
                   </div>
                   ${item.observacao ? `<small style="color:#d35400; display:block; margin-top:2px; font-weight:bold;">📝 Obs: ${item.observacao}</small>` : ''}
-                </div>
-              `).join('')}
+                </div>`;
+              }).join('')}
             </div>
           ` : ''}
 
           ${itensEntregues.length > 0 ? `
             <div style="opacity: 0.7;">
-              <small style="color: #27ae60; font-weight: 900; text-transform: uppercase; letter-spacing: 0.5px; display:block; margin-bottom:5px;">${isDelivery ? (isAguardando ? (isRetirada ? '✅ JÁ RETIRADO:' : '✅ JÁ ENTREGUE:') : (isRetirada ? '🛍️ PRONTO NO BALCÃO:' : '🛵 A CAMINHO:')) : (isBalcao ? '✅ NO BALCÃO:' : '✅ JÁ NA MESA:')}</small>
+              <small style="color: #27ae60; font-weight: 900; text-transform: uppercase; letter-spacing: 0.5px; display:block; margin-bottom:5px;">${isFuncionario ? '✅ JÁ ENTREGUE:' : (isDelivery ? (isAguardando ? (isRetirada ? '✅ JÁ RETIRADO:' : '✅ JÁ ENTREGUE:') : (isRetirada ? '🛍️ PRONTO NO BALCÃO:' : '🛵 A CAMINHO:')) : (isBalcao ? '✅ NO BALCÃO:' : '✅ JÁ NA MESA:'))}</small>
               ${itensEntregues.map(item => `
                 <div class="pedido-item" style="border-left:4px solid #27ae60; background:#f0fff4; border-radius:6px; padding:4px 10px; margin-bottom:4px; text-decoration: line-through;">
                   <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -9188,6 +9217,7 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
 
   const isDelivery = (pedidoParaFecharAdmin.garcom_id === 'DELIVERY');
   const isBalcao = isPedidoBalcao(pedidoParaFecharAdmin);
+  const isFuncionarioPreCheck = !!pedidoParaFecharAdmin.is_funcionario || (pedidoParaFecharAdmin.mesa_tipo === 'funcionario') || /^(func|staff|f-)/i.test(pedidoParaFecharAdmin.mesa_numero || '');
 
   // --- TRAVA DE COZINHA E CHURRASQUEIRA INTELIGENTE ---
   // Filtra itens pendentes (EM PREPARO) que SÃO da cozinha ou churrasqueira
@@ -9218,13 +9248,15 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
       `;
     }).join('');
 
-    const tituloModal = `${setorNome} EM ANDAMENTO`;
-    const perguntaTexto = isBalcao 
-      ? `Este pedido de <strong>BALCÃO</strong> possui <strong>${itensCozinhaEmPreparo.length} item(ns)</strong> em preparo na cozinha/churrasqueira.<br><br>Deseja <strong>fechar o pedido agora</strong> ou <strong>aguardar o preparo</strong>?`
-      : `Existem <strong>${itensCozinhaEmPreparo.length} itens</strong> sendo preparados agora.<br>Deseja fechar a conta mesmo assim?`;
+    const tituloModal = isFuncionarioPreCheck ? `${setorNome} EM PREPARO` : `${setorNome} EM ANDAMENTO`;
+    const perguntaTexto = isFuncionarioPreCheck
+      ? `Este colaborador ainda possui <strong>${itensCozinhaEmPreparo.length} item(ns)</strong> em preparo.<br><br>Deseja <strong>acertar a diária e encerrar</strong> mesmo assim?`
+      : (isBalcao 
+        ? `Este pedido de <strong>BALCÃO</strong> possui <strong>${itensCozinhaEmPreparo.length} item(ns)</strong> em preparo na cozinha/churrasqueira.<br><br>Deseja <strong>fechar o pedido agora</strong> ou <strong>aguardar o preparo</strong>?`
+        : `Existem <strong>${itensCozinhaEmPreparo.length} itens</strong> sendo preparados agora.<br>Deseja fechar a conta mesmo assim?`);
 
-    const textoConfirmar = isBalcao ? "Sim, Fechar Pedido" : "Sim, Fechar Conta";
-    const textoCancelar = isBalcao ? "Não, Aguardar Preparo" : "Não, Esperar Cozinha";
+    const textoConfirmar = isFuncionarioPreCheck ? "Sim, Acertar Diária" : (isBalcao ? "Sim, Fechar Pedido" : "Sim, Fechar Conta");
+    const textoCancelar = isFuncionarioPreCheck ? "Voltar" : (isBalcao ? "Não, Aguardar Preparo" : "Não, Esperar Cozinha");
 
     const msgHtml = `
       <div style="text-align: center; padding: 10px;">
@@ -9236,7 +9268,7 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
           ${perguntaTexto}
         </p>
         <div style="background: #f8f9fa; padding: 12px 15px; border-radius: 12px; border-left: 4px solid #e74c3c; text-align: left; margin-bottom: 20px; max-height: 150px; overflow-y: auto;">
-          <p style="font-size: 0.8rem; font-weight: bold; color: #e74c3c; margin-bottom: 8px; text-transform: uppercase;">Itens Pendentes:</p>
+          <p style="font-size: 0.8rem; font-weight: bold; color: #e74c3c; margin-bottom: 8px; text-transform: uppercase;">${isFuncionarioPreCheck ? 'Itens ainda em preparo:' : 'Itens Pendentes:'}</p>
           ${listaHtml}
         </div>
       </div>
@@ -9244,7 +9276,7 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
 
     const confirmou = await mostrarConfirmacao(
       msgHtml, 
-      isBalcao ? "Atenção: Balcão com Itens em Preparo" : "Atenção: Pedido Incompleto", 
+      isFuncionarioPreCheck ? "Atenção: Colaborador com Preparo Ativo" : (isBalcao ? "Atenção: Balcão com Itens em Preparo" : "Atenção: Pedido Incompleto"), 
       textoConfirmar, 
       textoCancelar, 
       iconeSetor
@@ -9257,7 +9289,7 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
       }
       return;
     }
-  } else if (itensProntosNaoEntregues.length > 0) {
+  } else if (!isFuncionarioPreCheck && itensProntosNaoEntregues.length > 0) {
     const total = itensProntosNaoEntregues.length;
     const msgProntos = isBalcao
       ? `✅ A COZINHA/CHURRASQUEIRA já finalizou tudo! Há ${total} item(ns) pronto(s) aguardando entrega ao cliente. Deseja finalizar o pedido de Balcão agora?`
@@ -13504,21 +13536,49 @@ async function abrirModalOpcoes(pedidoId) {
   
   let htmlItens = '';
   if (itensPendentes.length > 0) {
-    htmlItens += `<small style="color: #e74c3c; font-weight: 900; display:block; margin-bottom:5px;">⏳ PENDENTES:</small>`;
+    htmlItens += `<small style="color: ${isFuncionario ? '#8e44ad' : '#e74c3c'}; font-weight: 900; display:block; margin-bottom:5px;">${isFuncionario ? '💼 CONSUMO NO TURNO:' : '⏳ PENDENTES:'}</small>`;
     itensPendentes.forEach(i => {
       const isPronto = i.status === 'pronto';
       const isCozinha = isItemParaCozinha(i);
       const isChurrasco = isItemParaChurrasco(i);
+      const emPreparoSetor = !isPronto && (isCozinha || isChurrasco);
+
+      let borderColor = isPronto ? '#2ecc71' : '#e74c3c';
+      let outerBorder = isPronto ? '#d4edda' : '#fee2e2';
+      let rowBg = 'white';
+      let priceColor = isPronto ? '#27ae60' : '#e74c3c';
+      let statusBadgeFunc = '';
+
+      if (isFuncionario) {
+        if (isPronto) {
+          borderColor = '#2ecc71';
+          outerBorder = '#d4edda';
+          priceColor = '#27ae60';
+        } else if (emPreparoSetor) {
+          borderColor = '#e67e22';
+          outerBorder = '#fed7aa';
+          rowBg = '#fffaf0';
+          priceColor = '#d35400';
+          statusBadgeFunc = '<small style="background: #ffedd5; color: #c2410c; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">⏳ EM PREPARO</small>';
+        } else {
+          borderColor = '#8e44ad';
+          outerBorder = '#e9d5ff';
+          rowBg = '#faf5ff';
+          priceColor = '#6b21a8';
+          statusBadgeFunc = '<small style="background: #f3e8ff; color: #7e22ce; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">💼 CONSUMIDO</small>';
+        }
+      }
+
       htmlItens += `
-        <div style="border-left:4px solid ${isPronto ? '#2ecc71' : '#e74c3c'}; background:white; border-radius:8px; padding:8px 12px; margin-bottom:6px; border:1px solid ${isPronto ? '#d4edda' : '#fee2e2'}; display:flex; align-items:center; gap: 10px;">
+        <div style="border-left:4px solid ${borderColor}; background:${rowBg}; border-radius:8px; padding:8px 12px; margin-bottom:6px; border:1px solid ${outerBorder}; display:flex; align-items:center; gap: 10px;">
           <img src="${i.imagem || 'https://placehold.co/50'}" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee;">
           <div style="flex: 1;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start;">
               <span style="font-weight: 700; font-size: 0.9rem;">${i.quantidade}x ${i.nome}</span>
-              <span style="font-size: 0.8rem; font-weight: 900; color: ${isPronto ? '#27ae60' : '#e74c3c'};">R$ ${(i.preco * i.quantidade * (cobrarTaxaNoPedido ? 1.1 : 1)).toFixed(2)}</span>
+              <span style="font-size: 0.8rem; font-weight: 900; color: ${priceColor};">R$ ${(i.preco * i.quantidade * (cobrarTaxaNoPedido ? 1.1 : 1)).toFixed(2)}</span>
             </div>
-            <div style="display: flex; gap: 5px; align-items: center; margin-top: 2px;">
-              ${isPronto ? '<small style="background: #dcfce7; color: #166534; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🔥 PRONTO</small>' : ''}
+            <div style="display: flex; gap: 5px; align-items: center; margin-top: 2px; flex-wrap: wrap;">
+              ${isPronto ? '<small style="background: #dcfce7; color: #166534; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🔥 PRONTO</small>' : statusBadgeFunc}
               ${isCozinha ? '<small style="background: #fee2e2; color: #e74c3c; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🍳 COZINHA</small>' : ''}
               ${isChurrasco ? '<small style="background: #fff3e0; color: #e67e22; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🍢 CHURRASCO</small>' : ''}
             </div>
@@ -13529,7 +13589,7 @@ async function abrirModalOpcoes(pedidoId) {
     });
   }
   if (itensEntregues.length > 0) {
-    let tituloEntregues = isBalcao ? '✅ NO BALCÃO:' : '✅ NA MESA:';
+    let tituloEntregues = isFuncionario ? '✅ JÁ ENTREGUE:' : (isBalcao ? '✅ NO BALCÃO:' : '✅ NA MESA:');
     if (isDelivery) {
         tituloEntregues = isAguardando ? (isRetirada ? '✅ JÁ RETIRADO:' : '✅ ENTREGUE:') : (isRetirada ? '🛍️ PRONTO NO BALCÃO:' : '🛵 A CAMINHO:');
     }
