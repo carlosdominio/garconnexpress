@@ -7204,18 +7204,30 @@ async function atualizarModaisAdminAbertosEmTempoReal() {
               houveMudancaStatus = true;
 
               // ATUALIZAÇÃO DIRETA NO DOM EM TEMPO REAL (SEM PISCAR A TELA)
-              const cardEl = document.getElementById(`card-item-edicao-${novoItem.id}`);
-              const badgeEl = document.getElementById(`badge-item-status-${novoItem.id}`);
+              const cardEl = document.getElementById(`card-item-edicao-db-${novoItem.id}`) || document.getElementById(`card-item-edicao-${novoItem.id}`);
+              const badgeEl = document.getElementById(`badge-item-status-db-${novoItem.id}`) || document.getElementById(`badge-item-status-${novoItem.id}`);
               if (cardEl && badgeEl) {
                 const isEntregue = novoItem.status === 'entregue';
                 const isPronto = novoItem.status === 'pronto';
+                const isFunc = isPedidoFuncionario(pedidoEmEdicao);
                 
-                badgeEl.style.background = isEntregue ? '#dcfce7' : (isPronto ? '#e8f8f5' : '#fef3c7');
-                badgeEl.style.color = isEntregue ? '#166534' : (isPronto ? '#27ae60' : '#92400e');
-                badgeEl.innerHTML = isEntregue ? '✅ Entregue' : (isPronto ? '🔥 Pronto' : '⏳ Pendente');
-                
-                cardEl.style.background = isEntregue ? '#f0fff4' : (isPronto ? '#e8f8f5' : '#ffffff');
-                cardEl.style.borderLeft = isEntregue ? '3px solid #27ae60' : (isPronto ? '3px solid #2ecc71' : '3px solid #e67e22');
+                if (isFunc) {
+                  badgeEl.style.background = isEntregue ? '#dcfce7' : (isPronto ? '#e8f8f5' : '#f3e8ff');
+                  badgeEl.style.color = isEntregue ? '#166534' : (isPronto ? '#27ae60' : '#7e22ce');
+                  badgeEl.style.border = isEntregue ? 'none' : (isPronto ? 'none' : '1px solid #e9d5ff');
+                  badgeEl.innerHTML = isEntregue ? '✅ Entregue' : (isPronto ? '🔥 Pronto' : '💼 CONSUMIDO');
+                  
+                  cardEl.style.background = isEntregue ? '#f0fff4' : (isPronto ? '#e8f8f5' : '#faf5ff');
+                  cardEl.style.borderLeft = isEntregue ? '3px solid #27ae60' : (isPronto ? '3px solid #2ecc71' : '3px solid #8e44ad');
+                } else {
+                  badgeEl.style.background = isEntregue ? '#dcfce7' : (isPronto ? '#e8f8f5' : '#fef3c7');
+                  badgeEl.style.color = isEntregue ? '#166534' : (isPronto ? '#27ae60' : '#92400e');
+                  badgeEl.style.border = 'none';
+                  badgeEl.innerHTML = isEntregue ? '✅ Entregue' : (isPronto ? '🔥 Pronto' : '⏳ Pendente');
+                  
+                  cardEl.style.background = isEntregue ? '#f0fff4' : (isPronto ? '#e8f8f5' : '#ffffff');
+                  cardEl.style.borderLeft = isEntregue ? '3px solid #27ae60' : (isPronto ? '3px solid #2ecc71' : '3px solid #e67e22');
+                }
                 
                 if (isEntregue) {
                   cardEl.style.boxShadow = '0 0 10px rgba(39, 174, 96, 0.4)';
@@ -8348,7 +8360,7 @@ async function atualizarStatus(id, status) {
     setTimeout(() => pedidosCanceladosRecentemente.delete(Number(id)), 20000);
     fecharModalOpcoes();
     if (typeof fecharModalFechamentoAdmin === 'function') fecharModalFechamentoAdmin(true);
-    if (typeof fecharModal === 'function') fecharModal();
+    if (typeof fecharModal === 'function') fecharModal(true);
   }
   
   const isCancel = status === 'cancelado';
@@ -8513,7 +8525,7 @@ async function marcarPedidoEntregue(id) {
       
       const modalEdit = document.getElementById('modal-editar-pedido');
       if (modalEdit && modalEdit.style.display !== 'none' && modalEdit.style.display !== '') {
-        fecharModal();
+        fecharModal(true);
       }
       carregarPedidos();
       return;
@@ -8602,7 +8614,7 @@ async function marcarPedidoEntregue(id) {
           
           const modalEdit = document.getElementById('modal-editar-pedido');
           if (modalEdit && modalEdit.style.display !== 'none' && modalEdit.style.display !== '') {
-            fecharModal();
+            fecharModal(true);
           }
           carregarPedidos();
         }
@@ -8779,8 +8791,33 @@ function abrirModalEdicao(pedido, itens) {
   iniciarAutoRefreshModalAdmin();
 }
 
-function fecharModal() {
-  document.getElementById('modal-edicao').style.display = 'none';
+async function fecharModal(forcar = false) {
+  if (!forcar && (verificarHouveAlteracoesEdicao() || temEdicoesLocaisNaoSalvas)) {
+    const result = await Swal.fire({
+      title: '⚠️ Alterações não salvas',
+      html: `
+        <div style="font-size: 0.95rem; color: #334155; line-height: 1.5; text-align: left;">
+          Você realizou alterações neste pedido que ainda <strong>não foram salvas</strong>.<br><br>
+          Deseja <strong>descartar</strong> as alterações ou <strong>manter / continuar editando</strong>?
+        </div>
+      `,
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonText: '🗑️ Descartar Alterações',
+      confirmButtonColor: '#ef4444',
+      cancelButtonText: '✏️ Manter / Continuar',
+      cancelButtonColor: '#3b82f6',
+      reverseButtons: true,
+      focusCancel: true
+    });
+
+    if (!result.isConfirmed) {
+      return false; // Continua editando
+    }
+  }
+
+  const modalEdicao = document.getElementById('modal-edicao');
+  if (modalEdicao) modalEdicao.style.display = 'none';
   pedidoEmEdicao = null;
   itensEmEdicao = [];
   itensEdicaoSnapshotOriginal = '';
@@ -8795,7 +8832,34 @@ function fecharModal() {
   }
   pararAutoRefreshModalAdmin();
   atualizarEstadoBotaoSalvarEdicao();
+  return true;
 }
+
+function configurarEventosModalEdicao() {
+  const modalEdicaoEl = document.getElementById('modal-edicao');
+  if (modalEdicaoEl && !modalEdicaoEl.dataset.fecharConfigurado) {
+    modalEdicaoEl.dataset.fecharConfigurado = 'true';
+    modalEdicaoEl.addEventListener('click', (e) => {
+      if (e.target === modalEdicaoEl) {
+        fecharModal();
+      }
+    });
+  }
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', configurarEventosModalEdicao);
+} else {
+  configurarEventosModalEdicao();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const modalEdicaoEl = document.getElementById('modal-edicao');
+    if (modalEdicaoEl && (modalEdicaoEl.style.display === 'flex' || modalEdicaoEl.style.display === 'block')) {
+      fecharModal();
+    }
+  }
+});
 
 function renderizarItensEdicao() {
   const container = document.getElementById('itens-atuais');
@@ -8810,18 +8874,54 @@ function renderizarItensEdicao() {
     return (a.id || 0) - (b.id || 0);
   });
 
+  const isFuncionario = Boolean(pedidoEmEdicao && isPedidoFuncionario(pedidoEmEdicao));
+
   container.innerHTML = itensEmEdicao.map((item, index) => {
     const isEntregue = item.status === 'entregue';
+    const isPronto = item.status === 'pronto';
     const infoMenu = cardapio.find(m => m.id === item.menu_id) || {};
     const urlImagem = infoMenu.imagem || 'https://placehold.co/50';
+    const isItemCozinha = isItemParaCozinha(infoMenu);
+    const isItemChurrasco = isItemParaChurrasco(infoMenu);
 
     const precoPadrao = (infoMenu.preco !== undefined && infoMenu.preco !== null) ? parseFloat(infoMenu.preco) : parseFloat(item.preco || 0);
     const precoUnitario = (item.preco !== undefined && item.preco !== null) ? parseFloat(item.preco) : precoPadrao;
     const isPrecoEspecial = Math.abs(precoUnitario - precoPadrao) > 0.001;
 
     const uniqueId = item.id ? 'db-' + item.id : 'new-' + index;
+
+    let bordaItem = isEntregue ? '3px solid #27ae60' : (isPronto ? '3px solid #2ecc71' : (isFuncionario ? '3px solid #8e44ad' : '3px solid #e67e22'));
+    let bgItem = isEntregue ? '#f0fff4' : (isPronto ? '#e8f8f5' : (isFuncionario ? '#faf5ff' : '#ffffff'));
+
+    let badgeStatusHtml = '';
+    if (isFuncionario) {
+      if (isEntregue) {
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: 900; text-transform: uppercase; background: #dcfce7; color: #166534;">✅ Entregue</span>`;
+      } else if (isPronto) {
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: 900; text-transform: uppercase; background: #e8f8f5; color: #27ae60;">🔥 Pronto</span>`;
+      } else {
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: 900; text-transform: uppercase; background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff;">💼 CONSUMIDO</span>`;
+      }
+    } else {
+      if (isEntregue) {
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; text-transform: uppercase; background: #dcfce7; color: #166534;">✅ Entregue</span>`;
+      } else if (isPronto) {
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; text-transform: uppercase; background: #e8f8f5; color: #27ae60;">🔥 Pronto</span>`;
+      } else {
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; text-transform: uppercase; background: #fef3c7; color: #92400e;">⏳ Pendente</span>`;
+      }
+    }
+
+    let badgesSetorHtml = '';
+    if (isItemCozinha) {
+      badgesSetorHtml += `<span style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.6rem; font-weight: 900; background: #fee2e2; color: #e74c3c; border: 1px solid #fecaca;">🍳 Cozinha</span>`;
+    }
+    if (isItemChurrasco) {
+      badgesSetorHtml += `<span style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.6rem; font-weight: 900; background: #fff3e0; color: #e67e22; border: 1px solid #fed7aa;">🍢 Churrasco</span>`;
+    }
+
     return `
-    <div id="card-item-edicao-${uniqueId}" class="item-edicao" style="${isEntregue ? 'background: #f0fff4; border-left: 3px solid #27ae60;' : (item.status === 'pronto' ? 'background: #e8f8f5; border-left: 3px solid #2ecc71;' : 'border-left: 3px solid #e67e22;')} padding: 6px 10px; margin-bottom: 6px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); border: 1px solid #edf2f7; display: flex; flex-direction: column; gap: 4px; transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;">
+    <div id="card-item-edicao-${uniqueId}" class="item-edicao" style="background: ${bgItem}; border-left: ${bordaItem}; padding: 6px 10px; margin-bottom: 6px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); border: 1px solid #edf2f7; display: flex; flex-direction: column; gap: 4px; transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;">
 
       <!-- LINHA 1: CHECKBOX + IMAGEM + NOME + STATUS -->
       <div style="display: flex; align-items: flex-start; gap: 8px;">
@@ -8838,9 +8938,8 @@ function renderizarItensEdicao() {
                     style="background: #fef2f2; color: #ef4444; border: none; width: 22px; height: 22px; border-radius: 5px; cursor: pointer; font-weight: bold; display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 0.7rem;">✕</button>
           </div>
           <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-            <span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; text-transform: uppercase; background: ${isEntregue ? '#dcfce7' : (item.status === 'pronto' ? '#e8f8f5' : '#fef3c7')}; color: ${isEntregue ? '#166534' : (item.status === 'pronto' ? '#27ae60' : '#92400e')}; transition: all 0.3s ease;">
-              ${isEntregue ? '✅ Entregue' : (item.status === 'pronto' ? '🔥 Pronto' : '⏳ Pendente')}
-            </span>
+            ${badgeStatusHtml}
+            ${badgesSetorHtml}
             ${isPrecoEspecial ? `<span style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; background: #dbeafe; color: #1d4ed8; border: 1px solid #bfdbfe;">🏷️ Preço Especial</span>` : ''}
           </div>
         </div>
@@ -9248,7 +9347,7 @@ async function salvarAlteracoes() {
       }
       mostrarToast(infoUpd.toastMsg, 'success');
       
-      fecharModal();
+      fecharModal(true);
       await carregarPedidos(); // Atualiza a lista global de pedidos
 
       if (veioDoFechamento) {
@@ -9281,7 +9380,7 @@ async function confirmarCancelamento() {
     const idCancel = pedidoEmEdicao.id;
     pedidosCanceladosRecentemente.add(Number(idCancel));
     setTimeout(() => pedidosCanceladosRecentemente.delete(Number(idCancel)), 20000);
-    fecharModal();
+    fecharModal(true);
     fecharModalOpcoes();
     pedidoEmEdicao = null;
     itensEmEdicao = [];
@@ -12019,7 +12118,7 @@ async function configurarPusher() {
           fecharModalFechamentoAdmin(true);
         }
         if (pedidoEmEdicao && String(pedidoEmEdicao.id) === String(data.pedido_id)) {
-          fecharModal();
+          fecharModal(true);
         }
         const infoCanc = montarDadosNotificacaoCancelamento(data, nMesa, pedMemEvt);
         adicionarNotificacao(infoCanc.sinoTitulo, infoCanc.sinoDesc, infoCanc.sinoIcone);
@@ -13696,12 +13795,6 @@ async function abrirModalOpcoes(pedidoId) {
           borderColor = '#2ecc71';
           outerBorder = '#d4edda';
           priceColor = '#27ae60';
-        } else if (emPreparoSetor) {
-          borderColor = '#e67e22';
-          outerBorder = '#fed7aa';
-          rowBg = '#fffaf0';
-          priceColor = '#d35400';
-          statusBadgeFunc = '<small style="background: #ffedd5; color: #c2410c; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">⏳ EM PREPARO</small>';
         } else {
           borderColor = '#8e44ad';
           outerBorder = '#e9d5ff';

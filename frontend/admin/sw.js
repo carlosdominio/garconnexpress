@@ -1,4 +1,4 @@
-const CACHE_NAME = 'admin-cache-v30'; // PWA do Admin
+const CACHE_NAME = 'admin-cache-v31'; // PWA do Admin
 const urlsToCache = [
   'index.html',
   'style.css',
