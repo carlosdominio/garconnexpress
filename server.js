@@ -4916,7 +4916,7 @@ app.put('/api/pedidos/:id/taxa', isAuthenticated, async (req, res) => {
   const { cobrar_taxa } = req.body;
   try {
     const pedidoOriginal = (await query("SELECT p.mesa_id, p.garcom_id, p.taxa_entrega, p.acrescimo, p.desconto, m.numero as mesa_numero FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.id = ?", [id])).rows[0];
-    const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
+    const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
     const subtotal = todosItens.reduce((sum, i) => sum + (i.preco * i.quantidade), 0);
     const isDelivery = pedidoOriginal && (pedidoOriginal.garcom_id === 'DELIVERY' || String(pedidoOriginal.mesa_numero).toUpperCase().includes('DELIVERY'));
     const taxaEntrega = isDelivery ? parseFloat(pedidoOriginal.taxa_entrega !== undefined && pedidoOriginal.taxa_entrega !== null ? pedidoOriginal.taxa_entrega : 3.00) : 0;
@@ -4972,7 +4972,7 @@ app.put('/api/pedidos/:id/ajustes', isAuthenticated, async (req, res) => {
       return res.status(404).json({ error: "Pedido não encontrado" });
     }
 
-    const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
+    const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
     const subtotal = todosItens.reduce((sum, i) => sum + (i.preco * i.quantidade), 0);
     const isDelivery = pedidoOriginal && (pedidoOriginal.garcom_id === 'DELIVERY' || String(pedidoOriginal.mesa_numero).toUpperCase().includes('DELIVERY'));
     const taxaDelivery = isDelivery ? parseFloat(pedidoOriginal.taxa_entrega !== undefined && pedidoOriginal.taxa_entrega !== null ? pedidoOriginal.taxa_entrega : 3.00) : 0;
@@ -6182,6 +6182,9 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
   const { id } = req.params;
   const { itens: rawItens, observacao } = req.body;
   try {
+    if (!Array.isArray(rawItens)) {
+      return res.status(400).json({ error: 'Lista de itens inválida.' });
+    }
     // Filtra para manter apenas itens com quantidade > 0 (itens zerados são tratados como excluídos pelo usuário)
     const itens = (rawItens || [])
       .filter(i => i && Number(i.quantidade) > 0)
@@ -6909,7 +6912,7 @@ app.put('/api/pedidos/:id/transferir', isAuthenticated, async (req, res) => {
     
     if (isGarcomReal) {
       // Ativa a taxa de 10% automaticamente e recalcula o total
-      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE CAST(i.pedido_id AS TEXT) = CAST(? AS TEXT)", [id])).rows;
+      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE CAST(i.pedido_id AS TEXT) = CAST(? AS TEXT)", [id])).rows;
       const subtotal = todosItens.reduce((sum, i) => sum + ((parseFloat(i.preco) || 0) * i.quantidade), 0);
       const taxaMultiplicador = await getTaxaServicoMultiplicador();
       const total = Math.round(subtotal * taxaMultiplicador * 100) / 100;
@@ -7037,7 +7040,7 @@ const transferirMesaServerHandler = async (req, res) => {
       // Consolidação de itens duplicados (mesmo menu_id, observação, status e preço)
       await consolidarItensPedido(pedidoDestino.id);
 
-      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE (i.pedido_id = ? OR CAST(i.pedido_id AS TEXT) = ?) AND (i.status IS NULL OR LOWER(i.status) != 'cancelado')", [pedidoDestino.id, String(pedidoDestino.id)])).rows;
+      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE (i.pedido_id = ? OR CAST(i.pedido_id AS TEXT) = ?) AND (i.status IS NULL OR LOWER(i.status) != 'cancelado')", [pedidoDestino.id, String(pedidoDestino.id)])).rows;
       const subtotal = todosItens.reduce((sum, i) => sum + ((parseFloat(i.preco) || 0) * i.quantidade), 0);
       const cobrarTaxa = (pedidoDestino.cobrar_taxa == 1 || pedidoDestino.cobrar_taxa === true);
       const taxaMultiplicador = cobrarTaxa ? await getTaxaServicoMultiplicador() : 1;

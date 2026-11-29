@@ -3596,8 +3596,9 @@ async function verItensDaMesa(isSilencioso = false) {
   if (!isSilencioso) showLoading(true, 'Carregando itens...');
   try {
     const resPedido = await fetch(`/api/pedidos/mesa/${mesaAtual.id}`);
+    if (!resPedido.ok) throw new Error(`HTTP ${resPedido.status}`);
     pedidoAbertoNaMesa = await resPedido.json();
-    if (!pedidoAbertoNaMesa) {
+    if (!pedidoAbertoNaMesa || !pedidoAbertoNaMesa.id) {
       if (!isSilencioso) showLoading(false);
       return await mostrarAlerta("Nenhum pedido ativo.", "Aviso", "⚠️");
     }
@@ -3607,8 +3608,10 @@ async function verItensDaMesa(isSilencioso = false) {
       itens = pedidoAbertoNaMesa.itens;
     } else {
       const resItens = await fetch(`/api/pedidos/${pedidoAbertoNaMesa.id}/itens`);
+      if (!resItens.ok) throw new Error(`HTTP ${resItens.status}`);
       itens = await resItens.json();
     }
+    if (!Array.isArray(itens)) throw new Error('Resposta inválida ao carregar itens.');
     if (!isSilencioso) showLoading(false);
     
     // Inicialização do estado de edição local se não for silêncio

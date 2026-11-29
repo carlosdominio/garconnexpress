@@ -1145,10 +1145,13 @@ module.exports = (ctx) => {
 
   // PUT /api/pedidos/:id/atualizar-itens
 
-  router.put('/:id/atualizar-itens', isAuthenticated, async (req, res) => {
+  router.put('/:id/atualizar-itens', ensureDbInitialized, isAuthenticated, async (req, res) => {
     const { id } = req.params;
     const { itens: rawItens, observacao } = req.body;
     try {
+      if (!Array.isArray(rawItens)) {
+        return res.status(400).json({ error: 'Lista de itens inválida.' });
+      }
       // Filtra para manter apenas itens com quantidade > 0 (itens zerados são tratados como excluídos pelo usuário)
       const itens = (rawItens || [])
         .filter(i => i && Number(i.quantidade) > 0)
@@ -1390,7 +1393,7 @@ module.exports = (ctx) => {
   });
 
   // PUT /api/pedidos/:id/adicionar
-  router.put('/:id/adicionar', isAuthenticated, async (req, res) => {
+  router.put('/:id/adicionar', ensureDbInitialized, isAuthenticated, async (req, res) => {
     const { id } = req.params;
     const { itens, cobrar_taxa, observacao } = req.body;
     try {
@@ -1732,7 +1735,7 @@ module.exports = (ctx) => {
       const isGarcomReal = garcom_id && garcom_id !== 'ADMIN' && garcom_id !== 'DELIVERY';
       
       if (isGarcomReal) {
-        const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE CAST(i.pedido_id AS TEXT) = CAST(? AS TEXT)", [id])).rows;
+        const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE CAST(i.pedido_id AS TEXT) = CAST(? AS TEXT)", [id])).rows;
         const subtotal = todosItens.reduce((sum, i) => sum + ((parseFloat(i.preco) || 0) * i.quantidade), 0);
         const taxaMultiplicador = await getTaxaServicoMultiplicador();
         const total = Math.round(subtotal * taxaMultiplicador * 100) / 100;
@@ -1864,7 +1867,7 @@ module.exports = (ctx) => {
         // Consolidação de itens duplicados (mesmo menu_id, observação, status e preço)
         await consolidarItensPedido(pedidoDestino.id);
 
-        const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE (i.pedido_id = ? OR CAST(i.pedido_id AS TEXT) = ?) AND (i.status IS NULL OR LOWER(i.status) != 'cancelado')", [pedidoDestino.id, String(pedidoDestino.id)])).rows;
+        const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE (i.pedido_id = ? OR CAST(i.pedido_id AS TEXT) = ?) AND (i.status IS NULL OR LOWER(i.status) != 'cancelado')", [pedidoDestino.id, String(pedidoDestino.id)])).rows;
         const subtotal = todosItens.reduce((sum, i) => sum + ((parseFloat(i.preco) || 0) * i.quantidade), 0);
         const cobrarTaxa = (pedidoDestino.cobrar_taxa == 1 || pedidoDestino.cobrar_taxa === true);
         const taxaMultiplicador = cobrarTaxa ? await getTaxaServicoMultiplicador() : 1;
@@ -2192,7 +2195,7 @@ module.exports = (ctx) => {
     const { cobrar_taxa } = req.body;
     try {
       const pedidoOriginal = (await query("SELECT p.mesa_id, p.garcom_id, p.taxa_entrega, p.acrescimo, p.desconto, m.numero as mesa_numero FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.id = ?", [id])).rows[0];
-      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
+      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
       const subtotal = todosItens.reduce((sum, i) => sum + (i.preco * i.quantidade), 0);
       const isDelivery = pedidoOriginal && (pedidoOriginal.garcom_id === 'DELIVERY' || String(pedidoOriginal.mesa_numero).toUpperCase().includes('DELIVERY'));
       const taxaEntrega = isDelivery ? parseFloat(pedidoOriginal.taxa_entrega !== undefined && pedidoOriginal.taxa_entrega !== null ? pedidoOriginal.taxa_entrega : 3.00) : 0;
@@ -2249,7 +2252,7 @@ module.exports = (ctx) => {
         return res.status(404).json({ error: "Pedido não encontrado" });
       }
 
-      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco) as preco FROM pedido_itens i JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
+      const todosItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ? AND LOWER(COALESCE(i.status, 'pendente')) != 'cancelado'", [id])).rows;
       const subtotal = todosItens.reduce((sum, i) => sum + (i.preco * i.quantidade), 0);
       const isDelivery = pedidoOriginal && (pedidoOriginal.garcom_id === 'DELIVERY' || String(pedidoOriginal.mesa_numero).toUpperCase().includes('DELIVERY'));
       const taxaDelivery = isDelivery ? parseFloat(pedidoOriginal.taxa_entrega !== undefined && pedidoOriginal.taxa_entrega !== null ? pedidoOriginal.taxa_entrega : 3.00) : 0;
