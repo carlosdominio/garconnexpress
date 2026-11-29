@@ -5,8 +5,11 @@ const {
   resumirSetoresItens
 } = require('../utils/setores');
 
-module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, checkAndNotifyDelayedOrders, isAdmin, isAuthenticated) => {
+module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, checkAndNotifyDelayedOrders, isAdmin, isAuthenticated, isPostgres) => {
   const router = express.Router();
+  const isPostgresDb = (typeof isPostgres !== 'undefined' && isPostgres !== null)
+    ? isPostgres
+    : (!!process.env.VERCEL || (!!(process.env.DATABASE_URL || process.env.POSTGRES_URL) && (process.env.NODE_ENV === 'production' || process.env.FORCE_POSTGRES_LOCAL === 'true')));
 
   router.post('/', ensureDbInitialized, isAuthenticated, async (req, res) => { 
     try {
@@ -17,6 +20,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         tipo = 'comanda';
       }
       const isFuncionario = (req.body.is_funcionario || tipo === 'funcionario' || /^(func|staff|f-)/i.test(numOuNome)) ? 1 : 0;
+      const valFuncDb = isPostgresDb ? (isFuncionario ? true : false) : (isFuncionario ? 1 : 0);
       const funcionarioNome = req.body.funcionario_nome 
         ? String(req.body.funcionario_nome).trim() 
         : (isFuncionario ? numOuNome.replace(/^((funcion[aá]rio|func|staff|f-|comanda\s*mesa|comanda\s*balc[aã]o|comanda|mesa|balc[aã]o)\s*:?\s*)+/gi, '').trim() : null);
@@ -42,7 +46,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         // Se a mesa/comanda já existe e está livre, aproveita ela imediatamente
         if (row.status === 'livre') {
           if (isFuncionario) {
-            await query('UPDATE mesas SET is_funcionario = ?, funcionario_nome = ? WHERE id = ?', [isFuncionario, funcionarioNome, row.id]).catch(() => {});
+            await query('UPDATE mesas SET is_funcionario = ?, funcionario_nome = ? WHERE id = ?', [valFuncDb, funcionarioNome, row.id]).catch(() => {});
           }
           await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
           return res.json({ success: true, id: row.id, numero: numOuNome, tipo: row.tipo || tipo, is_comanda: isComanda, is_funcionario: isFuncionario, funcionario_nome: funcionarioNome });
@@ -52,13 +56,13 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
 
       let ins;
       try {
-        ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, is_funcionario, funcionario_nome, status, created_at) VALUES (?, ?, ?, ?, ?, 'livre', CURRENT_TIMESTAMP) RETURNING id", [numOuNome, tipo, isComanda, isFuncionario, funcionarioNome]);
+        ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, is_funcionario, funcionario_nome, status, created_at) VALUES (?, ?, ?, ?, ?, 'livre', CURRENT_TIMESTAMP) RETURNING id", [numOuNome, tipo, isComanda, valFuncDb, funcionarioNome]);
       } catch (e) {
         try {
-          ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, is_funcionario, funcionario_nome, status, created_at) VALUES (?, ?, ?, ?, ?, 'livre', CURRENT_TIMESTAMP)", [numOuNome, tipo, isComanda, isFuncionario, funcionarioNome]);
+          ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, is_funcionario, funcionario_nome, status, created_at) VALUES (?, ?, ?, ?, ?, 'livre', CURRENT_TIMESTAMP)", [numOuNome, tipo, isComanda, valFuncDb, funcionarioNome]);
         } catch (e2) {
           try {
-            ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, is_funcionario, funcionario_nome, status) VALUES (?, ?, ?, ?, ?, 'livre')", [numOuNome, tipo, isComanda, isFuncionario, funcionarioNome]);
+            ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, is_funcionario, funcionario_nome, status) VALUES (?, ?, ?, ?, ?, 'livre')", [numOuNome, tipo, isComanda, valFuncDb, funcionarioNome]);
           } catch (e3) {
             ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, status) VALUES (?, ?, ?, 'livre')", [numOuNome, tipo, isComanda]);
           }
@@ -172,9 +176,11 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
 
       const fnSalvar = req.body.funcionario_nome || (isFuncRenom ? nomeParaValidar : null);
 
+      const valFuncRenom = isPostgresDb ? 'TRUE' : '1';
+
       // 1. Atualiza na tabela mesas por ID ou por número
       if (isFuncRenom) {
-        await query('UPDATE mesas SET numero = ?, funcionario_nome = ?, is_funcionario = 1 WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)', [novoNome, fnSalvar, mesaId, mesaId]);
+        await query(`UPDATE mesas SET numero = ?, funcionario_nome = ?, is_funcionario = ${valFuncRenom} WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)`, [novoNome, fnSalvar, mesaId, mesaId]);
       } else {
         await query('UPDATE mesas SET numero = ? WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)', [novoNome, mesaId, mesaId]);
       }
@@ -183,7 +189,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
       if (pedidoId) {
         try {
           if (isFuncRenom) {
-            await query('UPDATE pedidos SET mesa_numero = ?, funcionario_nome = ?, is_funcionario = 1 WHERE id = ?', [novoNome, fnSalvar, pedidoId]);
+            await query(`UPDATE pedidos SET mesa_numero = ?, funcionario_nome = ?, is_funcionario = ${valFuncRenom} WHERE id = ?`, [novoNome, fnSalvar, pedidoId]);
           } else {
             await query('UPDATE pedidos SET mesa_numero = ? WHERE id = ?', [novoNome, pedidoId]);
           }
@@ -193,7 +199,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
       // 3. Atualiza nos pedidos ativos desta mesa
       try {
         if (isFuncRenom) {
-          await query("UPDATE pedidos SET mesa_numero = ?, funcionario_nome = ?, is_funcionario = 1 WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_numero AS TEXT) = CAST(? AS TEXT)) AND status NOT IN ('entregue', 'cancelado')", [novoNome, fnSalvar, mesaId, mesaId]);
+          await query(`UPDATE pedidos SET mesa_numero = ?, funcionario_nome = ?, is_funcionario = ${valFuncRenom} WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_numero AS TEXT) = CAST(? AS TEXT)) AND status NOT IN ('entregue', 'cancelado')`, [novoNome, fnSalvar, mesaId, mesaId]);
         } else {
           await query("UPDATE pedidos SET mesa_numero = ? WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_numero AS TEXT) = CAST(? AS TEXT)) AND status NOT IN ('entregue', 'cancelado')", [novoNome, mesaId, mesaId]);
         }

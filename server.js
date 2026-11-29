@@ -6692,14 +6692,16 @@ app.put('/api/pedidos/:id/solicitar-fechamento', isAuthenticated, async (req, re
     const isBalcaoImediatoFlag = Boolean(Number(balcao_imediato) === 1 || balcao_imediato === true || (pStatusAtual && Number(pStatusAtual.balcao_imediato) === 1));
     const isFinalizacaoDireta = Boolean(finalizacao_direta === true || finalizacao_direta === 'true' || isBalcaoImediatoFlag);
 
+    const valCobrarTaxa = req.body.cobrar_taxa !== undefined ? (isPostgres ? Boolean(req.body.cobrar_taxa) : (req.body.cobrar_taxa ? 1 : 0)) : (isPostgres ? true : 1);
+
     if (isFinalizacaoDireta) {
       // Fechamento direto pelo Admin ou venda de Balcão: grava dados financeiros sem emitir alerta intermediário de "aguardando fechamento"
       await query(`UPDATE pedidos SET forma_pagamento = ?, desconto = ?, acrescimo = ?, valor_recebido = ?, troco = ?, total = ?, num_pessoas = ?, valor_por_pessoa = ?, cobrar_taxa = ?, pagamentos_detalhados = ?, cliente_telefone = COALESCE(?, cliente_telefone), balcao_imediato = COALESCE(?, balcao_imediato) WHERE id = ?`,
-        [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, (req.body.cobrar_taxa !== undefined ? (req.body.cobrar_taxa ? 1 : 0) : 1), pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
+        [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, valCobrarTaxa, pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
     } else {
       // Ativa fechamento_liberado quando o garçom processa a solicitação
       await query(`UPDATE pedidos SET status = 'aguardando_fechamento', forma_pagamento = ?, desconto = ?, acrescimo = ?, valor_recebido = ?, troco = ?, total = ?, num_pessoas = ?, valor_por_pessoa = ?, cobrar_taxa = ?, fechamento_liberado = TRUE, fechamento_solicitado_em = COALESCE(fechamento_solicitado_em, CURRENT_TIMESTAMP), pagamentos_detalhados = ?, cliente_telefone = COALESCE(?, cliente_telefone), balcao_imediato = COALESCE(?, balcao_imediato) WHERE id = ?`, 
-        [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, (req.body.cobrar_taxa !== undefined ? (req.body.cobrar_taxa ? 1 : 0) : 1), pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
+        [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, valCobrarTaxa, pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
     }
     
     if (is_funcionario || (formaPagamentoFinal && formaPagamentoFinal.includes('Diária'))) {
@@ -7601,7 +7603,7 @@ app.delete('/api/garcons/:id', isAdmin, async (req, res) => {
 });
 
 // --- ROTAS MODULARIZADAS (REFATORAÇÃO SOLID) ---
-const mesasRouter = require('./routes/mesas')(query, ensureDbInitialized, safePusherTrigger, notifyStatus, checkAndNotifyDelayedOrders, isAdmin, isAuthenticated);
+const mesasRouter = require('./routes/mesas')(query, ensureDbInitialized, safePusherTrigger, notifyStatus, checkAndNotifyDelayedOrders, isAdmin, isAuthenticated, isPostgres);
 app.use('/api/mesas', mesasRouter);
 
 // Contexto compartilhado para todos os novos routers

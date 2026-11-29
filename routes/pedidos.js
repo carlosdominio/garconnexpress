@@ -190,7 +190,7 @@ module.exports = (ctx) => {
       let pedidosRes;
       try {
         pedidosRes = await query(`
-          SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, COALESCE(p.mesa_numero, m.numero) as mesa_numero, m.tipo as mesa_tipo, (CASE WHEN COALESCE(p.is_comanda, 0) = 1 OR COALESCE(m.is_comanda, 0) = 1 THEN 1 ELSE 0 END) as is_comanda, COALESCE(p.is_funcionario, m.is_funcionario, 0) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
+          SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, COALESCE(p.mesa_numero, m.numero) as mesa_numero, m.tipo as mesa_tipo, (CASE WHEN COALESCE(p.is_comanda, 0) = 1 OR COALESCE(m.is_comanda, 0) = 1 THEN 1 ELSE 0 END) as is_comanda, (CASE WHEN CAST(p.is_funcionario AS TEXT) IN ('1', 'true', 't') OR CAST(m.is_funcionario AS TEXT) IN ('1', 'true', 't') THEN 1 ELSE 0 END) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
           FROM pedidos p 
           LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
           LEFT JOIN garcons g ON p.garcom_id = g.usuario
@@ -201,13 +201,13 @@ module.exports = (ctx) => {
         console.warn("Query com fallback em ativos-detalhado:", e.message);
         try {
           if (isPostgres) {
-            await query("ALTER TABLE mesas ADD COLUMN IF NOT EXISTS tipo TEXT DEFAULT 'mesa'; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS mesa_numero TEXT; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS is_comanda INTEGER DEFAULT 0; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS is_funcionario INTEGER DEFAULT 0; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS funcionario_nome TEXT;");
+            await query("ALTER TABLE mesas ADD COLUMN IF NOT EXISTS tipo TEXT DEFAULT 'mesa'; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS mesa_numero TEXT; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS is_comanda INTEGER DEFAULT 0; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS is_funcionario BOOLEAN DEFAULT FALSE; ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS funcionario_nome TEXT;");
           }
         } catch (migErr) {}
         
         try {
           pedidosRes = await query(`
-            SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, 'mesa' as mesa_tipo, COALESCE(p.is_funcionario, m.is_funcionario, 0) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
+            SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, 'mesa' as mesa_tipo, (CASE WHEN CAST(p.is_funcionario AS TEXT) IN ('1', 'true', 't') OR CAST(m.is_funcionario AS TEXT) IN ('1', 'true', 't') THEN 1 ELSE 0 END) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
             FROM pedidos p 
             LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
             LEFT JOIN garcons g ON p.garcom_id = g.usuario
@@ -1019,7 +1019,7 @@ module.exports = (ctx) => {
         // 5. UPDATE mesa e código de acesso
         if (mesa_id) {
           if (isFuncionario) {
-            await tx("UPDATE mesas SET status = 'ocupada', garcom_id = ?, is_funcionario = 1, funcionario_nome = COALESCE(funcionario_nome, ?) WHERE id = ?", [garcom_id, funcNome, mesaIdNum]).catch(() => {});
+            await tx(`UPDATE mesas SET status = 'ocupada', garcom_id = ?, is_funcionario = ${isPostgres ? 'TRUE' : '1'}, funcionario_nome = COALESCE(funcionario_nome, ?) WHERE id = ?`, [garcom_id, funcNome, mesaIdNum]).catch(() => {});
           } else {
             await tx("UPDATE mesas SET status = 'ocupada', garcom_id = ? WHERE id = ?", [garcom_id, mesaIdNum]);
           }
@@ -1575,12 +1575,14 @@ module.exports = (ctx) => {
       const isBalcaoImediatoFlag = Boolean(Number(balcao_imediato) === 1 || balcao_imediato === true);
       const isFinalizacaoDireta = Boolean(finalizacao_direta === true || finalizacao_direta === 'true' || isBalcaoImediatoFlag);
 
+      const valCobrarTaxa = req.body.cobrar_taxa !== undefined ? (isPostgres ? Boolean(req.body.cobrar_taxa) : (req.body.cobrar_taxa ? 1 : 0)) : (isPostgres ? true : 1);
+
       if (isFinalizacaoDireta) {
         await query(`UPDATE pedidos SET forma_pagamento = ?, desconto = ?, acrescimo = ?, valor_recebido = ?, troco = ?, total = ?, num_pessoas = ?, valor_por_pessoa = ?, cobrar_taxa = ?, pagamentos_detalhados = ?, cliente_telefone = COALESCE(?, cliente_telefone), balcao_imediato = COALESCE(?, balcao_imediato) WHERE id = ?`, 
-          [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, (req.body.cobrar_taxa !== undefined ? (req.body.cobrar_taxa ? 1 : 0) : 1), pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
+          [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, valCobrarTaxa, pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
       } else {
         await query(`UPDATE pedidos SET status = 'aguardando_fechamento', forma_pagamento = ?, desconto = ?, acrescimo = ?, valor_recebido = ?, troco = ?, total = ?, num_pessoas = ?, valor_por_pessoa = ?, cobrar_taxa = ?, fechamento_liberado = TRUE, fechamento_solicitado_em = COALESCE(fechamento_solicitado_em, CURRENT_TIMESTAMP), pagamentos_detalhados = ?, cliente_telefone = COALESCE(?, cliente_telefone), balcao_imediato = COALESCE(?, balcao_imediato) WHERE id = ?`, 
-          [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, (req.body.cobrar_taxa !== undefined ? (req.body.cobrar_taxa ? 1 : 0) : 1), pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
+          [formaPagamentoFinal, desconto || 0, acrescimo || 0, valor_recebido || 0, troco || 0, totalFinal, num_pessoas || 1, valor_por_pessoa || totalFinal, valCobrarTaxa, pagamentosStr, cliente_telefone || null, balcao_imediato ? 1 : 0, id]);
       
         if (mesa_id) await query("UPDATE mesas SET status = 'fechando' WHERE id = ?", [mesa_id]);
         await notifyStatus(id, mesa_id, 'aguardando_fechamento');
