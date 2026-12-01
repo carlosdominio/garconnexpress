@@ -1,5 +1,7 @@
 const express = require('express');
 const {
+  normalizarDataIsoUtc,
+  normalizarTimestampsItens,
   pickMinIsoTimestamp,
   mapearCreatedAtParaReinsercao
 } = require('../utils/setores');
@@ -244,14 +246,19 @@ module.exports = (ctx) => {
       const pedidoIds = pedidos.map(p => p.id);
       const placeholders = pedidoIds.map(() => '?').join(',');
       const itensRes = await query(`
+        SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
+        FROM pedido_itens pi
+        LEFT JOIN menu m ON pi.menu_id = m.id
+        WHERE pi.pedido_id IN (${placeholders})
+      `, pedidoIds).catch(() => query(`
         SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
         FROM pedido_itens pi
         LEFT JOIN menu m ON pi.menu_id = m.id
         WHERE pi.pedido_id IN (${placeholders})
-      `, pedidoIds);
+      `, pedidoIds));
 
       const itensMap = {};
-      itensRes.rows.forEach(item => {
+      normalizarTimestampsItens(itensRes.rows).forEach(item => {
         if (!itensMap[item.pedido_id]) itensMap[item.pedido_id] = [];
         itensMap[item.pedido_id].push(item);
       });
@@ -525,9 +532,13 @@ module.exports = (ctx) => {
   // GET /api/pedidos/mesa/:mesaId
   router.get('/mesa/:mesaId', ensureDbInitialized, isAuthenticated, async (req, res) => { 
     try {
-      const pedidoRes = await query(`SELECT * FROM pedidos WHERE mesa_id = ? AND status NOT IN ('entregue', 'cancelado', 'rascunho') ORDER BY created_at DESC LIMIT 1`, [req.params.mesaId]);
+      const pedidoRes = await query(`SELECT p.*, CAST(p.created_at AS TEXT) as created_str FROM pedidos p WHERE mesa_id = ? AND status NOT IN ('entregue', 'cancelado', 'rascunho') ORDER BY created_at DESC LIMIT 1`, [req.params.mesaId]);
       const pedido = pedidoRes.rows[0] || null;
       if (pedido) {
+        if (pedido.created_str || pedido.created_at) {
+          pedido.created_at = normalizarDataIsoUtc(pedido.created_str || pedido.created_at) || pedido.created_at;
+          delete pedido.created_str;
+        }
         if (typeof consolidarItensPedido === 'function') {
           try { await consolidarItensPedido(pedido.id); } catch (eCons) {
             console.warn('⚠️ Aviso ao consolidar itens em /mesa/:mesaId:', eCons.message);
@@ -535,8 +546,8 @@ module.exports = (ctx) => {
         }
         try {
           // FIX #4: LEFT JOIN para não esconder itens cujo menu foi removido
-          const itensRes = await query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]);
-          pedido.itens = itensRes.rows || [];
+          const itensRes = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]));
+          pedido.itens = normalizarTimestampsItens(itensRes.rows);
         } catch (itemErr) {
           // FIX #3: nunca mascarar falha de SQL com pedido.itens = [] quando há itens
           console.error('❌ Erro ao anexar itens ao pedido de mesa:', itemErr.message);
@@ -597,8 +608,8 @@ module.exports = (ctx) => {
       const pedidoRes = await query("SELECT garcom_id FROM pedidos WHERE id = ?", [req.params.id]);
       if (pedidoRes.rows.length === 0) return res.status(404).json({ error: 'Pedido não encontrado' });
       await consolidarItensPedido(req.params.id);
-      const result = await query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]);
-      res.json(result.rows);
+      const result = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]));
+      res.json(normalizarTimestampsItens(result.rows));
     } catch (error) {
       console.error('Erro ao buscar itens do pedido:', error);
       res.status(500).json({ error: error.message });
@@ -1266,24 +1277,24 @@ module.exports = (ctx) => {
       const temPendente = (itens || []).some(i => i.status === 'pendente' || i.status === 'pronto');
       const novoStatusPedido = temPendente ? 'recebido' : 'servido';
 
-      // Se já tinha itens pendentes antes da edição, preserva o tempo já contado (não zera o created_at)
-      // Se não havia pendentes e agora há novos itens, inicia o cronômetro para os novos itens (created_at = agora)
+      // Se houver novos itens adicionados ou substituídos, reseta o cronômetro para os novos itens (created_at = agora)
       if (temPendente) {
-        if (jaTinhaPendenteAntes) {
-          await executarUpdateAberturaMesa(
-            query,
-            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-            [total, novoStatusPedido, obsFinalEdicao, id],
-            [total, novoStatusPedido, obsFinalEdicao, id]
-          );
-        } else {
+        const deveZerarCronometro = (adicionados || []).length > 0 || (substituicoes || []).length > 0 || !jaTinhaPendenteAntes;
+        if (deveZerarCronometro) {
           await executarUpdateAberturaMesa(
             query,
             "UPDATE pedidos SET total = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
             "UPDATE pedidos SET total = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
             [total, novoStatusPedido, agora, obsFinalEdicao, id],
             [total, novoStatusPedido, agora, obsFinalEdicao, id]
+          );
+        } else {
+          await executarUpdateAberturaMesa(
+            query,
+            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+            [total, novoStatusPedido, obsFinalEdicao, id],
+            [total, novoStatusPedido, obsFinalEdicao, id]
           );
         }
 
@@ -1446,7 +1457,7 @@ module.exports = (ctx) => {
         const exist = await query('SELECT id, quantidade, preco FROM pedido_itens WHERE pedido_id = ? AND menu_id = ? AND observacao = ? AND status = ? AND ABS(COALESCE(preco, ?) - ?) < 0.01', [id, item.menu_id, item.observacao || '', 'pendente', precoFinal, precoFinal]);
         if (exist.rows.length > 0) {
           try {
-            await query('UPDATE pedido_itens SET quantidade = ?, created_at = COALESCE(created_at, ?) WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, agoraItem, exist.rows[0].id]);
+            await query('UPDATE pedido_itens SET quantidade = ?, created_at = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, agoraItem, exist.rows[0].id]);
           } catch (eUpd) {
             await query('UPDATE pedido_itens SET quantidade = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, exist.rows[0].id]);
           }
@@ -1466,25 +1477,14 @@ module.exports = (ctx) => {
       const tot = deveTaxa ? Math.round(sub * taxaMultiplicador * 100) / 100 : sub;
       const agora = new Date().toISOString();
 
-      // Se já tinha itens pendentes antes da adição, preserva o tempo já contado (não zera o created_at)
-      // Se não havia pendentes e agora há novos itens, inicia o cronômetro para os novos itens (created_at = agora)
-      if (jaTinhaPendenteAntes) {
-        await executarUpdateAberturaMesa(
-          query,
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id],
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id]
-        );
-      } else {
-        await executarUpdateAberturaMesa(
-          query,
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
-          [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
-        );
-      }
+      // Resetar o cronômetro para o novo pedido/itens adicionados (created_at = agora) preservando abertura_mesa original
+      await executarUpdateAberturaMesa(
+        query,
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
+      );
       const metaAdd = await obterMetaPedidoParaPusher(id);
       if (metaAdd.mesa_id) {
         const mesaIdNum = metaAdd.mesa_id;

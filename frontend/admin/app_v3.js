@@ -345,6 +345,93 @@ function calcularLimiteAtrasoPedido(pedido) {
     return { limite: 10, setor: 'balcao', icone: '⚡', label: 'Bar/Bebidas' };
 }
 
+function normalizarDataAdminIso(dataIso) {
+  if (!dataIso) return null;
+  let d = dataIso;
+  if (typeof d === 'string' && d.includes('-') && d.includes(':') && !d.includes('Z') && !d.includes('+')) {
+    d = d.replace(' ', 'T') + 'Z';
+  }
+  const ms = Date.parse(d);
+  return isNaN(ms) ? null : new Date(ms).toISOString();
+}
+
+function obterMetaCronometroItemAdmin(item, fallbackCreatedAt) {
+  const infoMenu = (!item || item.categoria === undefined) && Array.isArray(cardapio) && item
+    ? (cardapio.find(m => String(m.id) === String(item.menu_id)) || item)
+    : item;
+  const isChurrasco = isItemParaChurrasco(infoMenu || item);
+  const isCozinha = !isChurrasco && isItemParaCozinha(infoMenu || item);
+  const setor = isChurrasco ? 'churrasco' : (isCozinha ? 'cozinha' : 'bar');
+  const limite = isChurrasco ? 25 : (isCozinha ? 20 : 10);
+  const icone = isChurrasco ? '🍢' : (isCozinha ? '🍳' : '⚡');
+  const label = isChurrasco ? 'Churrasco' : (isCozinha ? 'Cozinha' : 'Bar/Bebidas');
+  const isPronto = String((item && item.status) || '').toLowerCase() === 'pronto';
+  const refData = normalizarDataAdminIso((item && item.created_at) || fallbackCreatedAt);
+  const minutos = refData && typeof calcularMinutos === 'function' ? calcularMinutos(refData) : 0;
+  return {
+    setor,
+    icone,
+    label,
+    limite,
+    isPronto,
+    createdAt: refData || '',
+    minutos,
+    atrasado: !isPronto && minutos >= limite
+  };
+}
+
+function renderizarBadgeTempoItemAdmin(item, fallbackCreatedAt, ocultarTempo = false) {
+  if (ocultarTempo || !item) return '';
+  const st = String(item.status || 'pendente').toLowerCase();
+  if (st === 'entregue' || st === 'cancelado') return '';
+  const meta = obterMetaCronometroItemAdmin(item, fallbackCreatedAt);
+  if (!meta.createdAt && !meta.isPronto) return '';
+  const bg = meta.isPronto ? '#16a34a' : (meta.atrasado ? '#dc2626' : '#1e293b');
+  const texto = meta.isPronto
+    ? `⏱️ ${meta.minutos} min <small style="opacity:0.9; font-size:0.62rem;">Pronto</small>`
+    : `⏱️ ${meta.minutos} min <small style="opacity:0.85; font-size:0.62rem;">/${meta.limite}m</small>`;
+  return `<span class="item-modal-cronometro" data-created-at="${meta.createdAt}" data-limite="${meta.limite}" data-pronto="${meta.isPronto ? '1' : '0'}" style="background:${bg}; color:white; padding:2px 7px; border-radius:10px; font-size:0.68rem; font-weight:800; display:inline-flex; align-items:center; gap:3px; white-space:nowrap;" title="Tempo decorrido deste item para entrega (${meta.label})">${texto}</span>`;
+}
+
+function obterCronometrosSetoresPedidoAdmin(itens, pedidoCreatedAt) {
+  const buckets = {
+    cozinha: { icone: '🍳', label: 'Cozinha', limite: 20, pendentes: 0, prontos: 0, createdAt: null },
+    churrasco: { icone: '🍢', label: 'Churrasco', limite: 25, pendentes: 0, prontos: 0, createdAt: null },
+    bar: { icone: '⚡', label: 'Bar/Bebidas', limite: 10, pendentes: 0, prontos: 0, createdAt: null }
+  };
+
+  for (const item of (itens || [])) {
+    const st = String(item.status || 'pendente').toLowerCase();
+    if (st !== 'pendente' && st !== 'pronto') continue;
+    const meta = obterMetaCronometroItemAdmin(item, pedidoCreatedAt);
+    const b = buckets[meta.setor];
+    if (!b) continue;
+    if (st === 'pendente') {
+      b.pendentes += 1;
+      if (meta.createdAt) {
+        if (!b.createdAt || Date.parse(meta.createdAt) >= Date.parse(b.createdAt)) {
+          b.createdAt = meta.createdAt;
+        }
+      }
+    } else {
+      b.prontos += 1;
+    }
+  }
+
+  const chips = [];
+  for (const key of ['cozinha', 'churrasco', 'bar']) {
+    const b = buckets[key];
+    if (b.pendentes > 0) {
+      const min = b.createdAt && typeof calcularMinutos === 'function' ? calcularMinutos(b.createdAt) : 0;
+      const atrasado = min >= b.limite;
+      chips.push({ ...b, setor: key, estado: 'pendente', minutos: min, atrasado });
+    } else if (b.prontos > 0 && key !== 'bar') {
+      chips.push({ ...b, setor: key, estado: 'pronto', minutos: 0, atrasado: false });
+    }
+  }
+  return chips;
+}
+
 async function carregarConfigCategoriasCozinha() {
   try {
     const resConfig = await fetch('/api/config/categorias-cozinha');
@@ -2267,8 +2354,39 @@ function atualizarCronometrosPedidos() {
     }
   });
 
+  // Atualiza cronômetros individuais de itens e setores dentro dos modais abertos
+  atualizarCronometrosModaisAdmin();
+
   // Atualiza também o alerta de piscar das abas inativas em tempo real
   verificarAlertasSubTabs();
+}
+
+function atualizarCronometrosModaisAdmin() {
+  document.querySelectorAll('.item-modal-cronometro').forEach((el) => {
+    const createdAt = el.dataset.createdAt;
+    if (!createdAt) return;
+    const isPronto = el.dataset.pronto === '1';
+    const limite = parseInt(el.dataset.limite, 10) || 10;
+    const minutos = calcularMinutos(createdAt);
+    const atrasado = !isPronto && minutos >= limite;
+    el.style.background = isPronto ? '#16a34a' : (atrasado ? '#dc2626' : '#1e293b');
+    el.innerHTML = isPronto
+      ? `⏱️ ${minutos} min <small style="opacity:0.9; font-size:0.62rem;">Pronto</small>`
+      : `⏱️ ${minutos} min <small style="opacity:0.85; font-size:0.62rem;">/${limite}m</small>`;
+  });
+
+  document.querySelectorAll('.setor-modal-cronometro').forEach((el) => {
+    const createdAt = el.dataset.createdAt;
+    if (!createdAt) return;
+    const icone = el.dataset.icone || '⏱️';
+    const limite = parseInt(el.dataset.limite, 10) || 10;
+    const minutos = calcularMinutos(createdAt);
+    const atrasado = minutos >= limite;
+    el.style.background = atrasado ? '#fee2e2' : '#f1f5f9';
+    el.style.color = atrasado ? '#b91c1c' : '#334155';
+    el.style.borderColor = atrasado ? '#fca5a5' : '#cbd5e1';
+    el.textContent = `${icone} ${minutos}/${limite}m`;
+  });
 }
 
 function resetarMesaLancar() {
@@ -7312,7 +7430,7 @@ async function atualizarModaisAdminAbertosEmTempoReal() {
             }
             const novosItens = (await resItens.json()) || [];
             const itensAnteriores = Array.isArray(pedidoEmOpcoes.itens) ? pedidoEmOpcoes.itens : [];
-            const statusMudou = JSON.stringify(novosItens.filter(Boolean).map(i => ({ id: i.id, status: i.status || '' }))) !== JSON.stringify(itensAnteriores.filter(Boolean).map(i => ({ id: i.id, status: i.status || '' })));
+            const statusMudou = JSON.stringify(novosItens.filter(Boolean).map(i => ({ id: i.id, status: i.status || '', quantidade: i.quantidade || 0, created_at: i.created_at || '' }))) !== JSON.stringify(itensAnteriores.filter(Boolean).map(i => ({ id: i.id, status: i.status || '', quantidade: i.quantidade || 0, created_at: i.created_at || '' })));
             const activeEl = document.activeElement;
             const estaDigitandoAjuste = activeEl && (activeEl.id === 'input-ajuste-acrescimo' || activeEl.id === 'input-ajuste-desconto');
             const ajustesMudaram = (Number(pAtual.acrescimo || 0) !== Number(pedidoEmOpcoes.acrescimo || 0)) || (Number(pAtual.desconto || 0) !== Number(pedidoEmOpcoes.desconto || 0));
@@ -7323,6 +7441,8 @@ async function atualizarModaisAdminAbertosEmTempoReal() {
                 pAtual.itens = novosItens;
                 abrirModalOpcoes(pAtual.id);
               }
+            } else {
+              atualizarCronometrosModaisAdmin();
             }
           }
         } else {
@@ -8948,6 +9068,7 @@ function renderizarItensEdicao() {
           <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
             ${badgeStatusHtml}
             ${badgesSetorHtml}
+            ${renderizarBadgeTempoItemAdmin(item, pedidoEmEdicao ? pedidoEmEdicao.created_at : null, isFuncionario)}
             ${isPrecoEspecial ? `<span style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; background: #dbeafe; color: #1d4ed8; border: 1px solid #bfdbfe;">🏷️ Preço Especial</span>` : ''}
           </div>
         </div>
@@ -13869,7 +13990,24 @@ async function abrirModalOpcoes(pedidoId) {
   
   let htmlItens = '';
   if (itensPendentes.length > 0) {
-    htmlItens += `<small style="color: ${isFuncionario ? '#8e44ad' : '#e74c3c'}; font-weight: 900; display:block; margin-bottom:5px;">${isFuncionario ? '💼 CONSUMO NO TURNO:' : '⏳ PENDENTES:'}</small>`;
+    const chipsSetoresHtml = !isFuncionario
+      ? obterCronometrosSetoresPedidoAdmin(itensPendentes, pedido.created_at).map(s => {
+          if (s.estado === 'pronto') {
+            return `<span style="background:#dcfce7; color:#166534; border:1px solid #86efac; padding:2px 7px; border-radius:8px; font-size:0.68rem; font-weight:800; white-space:nowrap;">${s.icone} Pronto</span>`;
+          }
+          const bgChip = s.atrasado ? '#fee2e2' : '#f1f5f9';
+          const colorChip = s.atrasado ? '#b91c1c' : '#334155';
+          const borderChip = s.atrasado ? '#fca5a5' : '#cbd5e1';
+          return `<span class="setor-modal-cronometro" data-created-at="${s.createdAt || ''}" data-icone="${s.icone}" data-limite="${s.limite}" style="background:${bgChip}; color:${colorChip}; border:1px solid ${borderChip}; padding:2px 7px; border-radius:8px; font-size:0.68rem; font-weight:800; white-space:nowrap;" title="${s.label}: ${s.minutos} min (limite ${s.limite}m)">${s.icone} ${s.minutos}/${s.limite}m</span>`;
+        }).join('')
+      : '';
+
+    htmlItens += `
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+        <small style="color: ${isFuncionario ? '#8e44ad' : '#e74c3c'}; font-weight: 900; display:block;">${isFuncionario ? '💼 CONSUMO NO TURNO:' : '⏳ PENDENTES PARA ENTREGA:'}</small>
+        ${chipsSetoresHtml ? `<div style="display:flex; gap:5px; flex-wrap:wrap; align-items:center;">${chipsSetoresHtml}</div>` : ''}
+      </div>
+    `;
     itensPendentes.forEach(i => {
       const isPronto = i.status === 'pronto';
       const isCozinha = isItemParaCozinha(i);
@@ -13896,6 +14034,8 @@ async function abrirModalOpcoes(pedidoId) {
         }
       }
 
+      const tempoItemHtml = renderizarBadgeTempoItemAdmin(i, pedido.created_at, isFuncionario);
+
       htmlItens += `
         <div style="border-left:4px solid ${borderColor}; background:${rowBg}; border-radius:8px; padding:8px 12px; margin-bottom:6px; border:1px solid ${outerBorder}; display:flex; align-items:center; gap: 10px;">
           <img src="${i.imagem || 'https://placehold.co/50'}" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee;">
@@ -13904,10 +14044,11 @@ async function abrirModalOpcoes(pedidoId) {
               <span style="font-weight: 700; font-size: 0.9rem;">${i.quantidade}x ${i.nome}</span>
               <span style="font-size: 0.8rem; font-weight: 900; color: ${priceColor};">R$ ${(i.preco * i.quantidade * (cobrarTaxaNoPedido ? 1.1 : 1)).toFixed(2)}</span>
             </div>
-            <div style="display: flex; gap: 5px; align-items: center; margin-top: 2px; flex-wrap: wrap;">
+            <div style="display: flex; gap: 5px; align-items: center; margin-top: 3px; flex-wrap: wrap;">
               ${isPronto ? '<small style="background: #dcfce7; color: #166534; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🔥 PRONTO</small>' : statusBadgeFunc}
               ${isCozinha ? '<small style="background: #fee2e2; color: #e74c3c; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🍳 COZINHA</small>' : ''}
               ${isChurrasco ? '<small style="background: #fff3e0; color: #e67e22; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🍢 CHURRASCO</small>' : ''}
+              ${tempoItemHtml}
             </div>
             ${i.observacao ? `<small style="color:#d35400; font-weight:bold; font-size:0.75rem; display:block; margin-top: 2px;">📝 ${i.observacao}</small>` : ''}
           </div>

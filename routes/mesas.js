@@ -315,16 +315,16 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         mesasResult = await query(`
           SELECT m.*,
             p.id as pedido_id,
-            p.created_at as pedido_created_at,
+            CAST(p.created_at AS TEXT) as pedido_created_at,
             COALESCE(p.garcom_id, m.garcom_id) as garcom_id,
             p.status as pedido_status,
             p.solicitou_fechamento as solicitou_fechamento,
-            p.fechamento_solicitado_em as fechamento_solicitado_em,
+            CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_solicitado_em,
             p.fechamento_liberado as fechamento_liberado,
             p.forma_pagamento as forma_pagamento,
             p.transferencia_origem as transferencia_origem,
             ca.codigo as codigo_acesso,
-            ca.criado_at as codigo_criado_at,
+            CAST(ca.criado_at AS TEXT) as codigo_criado_at,
             (CASE WHEN p.id IS NOT NULL AND (SELECT COUNT(pi.id) FROM pedido_itens pi WHERE pi.pedido_id = p.id AND pi.status = 'pronto') > 0 THEN 1 ELSE 0 END) as tem_itens_prontos,
             (CASE WHEN p.id IS NOT NULL AND (SELECT COUNT(pi.id) FROM pedido_itens pi WHERE pi.pedido_id = p.id AND pi.status IN ('pendente', 'pronto')) > 0 THEN 1 ELSE 0 END) as tem_itens_pendentes,
             (CASE WHEN m.status != 'livre' AND (SELECT COUNT(id) FROM pedidos WHERE (CAST(mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(mesa_id AS TEXT) = CAST(m.numero AS TEXT)) AND status = 'rascunho') > 0 THEN 1 ELSE 0 END) as tem_rascunho
@@ -354,15 +354,15 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         mesasResult = await query(`
           SELECT m.*,
             p.id as pedido_id,
-            p.created_at as pedido_created_at,
+            CAST(p.created_at AS TEXT) as pedido_created_at,
             COALESCE(p.garcom_id, m.garcom_id) as garcom_id,
             p.status as pedido_status,
             p.solicitou_fechamento as solicitou_fechamento,
-            p.fechamento_solicitado_em as fechamento_solicitado_em,
+            CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_solicitado_em,
             p.fechamento_liberado as fechamento_liberado,
             p.forma_pagamento as forma_pagamento,
             ca.codigo as codigo_acesso,
-            ca.criado_at as codigo_criado_at,
+            CAST(ca.criado_at AS TEXT) as codigo_criado_at,
             (CASE WHEN p.id IS NOT NULL AND (SELECT COUNT(pi.id) FROM pedido_itens pi WHERE pi.pedido_id = p.id AND pi.status = 'pronto') > 0 THEN 1 ELSE 0 END) as tem_itens_prontos,
             (CASE WHEN p.id IS NOT NULL AND (SELECT COUNT(pi.id) FROM pedido_itens pi WHERE pi.pedido_id = p.id AND pi.status IN ('pendente', 'pronto')) > 0 THEN 1 ELSE 0 END) as tem_itens_pendentes,
             (CASE WHEN m.status != 'livre' AND (SELECT COUNT(id) FROM pedidos WHERE (CAST(mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(mesa_id AS TEXT) = CAST(m.numero AS TEXT)) AND status = 'rascunho') > 0 THEN 1 ELSE 0 END) as tem_rascunho
@@ -408,6 +408,9 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         if (m.fechamento_solicitado_em) {
           m.fechamento_solicitado_em = normalizarDataIsoUtc(m.fechamento_solicitado_em) || m.fechamento_solicitado_em;
         }
+        if (m.codigo_criado_at) {
+          m.codigo_criado_at = normalizarDataIsoUtc(m.codigo_criado_at) || m.codigo_criado_at;
+        }
         m.tem_itens_churrasco = 0;
         m.tem_itens_cozinha = 0;
         m.tem_itens_bar = 0;
@@ -428,7 +431,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
           const [configSetores, itensRes] = await Promise.all([
             carregarConfigSetores(query),
             query(`
-              SELECT pi.pedido_id, pi.status, pi.created_at, m.categoria, m.enviar_cozinha, m.enviar_churrasco
+              SELECT pi.pedido_id, pi.status, CAST(pi.created_at AS TEXT) as created_at, m.categoria, m.enviar_cozinha, m.enviar_churrasco
               FROM pedido_itens pi
               LEFT JOIN menu m ON pi.menu_id = m.id
               WHERE pi.pedido_id IN (${placeholders}) AND LOWER(COALESCE(pi.status, 'pendente')) IN ('pendente', 'pronto')

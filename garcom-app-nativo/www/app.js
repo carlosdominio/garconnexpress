@@ -1039,6 +1039,7 @@ async function iniciarApp() {
   // Atualiza os cronômetros das mesas a cada 1 segundo (visual apenas)
   setInterval(() => {
     exibirMesas();
+    atualizarCronometrosItensModalGarcom();
   }, 1000);
 
   // Recarrega os dados das mesas a cada 60 segundos para garantir sincronia
@@ -2327,6 +2328,23 @@ function calcularMinutos(dataIso) {
   } catch (e) {
     return 0;
   }
+}
+
+function atualizarCronometrosItensModalGarcom() {
+  const modalResumo = document.getElementById('modal-resumo-mesa');
+  if (!modalResumo || modalResumo.style.display === 'none' || modalResumo.style.display === '') return;
+  modalResumo.querySelectorAll('.garcom-item-cronometro').forEach((el) => {
+    const createdAt = el.dataset.createdAt;
+    if (!createdAt) return;
+    const isPronto = el.dataset.pronto === '1';
+    const limite = parseInt(el.dataset.limite, 10) || 10;
+    const minDec = calcularMinutos(createdAt);
+    const atrasado = !isPronto && minDec >= limite;
+    el.style.background = isPronto ? '#16a34a' : (atrasado ? '#dc2626' : '#1e293b');
+    el.innerHTML = isPronto
+      ? `⏱️ ${minDec}m Pronto`
+      : `⏱️ ${minDec}m <small style="opacity:0.85; font-size:9px;">/${limite}m</small>`;
+  });
 }
 
 const CONFIG_SETORES_PRAZOS = {
@@ -3663,6 +3681,14 @@ function renderizarItensMesaGarcom() {
               ? '<span style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700; white-space:nowrap; display:inline-block; vertical-align:middle;">🍳 Cozinha</span>'
               : '<span style="background:#f1f5f9; color:#475569; border:1px solid #cbd5e1; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700; white-space:nowrap; display:inline-block; vertical-align:middle;">⚡ Bar</span>'))
       : '';
+
+    const itemCreatedAt = item.created_at || (pedidoAbertoNaMesa ? pedidoAbertoNaMesa.created_at : null) || (mesaAtual ? mesaAtual.pedido_created_at : null);
+    const minDecorridos = itemCreatedAt ? calcularMinutos(itemCreatedAt) : 0;
+    const limiteItem = isChurrasco ? 25 : (isCozinha ? 20 : 10);
+    const isItemAtrasado = !isPronto && minDecorridos >= limiteItem;
+    const tempoTagHtml = (item.status !== 'entregue' && !isFResumo && itemCreatedAt)
+      ? `<span class="garcom-item-cronometro" data-created-at="${itemCreatedAt}" data-limite="${limiteItem}" data-pronto="${isPronto ? '1' : '0'}" style="background:${isPronto ? '#16a34a' : (isItemAtrasado ? '#dc2626' : '#1e293b')}; color:white; padding:1px 6px; border-radius:10px; font-size:10px; font-weight:700; white-space:nowrap; display:inline-flex; align-items:center; gap:2px; vertical-align:middle;" title="Tempo decorrido para entrega">${isPronto ? `⏱️ ${minDecorridos}m Pronto` : `⏱️ ${minDecorridos}m <small style="opacity:0.85; font-size:9px;">/${limiteItem}m</small>`}</span>`
+      : '';
     
     if (item.status === 'entregue') {
       bgColor = '#f8f9fa';
@@ -3693,6 +3719,7 @@ function renderizarItensMesaGarcom() {
                 <span style="font-weight: 700; color: #1e293b; font-size: 0.95rem; line-height: 1.2;">${item.nome}</span>
                 ${statusLabel}
                 ${setorTagHtml}
+                ${tempoTagHtml}
               </div>
               ${item.observacao ? `<small style="color:#ea580c; display:block; margin-top:2px; font-weight: 600;">Obs: ${item.observacao}</small>` : ''}
             </div>

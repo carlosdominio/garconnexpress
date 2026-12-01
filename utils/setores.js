@@ -112,12 +112,32 @@ function normalizarDataIsoUtc(rawVal) {
   return new Date(ms).toISOString();
 }
 
+function normalizarTimestampsItens(rows) {
+  return (rows || []).map(item => {
+    if (!item) return item;
+    const raw = item.created_str || item.created_at;
+    if (raw) {
+      item.created_at = normalizarDataIsoUtc(raw) || item.created_at;
+    }
+    if ('created_str' in item) delete item.created_str;
+    return item;
+  });
+}
+
 function pickMinIsoTimestamp(a, b) {
   const normA = normalizarDataIsoUtc(a);
   const normB = normalizarDataIsoUtc(b);
   if (!normA) return normB;
   if (!normB) return normA;
   return Date.parse(normA) <= Date.parse(normB) ? normA : normB;
+}
+
+function pickMaxIsoTimestamp(a, b) {
+  const normA = normalizarDataIsoUtc(a);
+  const normB = normalizarDataIsoUtc(b);
+  if (!normA) return normB;
+  if (!normB) return normA;
+  return Date.parse(normA) >= Date.parse(normB) ? normA : normB;
 }
 
 function resumirSetoresItens(itensRows, config = {}, pedidoCreatedAt = null) {
@@ -140,7 +160,7 @@ function resumirSetoresItens(itensRows, config = {}, pedidoCreatedAt = null) {
     if (status === 'pendente') {
       bucket.pendentes += 1;
       const itemCreatedIso = normalizarDataIsoUtc(item.created_at) || pedidoCreatedIso;
-      bucket.created_at = pickMinIsoTimestamp(bucket.created_at, itemCreatedIso);
+      bucket.created_at = pickMaxIsoTimestamp(bucket.created_at, itemCreatedIso);
     } else if (status === 'pronto') {
       bucket.prontos += 1;
     }
@@ -165,14 +185,15 @@ function mapearCreatedAtParaReinsercao(itensNovos, itensAtuais, fallbackIso) {
     const st = String(atual.status || 'pendente').trim().toLowerCase();
     const obs = String(atual.observacao || '').trim().toLowerCase();
     const ts = normalizarDataIsoUtc(atual.created_at) || normalizarDataIsoUtc(fallbackIso) || new Date().toISOString();
+    const entry = { ts, quantidade: Number(atual.quantidade) || 0 };
 
     const chaveExata = `${atual.menu_id}_${st}_${obs}`;
     if (!exatos.has(chaveExata)) exatos.set(chaveExata, []);
-    exatos.get(chaveExata).push(ts);
+    exatos.get(chaveExata).push(entry);
 
     const chaveMenuSt = `${atual.menu_id}_${st}`;
     if (!porMenuStatus.has(chaveMenuSt)) porMenuStatus.set(chaveMenuSt, []);
-    porMenuStatus.get(chaveMenuSt).push(ts);
+    porMenuStatus.get(chaveMenuSt).push(entry);
   }
 
   const padrao = normalizarDataIsoUtc(fallbackIso) || new Date().toISOString();
@@ -183,21 +204,31 @@ function mapearCreatedAtParaReinsercao(itensNovos, itensAtuais, fallbackIso) {
     const chaveExata = `${item.menu_id}_${st}_${obs}`;
     const chaveMenuSt = `${item.menu_id}_${st}`;
 
-    let tsPreservado = null;
+    let matched = null;
     if (exatos.has(chaveExata) && exatos.get(chaveExata).length > 0) {
-      tsPreservado = exatos.get(chaveExata).shift();
+      matched = exatos.get(chaveExata).shift();
       const listaMS = porMenuStatus.get(chaveMenuSt);
       if (listaMS) {
-        const idx = listaMS.indexOf(tsPreservado);
+        const idx = listaMS.indexOf(matched);
         if (idx !== -1) listaMS.splice(idx, 1);
       }
     } else if (porMenuStatus.has(chaveMenuSt) && porMenuStatus.get(chaveMenuSt).length > 0) {
-      tsPreservado = porMenuStatus.get(chaveMenuSt).shift();
-    } else if (item.created_at) {
-      tsPreservado = normalizarDataIsoUtc(item.created_at);
+      matched = porMenuStatus.get(chaveMenuSt).shift();
     }
 
-    return tsPreservado || padrao;
+    if (matched) {
+      // Se aumentou a quantidade de um item pendente na edição, reseta o tempo desse item para o novo pedido
+      if (st === 'pendente' && (Number(item.quantidade) || 0) > matched.quantidade) {
+        return padrao;
+      }
+      return matched.ts;
+    }
+
+    if (item.created_at) {
+      return normalizarDataIsoUtc(item.created_at) || padrao;
+    }
+
+    return padrao;
   });
 }
 
@@ -212,7 +243,9 @@ module.exports = {
   isItemParaCozinha,
   classificarSetorItem,
   normalizarDataIsoUtc,
+  normalizarTimestampsItens,
   pickMinIsoTimestamp,
+  pickMaxIsoTimestamp,
   resumirSetoresItens,
   mapearCreatedAtParaReinsercao
 };
