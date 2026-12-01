@@ -409,7 +409,7 @@ function obterCronometrosSetoresPedidoAdmin(itens, pedidoCreatedAt) {
     if (st === 'pendente') {
       b.pendentes += 1;
       if (meta.createdAt) {
-        if (!b.createdAt || Date.parse(meta.createdAt) >= Date.parse(b.createdAt)) {
+        if (!b.createdAt || Date.parse(meta.createdAt) <= Date.parse(b.createdAt)) {
           b.createdAt = meta.createdAt;
         }
       }
@@ -2204,7 +2204,7 @@ async function mudarQtdItem(index, qtd) {
       );
       if (existPendente) {
         existPendente.quantidade += diferenca;
-        existPendente.created_at = agoraNovoItem;
+        if (!existPendente.created_at) existPendente.created_at = agoraNovoItem;
       } else {
         itensEmEdicao.push({
           ...itemNoPedido,
@@ -2217,7 +2217,7 @@ async function mudarQtdItem(index, qtd) {
       }
     } else {
       itemNoPedido.quantidade = novaQtd;
-      if (itemNoPedido.status === 'pendente') {
+      if (itemNoPedido.status === 'pendente' && !itemNoPedido.created_at) {
         itemNoPedido.created_at = new Date().toISOString();
       }
     }
@@ -9024,7 +9024,8 @@ function renderizarItensEdicao() {
 
     const uniqueId = item.id ? 'db-' + item.id : 'new-' + index;
 
-    let bordaItem = isEntregue ? '3px solid #27ae60' : (isPronto ? '3px solid #2ecc71' : (isFuncionario ? '3px solid #8e44ad' : '3px solid #e67e22'));
+    const isPendentePuro = !isEntregue && !isPronto;
+    let bordaItem = isEntregue ? '3px solid #27ae60' : (isPronto ? '3px solid #2ecc71' : (isFuncionario ? '3px solid #8e44ad' : '3px solid #e74c3c'));
     let bgItem = isEntregue ? '#f0fff4' : (isPronto ? '#e8f8f5' : (isFuncionario ? '#faf5ff' : '#ffffff'));
 
     let badgeStatusHtml = '';
@@ -9034,7 +9035,7 @@ function renderizarItensEdicao() {
       } else if (isPronto) {
         badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: 900; text-transform: uppercase; background: #e8f8f5; color: #27ae60;">🔥 Pronto</span>`;
       } else {
-        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: 900; text-transform: uppercase; background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff;">💼 CONSUMIDO</span>`;
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" class="admin-badge-pendente-anim" style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: 900; text-transform: uppercase; background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff;">💼 CONSUMIDO</span>`;
       }
     } else {
       if (isEntregue) {
@@ -9042,7 +9043,7 @@ function renderizarItensEdicao() {
       } else if (isPronto) {
         badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; text-transform: uppercase; background: #e8f8f5; color: #27ae60;">🔥 Pronto</span>`;
       } else {
-        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; text-transform: uppercase; background: #fef3c7; color: #92400e;">⏳ Pendente</span>`;
+        badgeStatusHtml = `<span id="badge-item-status-${uniqueId}" class="admin-badge-pendente-anim" style="display: inline-block; padding: 0px 5px; border-radius: 3px; font-size: 0.6rem; font-weight: 900; text-transform: uppercase; background: #fef3c7; color: #92400e;">⏳ Pendente</span>`;
       }
     }
 
@@ -9054,8 +9055,14 @@ function renderizarItensEdicao() {
       badgesSetorHtml += `<span style="display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.6rem; font-weight: 900; background: #fff3e0; color: #e67e22; border: 1px solid #fed7aa;">🍢 Churrasco</span>`;
     }
 
+    const animClassEdicao = isPendentePuro
+      ? ` admin-item-pendente-anim${isFuncionario ? ' admin-item-pendente-func' : ''}`
+      : '';
+    const bgStyleEdicao = isPendentePuro ? '' : `background: ${bgItem}; `;
+    const outerBorderEdicao = isPendentePuro ? (isFuncionario ? '#e9d5ff' : '#fecaca') : '#edf2f7';
+
     return `
-    <div id="card-item-edicao-${uniqueId}" class="item-edicao" style="background: ${bgItem}; border-left: ${bordaItem}; padding: 6px 10px; margin-bottom: 6px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); border: 1px solid #edf2f7; display: flex; flex-direction: column; gap: 4px; transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;">
+    <div id="card-item-edicao-${uniqueId}" class="item-edicao${animClassEdicao}" style="${bgStyleEdicao}padding: 6px 10px; margin-bottom: 6px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); border: 1px solid ${outerBorderEdicao}; border-left: ${bordaItem}; display: flex; flex-direction: column; gap: 4px; transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;">
 
       <!-- LINHA 1: CHECKBOX + IMAGEM + NOME + STATUS -->
       <div style="display: flex; align-items: flex-start; gap: 8px;">
@@ -9395,7 +9402,7 @@ async function adicionarItemNaEdicao(itemId) {
   const agoraNovoItem = new Date().toISOString();
   if (exist) {
     exist.quantidade++;
-    exist.created_at = agoraNovoItem;
+    if (!exist.created_at) exist.created_at = agoraNovoItem;
   } else {
     itensEmEdicao.push({ 
       menu_id: menuItem.id, 
@@ -14014,20 +14021,22 @@ async function abrirModalOpcoes(pedidoId) {
         }).join('')
       : '';
 
+    const temItemAguardandoEntrega = itensPendentes.some(i => String(i.status || 'pendente').toLowerCase() === 'pendente');
     htmlItens += `
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
-        <small style="color: ${isFuncionario ? '#8e44ad' : '#e74c3c'}; font-weight: 900; display:block;">${isFuncionario ? '💼 CONSUMO NO TURNO:' : '⏳ PENDENTES PARA ENTREGA:'}</small>
+        <small class="${temItemAguardandoEntrega ? 'admin-badge-pendente-anim' : ''}" style="color: ${isFuncionario ? '#8e44ad' : '#e74c3c'}; font-weight: 900; display:inline-block;">${isFuncionario ? '💼 CONSUMO NO TURNO:' : '⏳ PENDENTES PARA ENTREGA:'}</small>
         ${chipsSetoresHtml ? `<div style="display:flex; gap:5px; flex-wrap:wrap; align-items:center;">${chipsSetoresHtml}</div>` : ''}
       </div>
     `;
     itensPendentes.forEach(i => {
       const isPronto = i.status === 'pronto';
+      const isPendentePuro = !isPronto;
       const isCozinha = isItemParaCozinha(i);
       const isChurrasco = isItemParaChurrasco(i);
       const emPreparoSetor = !isPronto && (isCozinha || isChurrasco);
 
       let borderColor = isPronto ? '#2ecc71' : '#e74c3c';
-      let outerBorder = isPronto ? '#d4edda' : '#fee2e2';
+      let outerBorder = isPronto ? '#d4edda' : '#fecaca';
       let rowBg = 'white';
       let priceColor = isPronto ? '#27ae60' : '#e74c3c';
       let statusBadgeFunc = '';
@@ -14042,14 +14051,21 @@ async function abrirModalOpcoes(pedidoId) {
           outerBorder = '#e9d5ff';
           rowBg = '#faf5ff';
           priceColor = '#6b21a8';
-          statusBadgeFunc = '<small style="background: #f3e8ff; color: #7e22ce; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">💼 CONSUMIDO</small>';
+          statusBadgeFunc = '<small class="admin-badge-pendente-anim" style="background: #f3e8ff; color: #7e22ce; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">💼 CONSUMIDO</small>';
         }
       }
 
       const tempoItemHtml = renderizarBadgeTempoItemAdmin(i, pedido.created_at, isFuncionario);
+      const animClass = isPendentePuro
+        ? `admin-item-pendente-anim${isFuncionario ? ' admin-item-pendente-func' : ''}`
+        : '';
+      const bgStyle = isPendentePuro ? '' : `background:${rowBg}; `;
+      const badgePendenteModalHtml = (isPendentePuro && !isFuncionario)
+        ? '<small class="admin-badge-pendente-anim" style="background: #fef3c7; color: #92400e; border: 1px solid #fde68a; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">⏳ PENDENTE</small>'
+        : '';
 
       htmlItens += `
-        <div style="border-left:4px solid ${borderColor}; background:${rowBg}; border-radius:8px; padding:8px 12px; margin-bottom:6px; border:1px solid ${outerBorder}; display:flex; align-items:center; gap: 10px;">
+        <div class="${animClass}" style="${bgStyle}border:1px solid ${outerBorder}; border-left:4px solid ${borderColor}; border-radius:8px; padding:8px 12px; margin-bottom:6px; display:flex; align-items:center; gap: 10px;">
           <img src="${i.imagem || 'https://placehold.co/50'}" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee;">
           <div style="flex: 1;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start;">
@@ -14057,7 +14073,7 @@ async function abrirModalOpcoes(pedidoId) {
               <span style="font-size: 0.8rem; font-weight: 900; color: ${priceColor};">R$ ${(i.preco * i.quantidade * (cobrarTaxaNoPedido ? 1.1 : 1)).toFixed(2)}</span>
             </div>
             <div style="display: flex; gap: 5px; align-items: center; margin-top: 3px; flex-wrap: wrap;">
-              ${isPronto ? '<small style="background: #dcfce7; color: #166534; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🔥 PRONTO</small>' : statusBadgeFunc}
+              ${isPronto ? '<small style="background: #dcfce7; color: #166534; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🔥 PRONTO</small>' : (isFuncionario ? statusBadgeFunc : badgePendenteModalHtml)}
               ${isCozinha ? '<small style="background: #fee2e2; color: #e74c3c; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🍳 COZINHA</small>' : ''}
               ${isChurrasco ? '<small style="background: #fff3e0; color: #e67e22; padding: 1px 6px; border-radius: 4px; font-weight: 900; font-size: 0.65rem;">🍢 CHURRASCO</small>' : ''}
               ${tempoItemHtml}

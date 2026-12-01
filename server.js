@@ -2509,9 +2509,7 @@ async function consolidarItensPedido(pedidoId, customQuery = query) {
       if (vistos[chave]) {
         houveMesclagem = true;
         const novaQtd = Number(vistos[chave].quantidade) + Number(item.quantidade);
-        const targetCreatedAt = statusNorm === 'pendente'
-          ? pickMaxIsoTimestamp(vistos[chave].created_at, item.created_at)
-          : pickMinIsoTimestamp(vistos[chave].created_at, item.created_at);
+        const targetCreatedAt = pickMinIsoTimestamp(vistos[chave].created_at, item.created_at);
         try {
           await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?), created_at = COALESCE(?, created_at) WHERE id = ?", [
             novaQtd,
@@ -6316,10 +6314,10 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       ? String(observacao || '')
       : String(pedidoAtualRes ? (pedidoAtualRes.observacao || '') : '');
 
-    // Se já tinha itens pendentes antes da edição, preserva o tempo já contado (não zera o created_at)
-    // Se houver novos itens adicionados ou substituídos, reseta o cronômetro para os novos itens (created_at = agora)
+    // Se já tinha itens pendentes antes na mesa (ainda não entregues), preserva o tempo decorrido;
+    // se não havia pendentes antes (pedido novo ou tudo já entregue), inicia do zero
     if (temPendente) {
-      const deveZerarCronometro = (adicionados || []).length > 0 || (substituicoes || []).length > 0 || !jaTinhaPendenteAntes;
+      const deveZerarCronometro = !jaTinhaPendenteAntes;
       if (deveZerarCronometro) {
         await executarUpdateAberturaMesa(
           query,
@@ -6506,7 +6504,7 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
       const exist = await query('SELECT id, quantidade, preco FROM pedido_itens WHERE pedido_id = ? AND menu_id = ? AND observacao = ? AND status = ? AND ABS(COALESCE(preco, ?) - ?) < 0.01', [id, item.menu_id, item.observacao || '', 'pendente', precoFinal, precoFinal]);
       if (exist.rows.length > 0) {
         try {
-          await query('UPDATE pedido_itens SET quantidade = ?, created_at = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, agoraItem, exist.rows[0].id]);
+          await query('UPDATE pedido_itens SET quantidade = ?, created_at = COALESCE(created_at, ?) WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, agoraItem, exist.rows[0].id]);
         } catch (eUpd) {
           await query('UPDATE pedido_itens SET quantidade = ? WHERE id = ?', [exist.rows[0].quantidade + item.quantidade, exist.rows[0].id]);
         }
@@ -6526,14 +6524,24 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
     const tot = deveTaxa ? Math.round(sub * taxaMultiplicador * 100) / 100 : sub;
     const agora = new Date().toISOString();
 
-    // Resetar o cronômetro para o novo pedido/itens adicionados (created_at = agora) preservando abertura_mesa original
-    await executarUpdateAberturaMesa(
-      query,
-      "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-      "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-      [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
-      [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
-    );
+    // Só reinicia created_at do pedido se não havia itens pendentes/prontos aguardando entrega antes
+    if (!jaTinhaPendenteAntes) {
+      await executarUpdateAberturaMesa(
+        query,
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
+      );
+    } else {
+      await executarUpdateAberturaMesa(
+        query,
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id],
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id]
+      );
+    }
     const metaAdd = await obterMetaPedidoParaPusher(id);
     if (metaAdd.mesa_id) {
       const mesaIdNum = metaAdd.mesa_id;

@@ -160,7 +160,7 @@ function resumirSetoresItens(itensRows, config = {}, pedidoCreatedAt = null) {
     if (status === 'pendente') {
       bucket.pendentes += 1;
       const itemCreatedIso = normalizarDataIsoUtc(item.created_at) || pedidoCreatedIso;
-      bucket.created_at = pickMaxIsoTimestamp(bucket.created_at, itemCreatedIso);
+      bucket.created_at = pickMinIsoTimestamp(bucket.created_at, itemCreatedIso);
     } else if (status === 'pronto') {
       bucket.prontos += 1;
     }
@@ -217,10 +217,6 @@ function mapearCreatedAtParaReinsercao(itensNovos, itensAtuais, fallbackIso) {
     }
 
     if (matched) {
-      // Se aumentou a quantidade de um item pendente na edição, reseta o tempo desse item para o novo pedido
-      if (st === 'pendente' && (Number(item.quantidade) || 0) > matched.quantidade) {
-        return padrao;
-      }
       return matched.ts;
     }
 

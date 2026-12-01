@@ -3847,7 +3847,7 @@ function ajustarQtdItemGarcom(itemId, valor) {
     );
     if (existPendente) {
       existPendente.quantidade += valor;
-      existPendente.created_at = agoraIso;
+      if (!existPendente.created_at) existPendente.created_at = agoraIso;
     } else {
       itensEmEdicaoGarcom.push({
         ...item,
@@ -3859,7 +3859,7 @@ function ajustarQtdItemGarcom(itemId, valor) {
     }
   } else {
     item.quantidade = novaQtd;
-    if (valor > 0 && st === 'pendente') {
+    if (valor > 0 && st === 'pendente' && !item.created_at) {
       item.created_at = new Date().toISOString();
     }
   }
