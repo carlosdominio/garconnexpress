@@ -5212,6 +5212,7 @@ app.get('/api/caixa/:id/movimentacoes', isAdmin, async (req, res) => {
 // --- LIMPANDO DELIVERY ---
 
 app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
     let pedidosRes;
     try {
@@ -5253,15 +5254,13 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
     }
     
     const pedidos = pedidosRes.rows.map(p => {
-      if (p.created_str) {
-        let dateStr = p.created_str;
-        if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
-        p.created_at = dateStr;
+      if (p.created_str || p.created_at) {
+        p.created_at = normalizarDataIsoUtc(p.created_str || p.created_at) || p.created_at;
+        delete p.created_str;
       }
-      if (p.fechamento_str) {
-        let dateStr = p.fechamento_str;
-        if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
-        p.fechamento_solicitado_em = dateStr;
+      if (p.fechamento_str || p.fechamento_solicitado_em) {
+        p.fechamento_solicitado_em = normalizarDataIsoUtc(p.fechamento_str || p.fechamento_solicitado_em) || p.fechamento_solicitado_em;
+        delete p.fechamento_str;
       }
       return p;
     });
@@ -5624,6 +5623,7 @@ app.get('/api/pedidos/:id', ensureDbInitialized, async (req, res) => {
 });
 
 app.get('/api/pedidos/:id/itens', ensureDbInitialized, isAuthenticated, async (req, res) => { 
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
     const pedidoRes = await query("SELECT garcom_id FROM pedidos WHERE id = ?", [req.params.id]);
     if (pedidoRes.rows.length === 0) {
@@ -7710,6 +7710,7 @@ app.use('/api/sentinel', sentinelRouter);
 
 
 app.get('/api/pedidos/mesa/:mesaId', ensureDbInitialized, isAuthenticated, async (req, res) => { 
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
     const pedidoRes = await query(`SELECT p.*, CAST(p.created_at AS TEXT) as created_str FROM pedidos p WHERE mesa_id = ? AND status NOT IN ('entregue', 'cancelado', 'rascunho') ORDER BY created_at DESC LIMIT 1`, [req.params.mesaId]);
     const pedido = pedidoRes.rows[0] || null;

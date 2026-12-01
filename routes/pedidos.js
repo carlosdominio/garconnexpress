@@ -3,6 +3,7 @@ const {
   normalizarDataIsoUtc,
   normalizarTimestampsItens,
   pickMinIsoTimestamp,
+  pickMaxIsoTimestamp,
   mapearCreatedAtParaReinsercao
 } = require('../utils/setores');
 
@@ -128,12 +129,14 @@ module.exports = (ctx) => {
         if (vistos[chave]) {
           houveMesclagem = true;
           const novaQtd = Number(vistos[chave].quantidade) + Number(item.quantidade);
-          const minCreatedAt = pickMinIsoTimestamp(vistos[chave].created_at, item.created_at);
+          const targetCreatedAt = statusNorm === 'pendente'
+            ? pickMaxIsoTimestamp(vistos[chave].created_at, item.created_at)
+            : pickMinIsoTimestamp(vistos[chave].created_at, item.created_at);
           try {
             await customQuery("UPDATE pedido_itens SET quantidade = ?, preco = COALESCE(preco, ?), created_at = COALESCE(?, created_at) WHERE id = ?", [
               novaQtd,
               parseFloat(item.preco || 0),
-              minCreatedAt,
+              targetCreatedAt,
               vistos[chave].id
             ]);
           } catch (errUpdCol) {
@@ -145,7 +148,7 @@ module.exports = (ctx) => {
           }
           await customQuery("DELETE FROM pedido_itens WHERE id = ?", [item.id]);
           vistos[chave].quantidade = novaQtd;
-          vistos[chave].created_at = minCreatedAt;
+          vistos[chave].created_at = targetCreatedAt;
         } else {
           vistos[chave] = { id: item.id, quantidade: Number(item.quantidade), created_at: item.created_at || null };
         }
@@ -531,6 +534,7 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos/mesa/:mesaId
   router.get('/mesa/:mesaId', ensureDbInitialized, isAuthenticated, async (req, res) => { 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     try {
       const pedidoRes = await query(`SELECT p.*, CAST(p.created_at AS TEXT) as created_str FROM pedidos p WHERE mesa_id = ? AND status NOT IN ('entregue', 'cancelado', 'rascunho') ORDER BY created_at DESC LIMIT 1`, [req.params.mesaId]);
       const pedido = pedidoRes.rows[0] || null;
@@ -604,6 +608,7 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos/:id/itens
   router.get('/:id/itens', ensureDbInitialized, isAuthenticated, async (req, res) => { 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     try {
       const pedidoRes = await query("SELECT garcom_id FROM pedidos WHERE id = ?", [req.params.id]);
       if (pedidoRes.rows.length === 0) return res.status(404).json({ error: 'Pedido não encontrado' });

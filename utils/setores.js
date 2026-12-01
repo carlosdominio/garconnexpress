@@ -224,10 +224,7 @@ function mapearCreatedAtParaReinsercao(itensNovos, itensAtuais, fallbackIso) {
       return matched.ts;
     }
 
-    if (item.created_at) {
-      return normalizarDataIsoUtc(item.created_at) || padrao;
-    }
-
+    // Itens novos/substituídos ou com novo status não devem herdar created_at antigo vindo do frontend
     return padrao;
   });
 }

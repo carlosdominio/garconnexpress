@@ -2196,6 +2196,7 @@ async function mudarQtdItem(index, qtd) {
     // não alteramos a linha entregue diretamente, adicionamos a diferença como pendente.
     if (itemNoPedido.status === 'entregue' || itemNoPedido.status === 'pronto') {
       const diferenca = novaQtd - itemNoPedido.quantidade;
+      const agoraNovoItem = new Date().toISOString();
       const existPendente = itensEmEdicao.find(i => 
         i.menu_id === itemNoPedido.menu_id && 
         i.status === 'pendente' && 
@@ -2203,17 +2204,22 @@ async function mudarQtdItem(index, qtd) {
       );
       if (existPendente) {
         existPendente.quantidade += diferenca;
+        existPendente.created_at = agoraNovoItem;
       } else {
         itensEmEdicao.push({
           ...itemNoPedido,
           id: undefined,
           quantidade: diferenca,
           status: 'pendente',
+          created_at: agoraNovoItem,
           selecionado: false
         });
       }
     } else {
       itemNoPedido.quantidade = novaQtd;
+      if (itemNoPedido.status === 'pendente') {
+        itemNoPedido.created_at = new Date().toISOString();
+      }
     }
   } else {
     // Redução de quantidade de qualquer item (inclusive entregue): reduz diretamente
@@ -9363,10 +9369,12 @@ async function adicionarItemNaEdicao(itemId) {
         }
         itensEmEdicao[index] = {
           ...itemOriginal,
+          id: undefined,
           menu_id: menuItem.id,
           nome: menuItem.nome,
           preco: menuItem.preco,
           status: 'pendente',
+          created_at: new Date().toISOString(),
           selecionado: false
         };
       });
@@ -9384,8 +9392,10 @@ async function adicionarItemNaEdicao(itemId) {
     return await mostrarAlerta(`Estoque insuficiente! Restam apenas ${menuItem.estoque} unidades.`, "Estoque", "📦");
   }
 
+  const agoraNovoItem = new Date().toISOString();
   if (exist) {
     exist.quantidade++;
+    exist.created_at = agoraNovoItem;
   } else {
     itensEmEdicao.push({ 
       menu_id: menuItem.id, 
@@ -9393,6 +9403,7 @@ async function adicionarItemNaEdicao(itemId) {
       preco: menuItem.preco, 
       quantidade: 1, 
       status: 'pendente',
+      created_at: agoraNovoItem,
       selecionado: false 
     });
   }
@@ -9493,10 +9504,11 @@ async function salvarAlteracoes() {
 
   try {
     const itensValidos = (itensEmEdicao || []).filter(i => i && Number(i.quantidade) > 0);
+    const itensPayload = itensValidos.map(({ created_at, ...rest }) => rest);
     const res = await fetch(`/api/pedidos/${pedidoEmEdicao.id}/atualizar-itens`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ itens: itensValidos })
+      body: JSON.stringify({ itens: itensPayload })
     });
     if (res.ok) {
       itensEdicaoSnapshotOriginal = gerarSnapshotItens(itensValidos);

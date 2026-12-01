@@ -304,6 +304,9 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
   }
 
   router.get('/', ensureDbInitialized, isAuthenticated, async (req, res) => { 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     if (typeof checkAndNotifyDelayedOrders === 'function') {
       checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro background em checkAndNotifyDelayedOrders:', err.message));
     }

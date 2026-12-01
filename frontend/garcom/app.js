@@ -2261,7 +2261,7 @@ async function carregarMesas(forcar = false) {
     showLoading(true, 'Conectando ao servidor...');
   }
   try {
-    const res = await fetch('/api/mesas');
+    const res = await fetch('/api/mesas?t=' + Date.now(), { cache: 'no-store' });
     if (!res.ok) return; 
     mesas = await res.json();
     if (Array.isArray(mesas)) {
@@ -2297,7 +2297,7 @@ let serverClockOffset = 0;
 async function calcularClockOffset() {
   try {
     const start = Date.now();
-    const res = await fetch('/api/time');
+    const res = await fetch('/api/time?t=' + start, { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
       const end = Date.now();
@@ -3613,7 +3613,7 @@ async function verItensDaMesa(isSilencioso = false) {
   if (!mesaAtual) return;
   if (!isSilencioso) showLoading(true, 'Carregando itens...');
   try {
-    const resPedido = await fetch(`/api/pedidos/mesa/${mesaAtual.id}`);
+    const resPedido = await fetch(`/api/pedidos/mesa/${mesaAtual.id}?t=` + Date.now(), { cache: 'no-store' });
     if (!resPedido.ok) throw new Error(`HTTP ${resPedido.status}`);
     pedidoAbertoNaMesa = await resPedido.json();
     if (!pedidoAbertoNaMesa || !pedidoAbertoNaMesa.id) {
@@ -3625,7 +3625,7 @@ async function verItensDaMesa(isSilencioso = false) {
     if (pedidoAbertoNaMesa.itens && Array.isArray(pedidoAbertoNaMesa.itens)) {
       itens = pedidoAbertoNaMesa.itens;
     } else {
-      const resItens = await fetch(`/api/pedidos/${pedidoAbertoNaMesa.id}/itens`);
+      const resItens = await fetch(`/api/pedidos/${pedidoAbertoNaMesa.id}/itens?t=` + Date.now(), { cache: 'no-store' });
       if (!resItens.ok) throw new Error(`HTTP ${resItens.status}`);
       itens = await resItens.json();
     }
@@ -3745,7 +3745,7 @@ function renderizarItensMesaGarcom() {
 
           <!-- Lado Direito: Entregar e Excluir -->
           <div style="display: flex; align-items: center; gap: 6px;">
-            ${item.status !== 'entregue' ? `<button onclick="entregarItemIndividualGarcom(${item.id})" style="background: #16a34a; color: white; border: none; border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 0.82rem; font-weight: bold; margin: 0 !important;" title="Confirmar Entrega na Mesa">Entregar</button>` : ''}
+            ${item.status !== 'entregue' && Number(item.id) > 0 ? `<button onclick="entregarItemIndividualGarcom(${item.id})" style="background: #16a34a; color: white; border: none; border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 0.82rem; font-weight: bold; margin: 0 !important;" title="Confirmar Entrega na Mesa">Entregar</button>` : ''}
             <button onclick="removerItemLocalGarcom(${item.id})" style="background: #fee2e2; color: #dc2626; border: 1px solid #fecaca; border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 0.85rem; margin: 0 !important;" title="Remover Item">🗑️</button>
           </div>
         </div>
@@ -3831,15 +3831,39 @@ function toggleSecaoEntreguesGarcom() {
 
 function ajustarQtdItemGarcom(itemId, valor) {
   const item = itensEmEdicaoGarcom.find(i => String(i.id) === String(itemId));
-  if (item) {
-    const novaQtd = item.quantidade + valor;
-    if (novaQtd > 0) {
-      item.quantidade = novaQtd;
-      renderizarItensMesaGarcom();
+  if (!item) return;
+  const novaQtd = item.quantidade + valor;
+  if (novaQtd <= 0) {
+    removerItemLocalGarcom(itemId);
+    return;
+  }
+  const st = String(item.status || 'pendente').toLowerCase();
+  if (valor > 0 && (st === 'entregue' || st === 'pronto')) {
+    const agoraIso = new Date().toISOString();
+    const existPendente = itensEmEdicaoGarcom.find(i =>
+      i.menu_id === item.menu_id &&
+      String(i.status || 'pendente').toLowerCase() === 'pendente' &&
+      (i.observacao || '') === (item.observacao || '')
+    );
+    if (existPendente) {
+      existPendente.quantidade += valor;
+      existPendente.created_at = agoraIso;
     } else {
-      removerItemLocalGarcom(itemId);
+      itensEmEdicaoGarcom.push({
+        ...item,
+        id: -Date.now(),
+        quantidade: valor,
+        status: 'pendente',
+        created_at: agoraIso
+      });
+    }
+  } else {
+    item.quantidade = novaQtd;
+    if (valor > 0 && st === 'pendente') {
+      item.created_at = new Date().toISOString();
     }
   }
+  renderizarItensMesaGarcom();
 }
 
 function removerItemLocalGarcom(itemId) {
@@ -3878,7 +3902,7 @@ function verificarSeHaAlteracoesGarcom() {
   if (itensEmEdicaoGarcom.length !== itensOriginaisGarcom.length) return true;
   for (const item of itensEmEdicaoGarcom) {
     const orig = itensOriginaisGarcom.find(o => String(o.id) === String(item.id));
-    if (!orig || orig.menu_id !== item.menu_id || orig.quantidade !== item.quantidade) return true;
+    if (!orig || orig.menu_id !== item.menu_id || orig.quantidade !== item.quantidade || (orig.status || 'pendente') !== (item.status || 'pendente')) return true;
   }
   return false;
 }
@@ -4738,6 +4762,8 @@ async function exibirMenu(categoria, queryTexto = '') {
           itemAtual.categoria = menuItem.categoria || '';
           itemAtual.enviar_cozinha = menuItem.enviar_cozinha;
           itemAtual.enviar_churrasco = menuItem.enviar_churrasco;
+          itemAtual.status = 'pendente';
+          itemAtual.created_at = new Date().toISOString();
         }
         itemIdSendoSubstituido = null;
         
