@@ -556,6 +556,15 @@ function formatarRotuloBalcaoAdmin(entity, { comIcone = true, comPrefixoComanda 
 }
 window.formatarRotuloBalcaoAdmin = formatarRotuloBalcaoAdmin;
 
+function formatarCabecalhoComIdUnico(labelBase, pedidoId) {
+  const base = String(labelBase || '').trim();
+  if (!pedidoId) return base;
+  const idStr = String(pedidoId).trim();
+  if (new RegExp(`#${idStr}\\b`).test(base)) return base;
+  return `${base} (#${idStr})`;
+}
+window.formatarCabecalhoComIdUnico = formatarCabecalhoComIdUnico;
+
 function obterCabecalhoModalMesaOuComanda(entity) {
   if (!entity) {
     return { titulo: 'Balcão', subtituloTipo: '', isComanda: false, isBalcao: true, isDelivery: false, isRetirada: false, isFuncionario: false, nomeLimpo: '' };
@@ -6846,7 +6855,7 @@ function abrirModalDetalheHistorico(p) {
     ? (isPedidoRetiradaLocal(p) ? '🛍️ ' : '🚚 ')
     : (isFunc ? '👤 ' : (isBalcModalHist ? '🏪 ' : '🍽️ '));
   if (header) header.style.background = isCanc ? '#e74c3c' : (isFunc ? '#8e44ad' : '#27ae60');
-  if (titulo) titulo.innerText = `${iconModalHist}${mesaLabel} (#${p.id || '---'})`;
+  if (titulo) titulo.innerText = `${iconModalHist}${formatarCabecalhoComIdUnico(mesaLabel, p.id || '---')}`;
   const dataFormatada = p.created_at ? formatarData(p.created_at).split(' ')[0].replace(',', '').trim() : '--/--/----';
   if (info) {
     info.innerHTML = `
@@ -10917,7 +10926,7 @@ function imprimirCupomParcialFracao(pedido, itens, valorPago, saldoRestante, pes
   const taxa = cobrarTaxa ? (isDelivery ? 3.00 : subtotal * 0.10) : 0;
   const totalMesa = subtotal + taxa;
   const numPessoasTotal = (pessoasRestantes + 1);
-  const mesaNomeCupom = isDelivery ? `DELIVERY #${pedido.id}` : `${formatarNomeMesaHistorico(pedido)} (#${pedido.id})`;
+  const mesaNomeCupom = isDelivery ? `DELIVERY #${pedido.id}` : formatarCabecalhoComIdUnico(formatarNomeMesaHistorico(pedido), pedido.id);
 
   const html = `
     <div class="cupom-header">
@@ -10988,7 +10997,7 @@ function imprimirCupomParcialItens(pedido, itensPagos, totalPago, cobrarTaxa) {
     <div class="cupom-header">
       <h2 style="margin:0; font-size: 12pt; font-weight: 900;">GuGA Bebidas</h2>
       <p style="margin:2px 0; font-weight: 900; font-size: 10pt;">*** PAGAMENTO DE ITENS ***</p>
-      <p style="margin:2px 0; font-weight: 900; font-size: 11pt;">${isDelivery ? `DELIVERY #${pedido.id}` : `${formatarNomeMesaHistorico(pedido)} (#${pedido.id})`}</p>
+      <p style="margin:2px 0; font-weight: 900; font-size: 11pt;">${isDelivery ? `DELIVERY #${pedido.id}` : formatarCabecalhoComIdUnico(formatarNomeMesaHistorico(pedido), pedido.id)}</p>
       <p style="margin:2px 0; font-size: 9pt;"><strong>ABERTURA:</strong> ${formatarData(pedido.created_at)}</p>
       <p style="margin:2px 0; font-size: 8pt;"><strong>EMISSÃO:</strong> ${new Date().toLocaleString('pt-BR')}</p>
     </div>
@@ -11915,7 +11924,7 @@ function formatarLocalPedidoParaNotificacao(pedido, fallbackId = null) {
   const base = typeof formatarNomeLimpoPedidoModal === 'function'
     ? formatarNomeLimpoPedidoModal(ped)
     : (ped.mesa_numero || 'Balcão');
-  return `${base}${idRef ? ` (#${idRef})` : ''}`;
+  return formatarCabecalhoComIdUnico(base, idRef);
 }
 window.formatarLocalPedidoParaNotificacao = formatarLocalPedidoParaNotificacao;
 
@@ -13501,7 +13510,7 @@ async function imprimirCupom(pedido, itens, isOnlyHtml = false, forcarNavegador 
   }
 
   const isDelivery = (pedido.garcom_id === 'DELIVERY');
-  const nomeExibicaoCupom = isDelivery ? `🛵 PEDIDO DELIVERY #${pedido.id}` : `${formatarNomeMesaHistorico(pedido)} (#${pedido.id})`;
+  const nomeExibicaoCupom = isDelivery ? `🛵 PEDIDO DELIVERY #${pedido.id}` : formatarCabecalhoComIdUnico(formatarNomeMesaHistorico(pedido), pedido.id);
 
   let dadosDeliveryHtml = '';
   if (isDelivery && pedido.observacao) {
