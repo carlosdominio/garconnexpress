@@ -866,15 +866,32 @@ async function query(text, params) {
         lastInsertRowid: (res.rows && res.rows.length > 0) ? (res.rows[0].id || null) : null 
       };
     } else {
+      let safeParams = params || [];
+      if (safeParams.length > 0 && /CAST\s*\(\s*\?\s+AS\s+TEXT\s*\)/i.test(text)) {
+        safeParams = safeParams.slice();
+        let pIdx = 0;
+        text.replace(/'(?:''|[^'])*'|\?/g, (m, offset) => {
+          if (m !== '?') return m;
+          const before = text.slice(Math.max(0, offset - 20), offset);
+          const after = text.slice(offset + 1, offset + 20);
+          if (/CAST\s*\(\s*$/i.test(before) && /^\s+AS\s+TEXT\s*\)/i.test(after)) {
+            if (typeof safeParams[pIdx] === 'number' && Number.isInteger(safeParams[pIdx])) {
+              safeParams[pIdx] = String(safeParams[pIdx]);
+            }
+          }
+          pIdx++;
+          return m;
+        });
+      }
       const stmt = db.prepare(text);
       if (text.trim().toUpperCase().startsWith('SELECT') || text.trim().toUpperCase().startsWith('PRAGMA') || text.trim().toUpperCase().includes('RETURNING')) {
-        const rows = stmt.all(...(params || []));
+        const rows = stmt.all(...safeParams);
         return { 
           rows: rows,
           lastInsertRowid: (rows && rows.length > 0) ? (rows[0].id || null) : null
         };
       } else {
-        const info = stmt.run(...(params || []));
+        const info = stmt.run(...safeParams);
         return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
       }
     }
@@ -1181,18 +1198,52 @@ async function safePusherTrigger(channel, event, data) {
         const resumoChurrasco = formatarResumoItens(listaItensPush, 'churrasqueiro');
 
         const resolveTemplate = (evt, defaultT, defaultB, setor = 'todos') => {
-          let t = configMap[`fcm_title_${evt}`] || defaultT;
-          let b = configMap[`fcm_body_${evt}`] || defaultB;
-          let s = configMap[`fcm_sound_${evt}`] !== 'false';
+          const candidateKeys = [];
+          if (evt === 'solicitacao-fechamento-cliente') {
+            candidateKeys.push('solicitacao-fechamento-cliente', 'solicitacao_fechamento', 'solicitacao-fechamento');
+          } else if (evt === 'novo-pedido' && setor === 'cozinha') {
+            candidateKeys.push('cozinha_novo_item', 'cozinha-novo-item', 'novo-pedido', 'novo_pedido');
+          } else if (evt === 'novo-pedido' && setor === 'churrasqueiro') {
+            candidateKeys.push('churrasco_novo_item', 'churrasco-novo-item', 'novo-pedido', 'novo_pedido');
+          } else if (evt === 'saiu-entrega') {
+            candidateKeys.push('saiu-entrega', 'saiu_entrega', 'motoboy_nova_entrega', 'motoboy-nova-entrega');
+          } else {
+            candidateKeys.push(evt);
+            const underscored = evt.replace(/-/g, '_');
+            if (underscored !== evt) candidateKeys.push(underscored);
+          }
+
+          let t = defaultT;
+          let b = defaultB;
+          let s = true;
+          for (const k of candidateKeys) {
+            if (configMap[`fcm_title_${k}`]) { t = configMap[`fcm_title_${k}`]; break; }
+          }
+          for (const k of candidateKeys) {
+            if (configMap[`fcm_body_${k}`]) { b = configMap[`fcm_body_${k}`]; break; }
+          }
+          for (const k of candidateKeys) {
+            if (configMap[`fcm_sound_${k}`] !== undefined) { s = configMap[`fcm_sound_${k}`] !== 'false'; break; }
+          }
+
           const itemsList = setor === 'cozinha' ? resumoCozinha : (setor === 'churrasqueiro' ? resumoChurrasco : resumoTodos);
+          const itemLabel = data.item || data.nome || data.produto || '';
+          const qtdVal = (data.qtd !== undefined && data.qtd !== null) ? data.qtd : ((data.estoque !== undefined && data.estoque !== null) ? data.estoque : '1');
+          const clienteLabel = data.cliente_nome || data.cliente || data.nome_cliente || '';
+          const enderecoLabel = data.endereco || '';
+
           const mapVars = (str, isBody = false) => {
             if (!str) return '';
             let resStr = str
               .replace(/{mesa}/g, mesaFormatada)
               .replace(/{status}/g, data.status === 'fechado' ? '🔴 O caixa foi FECHADO. Atendimento encerrado.' : '🟢 O caixa foi ABERTO. Bom trabalho!')
               .replace(/{itens}/g, itemsList)
-              .replace(/{item}/g, data.item || data.nome || '')
-              .replace(/{qtd}/g, (data.qtd !== undefined && data.qtd !== null) ? data.qtd : ((data.estoque !== undefined && data.estoque !== null) ? data.estoque : '1'))
+              .replace(/{item}/g, itemLabel)
+              .replace(/{produto}/g, itemLabel)
+              .replace(/{qtd}/g, String(qtdVal))
+              .replace(/{estoque}/g, String(qtdVal))
+              .replace(/{cliente}/g, String(clienteLabel))
+              .replace(/{endereco}/g, String(enderecoLabel))
               .replace(/{detalhes}/g, data.detalhes_edicao || '')
               .replace(/{pedido_id}/g, String(data.pedido_id || data.id || ''));
             if (isBody && itemsList && !str.includes('{itens}') && !resStr.includes(itemsList) && (evt === 'novo-pedido' || evt === 'item-adicionado')) {
@@ -1742,8 +1793,9 @@ async function checkAndNotifyDelayedOrders() {
     for (const r of configData) configMap[r.chave] = r.valor;
 
     const resolveAtrasoTemplate = (evt, defaultT, defaultB, mesaFormatada, pId) => {
-      let t = configMap[`fcm_title_${evt}`] || defaultT;
-      let b = configMap[`fcm_body_${evt}`] || defaultB;
+      const altEvt = evt.replace(/-/g, '_');
+      let t = configMap[`fcm_title_${evt}`] || configMap[`fcm_title_${altEvt}`] || defaultT;
+      let b = configMap[`fcm_body_${evt}`] || configMap[`fcm_body_${altEvt}`] || defaultB;
       const mapVars = (str) => {
         if (!str) return '';
         return str
@@ -3704,13 +3756,74 @@ async function lazyInitDb() {
           for (const [col, def] of [
             ['is_online', 'BOOLEAN DEFAULT FALSE'],
             ['last_assigned_at', 'TIMESTAMP'],
-            ['session_id', 'TEXT']
+            ['session_id', 'TEXT'],
+            ['telefone', 'TEXT'],
+            ['comissao', 'REAL DEFAULT 0']
           ]) {
             try {
               await db.query(`ALTER TABLE garcons ADD COLUMN IF NOT EXISTS ${col} ${def}`);
             } catch (e) {
               console.warn(`Aviso ao adicionar coluna ${col} em garcons:`, e.message);
             }
+          }
+
+          // Migrações isoladas para tabelas existentes no Postgres (evita abortar lote em tabela já existente)
+          const pgLegacyCols = [
+            ['push_subscriptions', 'app_type', "TEXT DEFAULT 'garcom'"],
+            ['push_subscriptions', 'is_native', 'INTEGER DEFAULT 0'],
+            ['push_subscriptions', 'pausado', 'INTEGER DEFAULT 0'],
+            ['mesas', 'garcom_id', 'TEXT'],
+            ['mesas', 'tipo', "TEXT DEFAULT 'mesa'"],
+            ['mesas', 'is_comanda', 'INTEGER DEFAULT 0'],
+            ['mesas', 'is_funcionario', 'BOOLEAN DEFAULT FALSE'],
+            ['mesas', 'funcionario_nome', 'TEXT'],
+            ['mesas', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP'],
+            ['pedidos', 'forma_pagamento', 'TEXT'],
+            ['pedidos', 'notificado_atraso', 'INTEGER DEFAULT 0'],
+            ['pedidos', 'notificado_atraso_fechamento', 'INTEGER DEFAULT 0'],
+            ['pedidos', 'desconto', 'REAL DEFAULT 0'],
+            ['pedidos', 'acrescimo', 'REAL DEFAULT 0'],
+            ['pedidos', 'valor_recebido', 'REAL DEFAULT 0'],
+            ['pedidos', 'troco', 'REAL DEFAULT 0'],
+            ['pedidos', 'cobrar_taxa', 'BOOLEAN DEFAULT TRUE'],
+            ['pedidos', 'num_pessoas', 'INTEGER DEFAULT 1'],
+            ['pedidos', 'valor_por_pessoa', 'REAL'],
+            ['pedidos', 'solicitou_fechamento', 'BOOLEAN DEFAULT FALSE'],
+            ['pedidos', 'fechamento_solicitado_em', 'TIMESTAMP'],
+            ['pedidos', 'fechamento_liberado', 'BOOLEAN DEFAULT FALSE'],
+            ['pedidos', 'observacao', 'TEXT'],
+            ['pedidos', 'pago_parcial', 'REAL DEFAULT 0'],
+            ['pedidos', 'cliente_telefone', 'TEXT'],
+            ['pedidos', 'taxa_entrega', 'REAL DEFAULT 0'],
+            ['pedidos', 'distancia_km', 'REAL DEFAULT 0'],
+            ['pedidos', 'pagamentos_detalhados', 'TEXT'],
+            ['pedidos', 'balcao_imediato', 'INTEGER DEFAULT 0'],
+            ['pedidos', 'mesa_numero', 'TEXT'],
+            ['pedidos', 'is_comanda', 'INTEGER DEFAULT 0'],
+            ['pedidos', 'abertura_mesa', 'TIMESTAMP'],
+            ['pedidos', 'transferencia_origem', 'TEXT'],
+            ['pedidos', 'is_funcionario', 'BOOLEAN DEFAULT FALSE'],
+            ['pedidos', 'funcionario_nome', 'TEXT'],
+            ['pedidos', 'tracking_token', 'TEXT'],
+            ['menu', 'estoque', 'INTEGER DEFAULT -1'],
+            ['menu', 'validade', 'DATE'],
+            ['menu', 'enviar_cozinha', 'BOOLEAN DEFAULT NULL'],
+            ['menu', 'enviar_churrasco', 'BOOLEAN DEFAULT NULL'],
+            ['menu', 'visivel', 'BOOLEAN DEFAULT TRUE'],
+            ['menu', 'visivel_delivery', 'BOOLEAN DEFAULT TRUE'],
+            ['menu', 'em_promocao', 'BOOLEAN DEFAULT FALSE'],
+            ['menu', 'preco_original', 'REAL'],
+            ['menu', 'descricao', 'TEXT'],
+            ['menu', 'unidade', "TEXT DEFAULT 'un'"],
+            ['menu', 'preco_custo', 'REAL DEFAULT 0'],
+            ['pagamentos', 'recebido', 'REAL DEFAULT 0'],
+            ['pagamentos', 'troco', 'REAL DEFAULT 0'],
+            ['codigos_acesso', 'notificado_atraso_registro', 'INTEGER DEFAULT 0']
+          ];
+          for (const [tbl, col, def] of pgLegacyCols) {
+            try {
+              await db.query(`ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS ${col} ${def}`);
+            } catch (e) {}
           }
           
           try {
@@ -3975,13 +4088,18 @@ app.post('/api/garcom/pausar', isAuthenticated, async (req, res) => {
 
   try {
     const valPausado = !!pausado;
-    let garcomId = req.user.id;
-    let usuario = req.user.usuario;
+    const isAdminUser = req.user.role === 'admin';
+    let garcomId = isAdminUser ? (req.body.garcom_id || null) : req.user.id;
+    let usuario = isAdminUser ? (req.body.usuario || null) : req.user.usuario;
     let cargo = (req.user.cargo || 'garcom').toLowerCase().trim();
 
-    if (garcomId) {
-      await query("UPDATE garcons SET pausado = ? WHERE id = ?", [valPausado ? (isPostgres ? true : 1) : (isPostgres ? false : 0), garcomId]);
-      await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [valPausado ? 1 : 0, String(garcomId), String(usuario)]).catch(() => {});
+    if (garcomId || usuario) {
+      if (garcomId) {
+        await query("UPDATE garcons SET pausado = ? WHERE id = ?", [valPausado ? (isPostgres ? true : 1) : (isPostgres ? false : 0), garcomId]);
+      } else if (usuario) {
+        await query("UPDATE garcons SET pausado = ? WHERE usuario = ?", [valPausado ? (isPostgres ? true : 1) : (isPostgres ? false : 0), String(usuario)]);
+      }
+      await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [valPausado ? 1 : 0, String(garcomId || ''), String(usuario || '')]).catch(() => {});
     }
     if (endpoint) {
       await query("UPDATE push_subscriptions SET pausado = ? WHERE endpoint = ?", [valPausado ? 1 : 0, endpoint]).catch(() => {});
@@ -4261,13 +4379,9 @@ app.post('/api/admin/garcons/:id/toggle-status', isAdmin, async (req, res) => {
       origem: 'admin'
     });
 
-    // 2. Sincroniza a fila e push_subscriptions em tempo real
+    // 2. Sincroniza a fila e push_subscriptions em tempo real apenas para este colaborador
     try {
-      if (cargo === 'cozinha' || cargo === 'churrasqueiro') {
-        await query("UPDATE push_subscriptions SET pausado = ? WHERE app_type = ? OR app_type = ?", [novoPausado ? 1 : 0, cargo, cargo === 'churrasqueiro' ? 'churrasco' : cargo]);
-      } else {
-        await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [novoPausado ? 1 : 0, String(id), String(garcom.usuario)]);
-      }
+      await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [novoPausado ? 1 : 0, String(id), String(garcom.usuario)]);
     } catch(e) {}
 
     if (cargo === 'cozinha' || cargo === 'churrasqueiro' || cargo === 'motoboy') {
@@ -4325,7 +4439,7 @@ app.post('/api/admin/garcons/:id/toggle-bloqueio', isAdmin, async (req, res) => 
 
     if (!garcom) return res.status(404).json({ error: 'Colaborador não encontrado' });
     
-    const estaAtivo = garcom.ativo === false ? false : true;
+    const estaAtivo = !(garcom.ativo === false || garcom.ativo === 0 || garcom.ativo === '0' || garcom.ativo === 'false' || garcom.ativo === 'f');
     const novoAtivo = !estaAtivo;
     
     try {
@@ -4367,8 +4481,8 @@ app.post('/api/setor/toggle-fila', isAuthenticated, async (req, res) => {
   try {
     let garcomAlvo = null;
 
-    // 1. Tenta identificar o colaborador logado na tabela garcons
-    if (req.user && req.user.id) {
+    // 1. Tenta identificar o colaborador logado na tabela garcons (ignora ID numérico quando token for Admin)
+    if (req.user && req.user.id && req.user.role !== 'admin') {
       const gRes = await query("SELECT id, nome, usuario, cargo, is_online, pausado FROM garcons WHERE id = ? OR usuario = ?", [
         isNaN(Number(req.user.id)) ? -1 : Number(req.user.id),
         String(req.user.usuario || req.user.id)
@@ -4408,16 +4522,15 @@ app.post('/api/setor/toggle-fila', isAuthenticated, async (req, res) => {
         await query("UPDATE garcons SET pausado = ? WHERE cargo = ? OR (cargo = 'churrasqueiro' AND ? = 'churrasco') OR usuario = ?", [valPausaDb, cargoBusca, app_type, app_type]);
       }
 
-      // 4. Atualiza push_subscriptions
+      // 4. Atualiza push_subscriptions apenas do colaborador logado (sem pausar colegas do mesmo cargo)
       if (endpoint) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE endpoint = ?", [valPausado, endpoint]);
       }
       if (garcomAlvo) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [valPausado, String(garcomAlvo.id), String(garcomAlvo.usuario)]);
-      } else if (userId) {
+      } else if (userId && (!req.user || req.user.role !== 'admin')) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ?", [valPausado, String(userId)]);
-      }
-      if (app_type) {
+      } else if (app_type) {
         const tipo1 = app_type;
         const tipo2 = (app_type === 'churrasqueiro') ? 'churrasco' : (app_type === 'churrasco' ? 'churrasqueiro' : app_type);
         await query("UPDATE push_subscriptions SET pausado = ? WHERE app_type = ? OR app_type = ?", [valPausado, tipo1, tipo2]);
@@ -4476,8 +4589,8 @@ app.get('/api/setor/status-fila', isAuthenticated, async (req, res) => {
   try {
     let isPausado = false;
     
-    // 1. Prioriza a tabela garcons se o usuário estiver autenticado
-    if (userId) {
+    // 1. Prioriza a tabela garcons se o colaborador estiver autenticado (ignora ID numérico quando for Admin)
+    if (userId && (!req.user || req.user.role !== 'admin')) {
       const g = await query("SELECT pausado, is_online FROM garcons WHERE id = ? OR usuario = ?", [
         isNaN(Number(userId)) ? -1 : Number(userId),
         String(userId)
@@ -4629,24 +4742,27 @@ app.put('/api/pedidos/:id/churrasco-pronto', statusLimiter, isAuthenticated, asy
 
 // Helper para gerar a cláusula WHERE de itens da cozinha de forma consistente
 async function getFilterCozinha() {
+  const safeParseArr = (raw) => {
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  };
   const config = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_cozinha'");
   const hasCozinhaConfig = config.rows && config.rows[0] && config.rows[0].valor !== null;
-  const categoriasCozinha = hasCozinhaConfig ? JSON.parse(config.rows[0].valor) : null;
+  const categoriasCozinha = hasCozinhaConfig ? safeParseArr(config.rows[0].valor) : null;
   
   const configChurr = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_churrasco'");
   const hasChurrConfig = configChurr.rows && configChurr.rows[0] && configChurr.rows[0].valor !== null;
-  const categoriasChurrasco = hasChurrConfig ? JSON.parse(configChurr.rows[0].valor) : null;
+  const categoriasChurrasco = hasChurrConfig ? safeParseArr(configChurr.rows[0].valor) : null;
   
   const sqlTrue = isPostgres ? 'TRUE' : '1';
   const sqlFalse = isPostgres ? 'FALSE' : '0';
 
-  let matchCozinhaCat = '0';
+  let matchCozinhaCat = sqlFalse;
   if (hasCozinhaConfig && Array.isArray(categoriasCozinha)) {
     if (categoriasCozinha.length > 0) {
       const catList = categoriasCozinha.map(c => `'${c.trim().toUpperCase().replace(/'/g, "''")}'`).join(',');
       matchCozinhaCat = `UPPER(TRIM(m.categoria)) IN (${catList})`;
     } else {
-      matchCozinhaCat = '0'; // Se configurado e vazio, não envia nada da cozinha por categoria
+      matchCozinhaCat = sqlFalse; // Se configurado e vazio, não envia nada da cozinha por categoria
     }
   } else {
     // Se não configurado, assume Cozinha por padrão EXCETO para bebidas, bar e sobremesas conhecidas
@@ -4672,13 +4788,13 @@ async function getFilterCozinha() {
     )`;
   }
 
-  let isChurrascoCat = '0';
+  let isChurrascoCat = sqlFalse;
   if (hasChurrConfig && Array.isArray(categoriasChurrasco)) {
     if (categoriasChurrasco.length > 0) {
       const churrCatList = categoriasChurrasco.map(c => `'${c.trim().toUpperCase().replace(/'/g, "''")}'`).join(',');
       isChurrascoCat = `UPPER(TRIM(m.categoria)) IN (${churrCatList})`;
     } else {
-      isChurrascoCat = '0'; // Se configurado e vazio, nenhuma categoria é churrasco
+      isChurrascoCat = sqlFalse; // Se configurado e vazio, nenhuma categoria é churrasco
     }
   } else {
     isChurrascoCat = "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%' OR UPPER(TRIM(m.categoria)) LIKE '%CARNE%' OR UPPER(TRIM(m.categoria)) LIKE '%GRELH%')";
@@ -4712,7 +4828,7 @@ async function getFilterChurrasco() {
         const catList = categoriasChurrasco.map(c => `'${c.trim().toUpperCase().replace(/'/g, "''")}'`).join(',');
         fallbackCheck = `UPPER(TRIM(m.categoria)) IN (${catList})`;
       } else {
-        fallbackCheck = '0'; // Se configurado e vazio, não envia nada ao churrasqueiro por categoria
+        fallbackCheck = sqlFalse; // Se configurado e vazio, não envia nada ao churrasqueiro por categoria
       }
     } else {
       fallbackCheck = "(UPPER(TRIM(m.categoria)) LIKE '%CHURRASCO%' OR UPPER(TRIM(m.categoria)) LIKE '%ESPET%' OR UPPER(TRIM(m.categoria)) LIKE '%CARNE%' OR UPPER(TRIM(m.categoria)) LIKE '%GRELH%')";
@@ -5434,7 +5550,7 @@ app.get('/api/pedidos/cozinha', ensureDbInitialized, isAuthenticated, async (req
         FROM pedido_itens pi
       JOIN menu m ON pi.menu_id = m.id 
       JOIN pedidos p ON pi.pedido_id = p.id 
-      LEFT JOIN mesas mes ON (CAST(p.mesa_id AS TEXT) = CAST(mes.id AS TEXT) OR p.mesa_id = mes.numero) 
+      LEFT JOIN mesas mes ON (CAST(p.mesa_id AS TEXT) = CAST(mes.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(mes.numero AS TEXT)) 
       LEFT JOIN garcons g ON p.garcom_id = g.usuario
       WHERE (${whereClause}) AND ${filterCozinha}
       ORDER BY p.created_at ASC
@@ -5473,7 +5589,7 @@ app.get('/api/pedidos/churrasco', ensureDbInitialized, isAuthenticated, async (r
         FROM pedido_itens pi
       JOIN menu m ON pi.menu_id = m.id 
       JOIN pedidos p ON pi.pedido_id = p.id 
-      LEFT JOIN mesas mes ON (CAST(p.mesa_id AS TEXT) = CAST(mes.id AS TEXT) OR p.mesa_id = mes.numero) 
+      LEFT JOIN mesas mes ON (CAST(p.mesa_id AS TEXT) = CAST(mes.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(mes.numero AS TEXT)) 
       LEFT JOIN garcons g ON p.garcom_id = g.usuario
       WHERE (${whereClause}) AND ${filterChurrasco}
       ORDER BY p.created_at ASC
@@ -5670,6 +5786,21 @@ app.get('/api/pedidos/ativo-telefone/:telefone', ensureDbInitialized, isAuthenti
 });
 
 app.get('/api/pedidos/:id', ensureDbInitialized, async (req, res) => {
+  const bearerToken = req.headers.authorization?.split(' ')[1];
+  const hasExplicitAuthHeader = Boolean(req.headers.authorization && bearerToken && bearerToken !== 'null' && bearerToken !== 'undefined');
+  const optToken = bearerToken || req.cookies.garcom_token || req.cookies.admin_token || req.cookies.token;
+
+  let authUser = null;
+  if (optToken && optToken !== 'null' && optToken !== 'undefined') {
+    try {
+      authUser = jwt.verify(optToken, JWT_SECRET);
+    } catch (err) {
+      if (hasExplicitAuthHeader) {
+        return res.status(403).json({ error: 'Token inválido ou expirado.' });
+      }
+    }
+  }
+
   try {
     let result;
     try {
@@ -5699,6 +5830,21 @@ app.get('/api/pedidos/:id', ensureDbInitialized, async (req, res) => {
         LEFT JOIN garcons g ON p.garcom_id = g.usuario 
         WHERE p.id = ?`, [req.params.id]);
     }
+
+    if (!authUser) {
+      // Rastreamento público permitido APENAS para Delivery (status/id mínimos sem PII)
+      if (result.rows.length > 0 && result.rows[0].garcom_id === 'DELIVERY') {
+        const pedidoPublico = result.rows[0];
+        return res.json({
+          id: pedidoPublico.id,
+          status: pedidoPublico.status,
+          created_at: pedidoPublico.created_at,
+          garcom_id: pedidoPublico.garcom_id
+        });
+      }
+      return res.status(401).json({ error: 'Não autorizado. Faça login.' });
+    }
+
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Pedido não encontrado' });
     }
@@ -6099,6 +6245,8 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     const fPag = forma_pagamento || metodo_pagamento || null;
     const vRec = valor_recebido || 0;
     const vTrc = troco || 0;
+    const isFuncValReq = Boolean(req.body && (req.body.is_funcionario === 1 || req.body.is_funcionario === true || req.body.is_funcionario === '1' || req.body.tipo === 'funcionario'));
+    const funcNomeReq = (req.body && req.body.funcionario_nome) ? String(req.body.funcionario_nome).trim() : null;
 
     let txRes;
     try {
@@ -6115,21 +6263,17 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
         let pRes;
 
         if (isPostgres) {
-          try {
-            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm]);
-          } catch (errCol) {
-            await tx("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS taxa_entrega REAL DEFAULT 0");
-            await tx("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS distancia_km REAL DEFAULT 0");
-            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm]);
-          }
+          pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq, funcNomeReq]);
           localPedidoId = pRes.rows && pRes.rows[0] ? pRes.rows[0].id : pRes.lastInsertRowid;
         } else {
           try {
-            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm]);
+            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq ? 1 : 0, funcNomeReq]);
           } catch (errColSq) {
-            try { await query("ALTER TABLE pedidos ADD COLUMN taxa_entrega REAL DEFAULT 0"); } catch(e){}
-            try { await query("ALTER TABLE pedidos ADD COLUMN distancia_km REAL DEFAULT 0"); } catch(e){}
-            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm]);
+            try { await tx("ALTER TABLE pedidos ADD COLUMN taxa_entrega REAL DEFAULT 0"); } catch(e){}
+            try { await tx("ALTER TABLE pedidos ADD COLUMN distancia_km REAL DEFAULT 0"); } catch(e){}
+            try { await tx("ALTER TABLE pedidos ADD COLUMN is_funcionario INTEGER DEFAULT 0"); } catch(e){}
+            try { await tx("ALTER TABLE pedidos ADD COLUMN funcionario_nome TEXT"); } catch(e){}
+            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq ? 1 : 0, funcNomeReq]);
           }
           localPedidoId = pRes.lastInsertRowid;
         }
@@ -6141,7 +6285,13 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
               await tx("DELETE FROM pedido_itens WHERE pedido_id = ?", [r.id]);
               await tx("DELETE FROM pedidos WHERE id = ?", [r.id]);
           }
-          await tx("UPDATE mesas SET status = 'ocupada', garcom_id = ? WHERE id = ?", [garcom_id, mesaIdNum]);
+          if (isFuncValReq) {
+            await tx(`UPDATE mesas SET status = 'ocupada', garcom_id = ?, is_funcionario = ${isPostgres ? 'TRUE' : '1'}, funcionario_nome = COALESCE(funcionario_nome, ?) WHERE id = ?`, [garcom_id, funcNomeReq, mesaIdNum]).catch(async () => {
+              await tx("UPDATE mesas SET status = 'ocupada', garcom_id = ? WHERE id = ?", [garcom_id, mesaIdNum]);
+            });
+          } else {
+            await tx("UPDATE mesas SET status = 'ocupada', garcom_id = ? WHERE id = ?", [garcom_id, mesaIdNum]);
+          }
 
           const acessoExistente = (await tx("SELECT id, codigo FROM codigos_acesso WHERE mesa_id = ? AND status = 'ativo' LIMIT 1", [mesaIdNum])).rows[0];
           if (!acessoExistente) {
@@ -7483,8 +7633,9 @@ app.post('/api/config/ordem-categorias', isAdmin, async (req, res) => {
     } else {
       await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('ordem_categorias', ?)", [valor]);
     }
-    if (typeof cachedOrdemCategorias !== 'undefined') {
-      cachedOrdemCategorias = Array.isArray(ordem) ? ordem.map(c => String(c).trim().toUpperCase()) : null;
+    const novaOrdem = Array.isArray(ordem) ? ordem.map(c => String(c).trim().toUpperCase()) : null;
+    if (typeof routerCtx !== 'undefined' && routerCtx) {
+      routerCtx.cachedOrdemCategorias = novaOrdem;
     }
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
@@ -7981,7 +8132,10 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
 
 app.post('/api/login', loginLimiter, async (req, res) => {
   try {
-    const { usuario, senha, app } = req.body;
+    const { usuario, senha, app } = req.body || {};
+    if (!usuario || !senha || typeof usuario !== 'string' || typeof senha !== 'string') {
+      return res.status(400).json({ error: 'Usuário e senha são obrigatórios.' });
+    }
     const appOrigem = (app || 'garcom').toLowerCase().trim();
 
     let result;
@@ -8004,7 +8158,7 @@ app.post('/api/login', loginLimiter, async (req, res) => {
       delete garcom.senha;
       
       // Validação de bloqueio de conta
-      if (garcom.ativo === false) {
+      if (garcom.ativo === false || garcom.ativo === 0 || garcom.ativo === '0' || garcom.ativo === 'false' || garcom.ativo === 'f') {
         return res.status(403).json({
           error: 'Acesso Bloqueado: Este usuário foi desativado/bloqueado pela gerência. Entre em contato com a administração.'
         });
@@ -8263,7 +8417,7 @@ app.post('/api/acesso/qr', async (req, res) => {
       // Atualiza o timestamp para mover o garçom para o fim da fila
       await query("UPDATE garcons SET last_assigned_at = ? WHERE id = ?", [new Date().toISOString(), proximoGarcom.id]);
 
-      acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR ca.mesa_id = m.numero) WHERE CAST(ca.mesa_id AS TEXT) = CAST(? AS TEXT) AND ca.status = 'ativo' ORDER BY ca.id DESC LIMIT 1", [mesa_id])).rows[0];
+      acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(ca.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE CAST(ca.mesa_id AS TEXT) = CAST(? AS TEXT) AND ca.status = 'ativo' ORDER BY ca.id DESC LIMIT 1", [mesa_id])).rows[0];
       
       console.log(`🤖 [Rodízio] Mesa ${mesa.numero} atribuída a: ${proximoGarcom.nome}`);
       
@@ -8280,7 +8434,7 @@ app.post('/api/acesso/qr', async (req, res) => {
       });
     }
 
-    const pedidoAtivo = (await query("SELECT id FROM pedidos WHERE mesa_id = ? AND status NOT IN ('entregue', 'cancelado') ORDER BY id DESC LIMIT 1", [mesa_id])).rows[0];
+    const pedidoAtivo = (await query("SELECT id FROM pedidos WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status NOT IN ('entregue', 'cancelado') ORDER BY id DESC LIMIT 1", [mesa_id])).rows[0];
 
     const token = jwt.sign({ 
       mesa_id: acesso.mesa_id, 
@@ -8312,7 +8466,7 @@ app.post('/api/acesso/validar', async (req, res) => {
     if (!caixa) return res.status(403).json({ error: 'ESTABELECIMENTO FECHADO: O cardápio digital só funciona com o caixa aberto.' });
 
     // 2. Verifica se o código é válido e ativo
-    const acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR ca.mesa_id = m.numero) WHERE UPPER(ca.codigo) = UPPER(?) AND ca.status = 'ativo'", [codigo])).rows[0];
+    const acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(ca.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE UPPER(ca.codigo) = UPPER(?) AND ca.status = 'ativo'", [codigo])).rows[0];
 
     if (!acesso) return res.status(401).json({ error: 'Código inválido ou já expirado.' });
 
@@ -8791,7 +8945,7 @@ app.get('/api/config/versao-app', ensureDbInitialized, async (req, res) => {
       motoboy_apk_version: isIos ? null : (configMap['config_motoboy_apk_version'] || '2.0.0'),
       motoboy_apk_url: isIos ? null : (configMap['config_motoboy_apk_url'] || '/motoboy-v2.0.0-portrait.apk'),
       churrasqueiro_apk_version: isIos ? null : (configMap['config_churrasqueiro_apk_version'] || '1.0.0'),
-      churrasqueiro_apk_url: isIos ? null : (configMap['config_churrasqueiro_apk_url'] || '/churrasqueiro-v1.0.0-portrait.apk')
+      churrasqueiro_apk_url: isIos ? null : (configMap['config_churrasqueiro_apk_url'] || '/churrasqueiro-final.apk')
     });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
@@ -8806,7 +8960,7 @@ app.post('/api/config/versao-app', ensureDbInitialized, isAdmin, async (req, res
   } = req.body;
   try {
     const configs = [
-      { chave: 'config_web_version', valor: web_version || '1.0.0' },
+      { chave: 'config_web_version', valor: web_version || '4.0.0' },
       { chave: 'config_garcom_apk_version', valor: garcom_apk_version || '2.0.0' },
       { chave: 'config_garcom_apk_url', valor: garcom_apk_url || '/garcom-v1.1.0-portrait.apk' },
       { chave: 'config_cozinha_apk_version', valor: cozinha_apk_version || '2.0.0' },
@@ -8814,7 +8968,7 @@ app.post('/api/config/versao-app', ensureDbInitialized, isAdmin, async (req, res
       { chave: 'config_motoboy_apk_version', valor: motoboy_apk_version || '2.0.0' },
       { chave: 'config_motoboy_apk_url', valor: motoboy_apk_url || '/motoboy-v2.0.0-portrait.apk' },
       { chave: 'config_churrasqueiro_apk_version', valor: churrasqueiro_apk_version || '1.0.0' },
-      { chave: 'config_churrasqueiro_apk_url', valor: churrasqueiro_apk_url || '/churrasqueiro-v1.0.0-portrait.apk' }
+      { chave: 'config_churrasqueiro_apk_url', valor: churrasqueiro_apk_url || '/churrasqueiro-final.apk' }
     ];
     for (const cfg of configs) {
       if (isPostgres) {
@@ -8825,13 +8979,15 @@ app.post('/api/config/versao-app', ensureDbInitialized, isAdmin, async (req, res
     }
     if (typeof safePusherTrigger !== 'undefined') {
       await safePusherTrigger('garconnexpress', 'versao-app-atualizada', {
-        web_version: web_version || '1.0.0',
+        web_version: web_version || '4.0.0',
         garcom_apk_version: garcom_apk_version || '2.0.0',
         garcom_apk_url: garcom_apk_url || '/garcom-v1.1.0-portrait.apk',
         cozinha_apk_version: cozinha_apk_version || '2.0.0',
         cozinha_apk_url: cozinha_apk_url || '/cozinha-v1.1.0-portrait.apk',
         motoboy_apk_version: motoboy_apk_version || '2.0.0',
-        motoboy_apk_url: motoboy_apk_url || '/motoboy-v2.0.0-portrait.apk'
+        motoboy_apk_url: motoboy_apk_url || '/motoboy-v2.0.0-portrait.apk',
+        churrasqueiro_apk_version: churrasqueiro_apk_version || '1.0.0',
+        churrasqueiro_apk_url: churrasqueiro_apk_url || '/churrasqueiro-final.apk'
       });
     }
     if (whatsappSocket && whatsappSocket.connected && web_version) {
@@ -8887,6 +9043,9 @@ app.post('/api/config/upload-apk', express.raw({ type: 'application/octet-stream
 
 
 app.get('/api/config/som-global', ensureDbInitialized, async (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
   try {
     const configRows = (await query("SELECT chave, valor FROM sistema_config WHERE chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_admin', 'config_som_motoboy', 'config_som_churrasco', 'config_som_whatsapp')")).rows;
     const configMap = {};

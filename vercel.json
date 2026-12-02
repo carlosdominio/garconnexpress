@@ -38,38 +38,29 @@
       "use": "@vercel/static"
     },
     {
-      "src": "*.apk",
+      "src": "apks/latest/*.apk",
       "use": "@vercel/static"
-    }
-  ],
-  "headers": [
-    {
-      "source": "/(garcom-v1.1.0-portrait.apk|cozinha-v1.1.0-portrait.apk|motoboy-v2.0.0-portrait.apk|churrasqueiro-final.apk)",
-      "headers": [
-        {
-          "key": "Content-Disposition",
-          "value": "attachment"
-        },
-        {
-          "key": "Content-Type",
-          "value": "application/vnd.android.package-archive"
-        }
-      ]
-    },
-    {
-      "source": "/(.*\\.(?:mp3|wav|png|jpg|webp|svg|ico|woff2))",
-      "headers": [
-        {
-          "key": "Cache-Control",
-          "value": "public, max-age=86400, stale-while-revalidate=604800"
-        }
-      ]
     }
   ],
   "routes": [
     { "src": "/api/(.*)", "dest": "/server.js" },
-    { "src": "/(garcom-v1.1.0-portrait.apk|cozinha-v1.1.0-portrait.apk|motoboy-v2.0.0-portrait.apk|churrasqueiro-final.apk)", "dest": "/$1" },
+    {
+      "src": "/(garcom-v1.1.0-portrait.apk|cozinha-v1.1.0-portrait.apk|motoboy-v2.0.0-portrait.apk|churrasqueiro-final.apk)",
+      "headers": {
+        "Content-Disposition": "attachment",
+        "Content-Type": "application/vnd.android.package-archive"
+      },
+      "continue": true
+    },
+    {
+      "src": "/(.*\\.(?:mp3|wav|png|jpg|webp|svg|ico|woff2))$",
+      "headers": {
+        "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800"
+      },
+      "continue": true
+    },
     { "handle": "filesystem" },
+    { "src": "/(garcom-v1.1.0-portrait.apk|cozinha-v1.1.0-portrait.apk|motoboy-v2.0.0-portrait.apk|churrasqueiro-final.apk)", "dest": "/apks/latest/$1" },
     { "src": "^/$", "status": 302, "headers": { "Location": "/garcom" } },
     { "src": "^/admin/?$", "dest": "/frontend/admin/index.html" },
     { "src": "^/admin/(.*)", "dest": "/frontend/admin/$1" },

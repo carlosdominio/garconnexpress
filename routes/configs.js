@@ -176,7 +176,11 @@ module.exports = (ctx) => {
   router.get('/config/categorias-cozinha', async (req, res) => {
     try {
       const config = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_cozinha'");
-      res.json(config.rows[0]?.valor ? JSON.parse(config.rows[0].valor) : []);
+      if (config.rows && config.rows[0] && config.rows[0].valor !== null) {
+        res.json(JSON.parse(config.rows[0].valor));
+      } else {
+        res.json(null);
+      }
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
@@ -191,6 +195,7 @@ module.exports = (ctx) => {
         await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('categorias_cozinha', ?)", [valor]);
       }
       await query(`UPDATE menu SET enviar_cozinha = NULL`);
+      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
@@ -199,7 +204,11 @@ module.exports = (ctx) => {
   router.get('/config/categorias-churrasco', async (req, res) => {
     try {
       const config = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_churrasco'");
-      res.json(config.rows[0]?.valor ? JSON.parse(config.rows[0].valor) : []);
+      if (config.rows && config.rows[0] && config.rows[0].valor !== null) {
+        res.json(JSON.parse(config.rows[0].valor));
+      } else {
+        res.json(null);
+      }
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
@@ -213,6 +222,7 @@ module.exports = (ctx) => {
       } else {
         await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('categorias_churrasco', ?)", [valor]);
       }
+      await query("UPDATE menu SET enviar_churrasco = NULL");
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
@@ -220,6 +230,9 @@ module.exports = (ctx) => {
 
   // GET /api/config/versao-app
   router.get('/config/versao-app', ensureDbInitialized, async (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
     try {
       const configRows = (await query("SELECT chave, valor FROM sistema_config WHERE chave IN (" +
         "'config_web_version', " +
@@ -246,7 +259,7 @@ module.exports = (ctx) => {
         motoboy_apk_version: isIos ? null : (configMap['config_motoboy_apk_version'] || '2.0.0'),
         motoboy_apk_url: isIos ? null : (configMap['config_motoboy_apk_url'] || '/motoboy-v2.0.0-portrait.apk'),
         churrasqueiro_apk_version: isIos ? null : (configMap['config_churrasqueiro_apk_version'] || '1.0.0'),
-        churrasqueiro_apk_url: isIos ? null : (configMap['config_churrasqueiro_apk_url'] || '/churrasqueiro-v1.0.0-portrait.apk')
+        churrasqueiro_apk_url: isIos ? null : (configMap['config_churrasqueiro_apk_url'] || '/churrasqueiro-final.apk')
       });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
@@ -293,7 +306,7 @@ module.exports = (ctx) => {
       }
 
       const configs = [
-        { chave: 'config_web_version', valor: web_version || '1.0.0' },
+        { chave: 'config_web_version', valor: web_version || '4.0.0' },
         { chave: 'config_garcom_apk_version', valor: garcom_apk_version || '2.0.0' },
         { chave: 'config_garcom_apk_url', valor: garcom_apk_url || '/garcom-v1.1.0-portrait.apk' },
         { chave: 'config_cozinha_apk_version', valor: cozinha_apk_version || '2.0.0' },
@@ -301,7 +314,7 @@ module.exports = (ctx) => {
         { chave: 'config_motoboy_apk_version', valor: motoboy_apk_version || '2.0.0' },
         { chave: 'config_motoboy_apk_url', valor: motoboy_apk_url || '/motoboy-v2.0.0-portrait.apk' },
         { chave: 'config_churrasqueiro_apk_version', valor: churrasqueiro_apk_version || '1.0.0' },
-        { chave: 'config_churrasqueiro_apk_url', valor: churrasqueiro_apk_url || '/churrasqueiro-v1.0.0-portrait.apk' }
+        { chave: 'config_churrasqueiro_apk_url', valor: churrasqueiro_apk_url || '/churrasqueiro-final.apk' }
       ];
       for (const cfg of configs) {
         if (isPostgres) {
@@ -312,13 +325,15 @@ module.exports = (ctx) => {
       }
       if (typeof safePusherTrigger !== 'undefined') {
         await safePusherTrigger('garconnexpress', 'versao-app-atualizada', {
-          web_version: web_version || '1.0.0',
+          web_version: web_version || '4.0.0',
           garcom_apk_version: garcom_apk_version || '2.0.0',
           garcom_apk_url: garcom_apk_url || '/garcom-v1.1.0-portrait.apk',
           cozinha_apk_version: cozinha_apk_version || '2.0.0',
           cozinha_apk_url: cozinha_apk_url || '/cozinha-v1.1.0-portrait.apk',
           motoboy_apk_version: motoboy_apk_version || '2.0.0',
-          motoboy_apk_url: motoboy_apk_url || '/motoboy-v2.0.0-portrait.apk'
+          motoboy_apk_url: motoboy_apk_url || '/motoboy-v2.0.0-portrait.apk',
+          churrasqueiro_apk_version: churrasqueiro_apk_version || '1.0.0',
+          churrasqueiro_apk_url: churrasqueiro_apk_url || '/churrasqueiro-final.apk'
         });
       }
       res.json({ success: true });
@@ -408,6 +423,9 @@ module.exports = (ctx) => {
 
   // GET /api/config/som-global
   router.get('/config/som-global', ensureDbInitialized, async (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
     try {
       const configRows = (await query("SELECT chave, valor FROM sistema_config WHERE chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_admin', 'config_som_motoboy', 'config_som_churrasco', 'config_som_whatsapp')")).rows;
       const configMap = {};

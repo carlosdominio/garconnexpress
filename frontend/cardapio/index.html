@@ -525,6 +525,7 @@
             const urlParams = new URLSearchParams(window.location.search);
             const mesaIdQR = urlParams.get('id') || urlParams.get('mesa');
 
+            let justLoggedViaQR = false;
             // Se escaneou um QR, tenta o login automático mesmo que já tenha uma sessão (pode ser outra mesa)
             if (mesaIdQR) {
                 // Se já estiver logado na MESMA mesa, apenas limpa a URL e segue
@@ -544,9 +545,8 @@
                         if (d.success) {
                             sessionMesa = { mesa_id: d.mesa_id, mesa_numero: d.mesa_numero, token: d.token_acesso, pedido_id: d.pedido_id };
                             localStorage.setItem('sessionMesa', JSON.stringify(sessionMesa));
-                            showMainContent();
                             window.history.replaceState({}, document.title, window.location.pathname);
-                            return; 
+                            justLoggedViaQR = true;
                         } else {
                             window.history.replaceState({}, document.title, window.location.pathname);
                             Swal.fire('Aviso', d.error || 'Falha ao acessar via QR Code.', 'warning');
@@ -583,7 +583,7 @@
                 }
                 return; 
             }
-            if (!await validarSessaoAtiva()) { localStorage.removeItem('sessionMesa'); window.location.reload(); return; }
+            if (!justLoggedViaQR && !await validarSessaoAtiva()) { localStorage.removeItem('sessionMesa'); window.location.reload(); return; }
             showMainContent();
             
             // Checagem de status inicial — atualizações subsequentes via Pusher/SSE
@@ -1425,9 +1425,24 @@
             }
         }
 
-        async function loadMenu() { try { const res = await fetch('/api/menu'); fullMenu = await res.json(); renderCategories(); renderMenu(); showLoading(false); } catch(e){} }
+        async function loadMenu() {
+            try {
+                const res = await fetch('/api/menu');
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                fullMenu = Array.isArray(data) ? data : [];
+                renderCategories();
+                renderMenu();
+            } catch (e) {
+                console.error('Erro ao carregar menu:', e);
+                const container = document.getElementById('menu-container');
+                if (container) container.innerHTML = `<div style="text-align:center; padding: 2rem; opacity: 0.7;">Erro ao carregar o cardápio. Tente recarregar a página.</div>`;
+            } finally {
+                showLoading(false);
+            }
+        }
         function renderCategories() {
-            const cats = ['Tudo', ...new Set(fullMenu.map(i => i.categoria.trim().toUpperCase()))];
+            const cats = ['Tudo', ...new Set(fullMenu.map(i => (i.categoria || 'OUTROS').trim().toUpperCase()))];
             document.getElementById('categories-container').innerHTML = cats.map(c => `<div class="category-pill ${(currentCategory===null && c==='Tudo')||currentCategory===c?'active':''}" onclick="filterCategory('${c}')">${c}</div>`).join('');
         }
         function filterCategory(c) { currentCategory = c === 'Tudo' ? null : c; renderCategories(); renderMenu(); }
@@ -1452,7 +1467,7 @@
         function renderMenu() {
             const container = document.getElementById('menu-container'); container.innerHTML = '';
             
-            let menuToShow = currentCategory ? fullMenu.filter(i => i.categoria.trim().toUpperCase() === currentCategory) : fullMenu;
+            let menuToShow = currentCategory ? fullMenu.filter(i => (i.categoria || 'OUTROS').trim().toUpperCase() === currentCategory) : fullMenu;
             
             if (searchTerm) {
                 menuToShow = menuToShow.filter(i => 
@@ -1638,9 +1653,14 @@
                         body:JSON.stringify({token:sessionMesa.token, formaPagamento: formaPagamentoFinal}) 
                     }); 
                     
-                    const d = await res.json();
-                    if (res.status === 400) {
-                        Swal.fire('Aviso', d.mensagem || 'Existem pendências.', 'warning');
+                    const d = await res.json().catch(() => ({}));
+                    if (res.status === 401 || res.status === 403) {
+                        localStorage.removeItem('sessionMesa');
+                        await Swal.fire('Sessão encerrada', d.error || d.mensagem || 'Sua sessão foi encerrada. Escaneie o QR Code novamente.', 'warning');
+                        window.location.reload();
+                        return;
+                    } else if (!res.ok) {
+                        Swal.fire('Aviso', d.mensagem || d.error || 'Existem pendências.', 'warning');
                     } else {
                         Swal.fire('Enviado', 'O garçom foi notificado e já trará sua conta.', 'success');
                     }

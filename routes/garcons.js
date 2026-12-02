@@ -226,7 +226,7 @@ module.exports = (ctx) => {
 
       if (!garcom) return res.status(404).json({ error: 'Colaborador não encontrado' });
       
-      const estaAtivo = garcom.ativo === false ? false : true;
+      const estaAtivo = !(garcom.ativo === false || garcom.ativo === 0 || garcom.ativo === '0' || garcom.ativo === 'false' || garcom.ativo === 'f');
       const novoAtivo = !estaAtivo;
       
       try {

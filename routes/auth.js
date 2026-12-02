@@ -45,7 +45,10 @@ module.exports = (ctx) => {
   // POST /api/login (Garcom / Equipe)
   router.post('/login', loginLimiter || ((req, res, next) => next()), async (req, res) => {
     try {
-      const { usuario, senha, app } = req.body;
+      const { usuario, senha, app } = req.body || {};
+      if (!usuario || !senha || typeof usuario !== 'string' || typeof senha !== 'string') {
+        return res.status(400).json({ error: 'Usuário e senha são obrigatórios.' });
+      }
       const appOrigem = (app || 'garcom').toLowerCase().trim();
 
       let result;
@@ -67,8 +70,8 @@ module.exports = (ctx) => {
         const garcom = result.rows[0];
         delete garcom.senha;
         
-        // Validação de bloqueio de conta
-        if (garcom.ativo === false) {
+        // Validação de bloqueio de conta (compatível com boolean no Postgres e 0/1 no SQLite)
+        if (garcom.ativo === false || garcom.ativo === 0 || garcom.ativo === '0' || garcom.ativo === 'false' || garcom.ativo === 'f') {
           return res.status(403).json({
             error: 'Acesso Bloqueado: Este usuário foi desativado/bloqueado pela gerência. Entre em contato com a administração.'
           });
@@ -302,15 +305,18 @@ module.exports = (ctx) => {
       if (!mesa) return res.status(404).json({ error: 'Mesa não encontrada' });
 
       // 2.5 BLOQUEIO: Se já existe um código ativo (gerado pelo garçom), impede o escaneamento direto
-      const acessoExistente = (await query("SELECT id FROM codigos_acesso WHERE mesa_id = ? AND status = 'ativo'", [mesa_id])).rows[0];
+      const acessoExistente = (await query("SELECT id FROM codigos_acesso WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status = 'ativo'", [mesa_id])).rows[0];
       if (acessoExistente) {
           return res.status(400).json({ success: false, error: 'Esta mesa já possui um código ativo. Por favor, insira o código manualmente ou peça ao garçom.' });
       }
 
       let acesso;
       if (mesa.status === 'livre') {
-        // LÓGICA DE RODÍZIO (Round-Robin): Pega o garçom online que está há mais tempo sem atender
-        const proximoGarcom = (await query("SELECT id, usuario, nome FROM garcons WHERE is_online = ? AND (cargo = 'garcom' OR cargo = 'todos' OR cargo IS NULL OR cargo = '') ORDER BY last_assigned_at ASC LIMIT 1", [isPostgres ? true : 1])).rows[0];
+        // LÓGICA DE RODÍZIO (Round-Robin): Pega o garçom online (não pausado) que está há mais tempo sem atender
+        const proximoGarcom = (await query(
+          "SELECT id, usuario, nome FROM garcons WHERE is_online = ? AND (pausado IS NULL OR pausado = ?) AND (cargo = 'garcom' OR cargo = 'todos' OR cargo IS NULL OR cargo = '') ORDER BY CASE WHEN last_assigned_at IS NULL THEN 0 ELSE 1 END ASC, last_assigned_at ASC LIMIT 1",
+          [isPostgres ? true : 1, isPostgres ? false : 0]
+        )).rows[0];
         
         if (!proximoGarcom) {
           return res.status(503).json({ error: 'Nenhum garçom online no momento para te atender. Por favor, chame um atendente no balcão.' });
@@ -321,13 +327,13 @@ module.exports = (ctx) => {
         let codigo = '';
         for (let i = 0; i < 4; i++) codigo += caracteres.charAt(Math.floor(Math.random() * caracteres.length));
 
-        await query("INSERT INTO codigos_acesso (mesa_id, codigo) VALUES (?, ?)", [mesa_id, codigo]);
+        await query("INSERT INTO codigos_acesso (mesa_id, codigo, status) VALUES (?, ?, 'ativo')", [mesa_id, codigo]);
         await query("UPDATE mesas SET status = 'ocupada', garcom_id = ? WHERE id = ?", [garcom_id, mesa_id]);
         
         // Atualiza o timestamp para mover o garçom para o fim da fila
         await query("UPDATE garcons SET last_assigned_at = ? WHERE id = ?", [new Date().toISOString(), proximoGarcom.id]);
 
-        acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR ca.mesa_id = m.numero) WHERE CAST(ca.mesa_id AS TEXT) = CAST(? AS TEXT) AND ca.status = 'ativo' ORDER BY ca.id DESC LIMIT 1", [mesa_id])).rows[0];
+        acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(ca.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE CAST(ca.mesa_id AS TEXT) = CAST(? AS TEXT) AND ca.status = 'ativo' ORDER BY ca.id DESC LIMIT 1", [mesa_id])).rows[0];
         
         console.log(`🤖 [Rodízio] Mesa ${mesa.numero} atribuída a: ${proximoGarcom.nome}`);
         
@@ -344,7 +350,7 @@ module.exports = (ctx) => {
         });
       }
 
-      const pedidoAtivo = (await query("SELECT id FROM pedidos WHERE mesa_id = ? AND status NOT IN ('entregue', 'cancelado') ORDER BY id DESC LIMIT 1", [mesa_id])).rows[0];
+      const pedidoAtivo = (await query("SELECT id FROM pedidos WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status NOT IN ('entregue', 'cancelado') ORDER BY id DESC LIMIT 1", [mesa_id])).rows[0];
 
       const token = jwt.sign({ 
         mesa_id: acesso.mesa_id, 
@@ -376,7 +382,7 @@ module.exports = (ctx) => {
       if (!caixa) return res.status(403).json({ error: 'ESTABELECIMENTO FECHADO: O cardápio digital só funciona com o caixa aberto.' });
 
       // 2. Verifica se o código é válido e ativo
-      const acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR ca.mesa_id = m.numero) WHERE UPPER(ca.codigo) = UPPER(?) AND ca.status = 'ativo'", [codigo])).rows[0];
+      const acesso = (await query("SELECT ca.*, m.numero as mesa_numero FROM codigos_acesso ca JOIN mesas m ON (CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(ca.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE UPPER(ca.codigo) = UPPER(?) AND ca.status = 'ativo'", [codigo])).rows[0];
 
       if (!acesso) return res.status(401).json({ error: 'Código inválido ou já expirado.' });
 

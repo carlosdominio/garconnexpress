@@ -493,11 +493,14 @@
                 if (data.erro) {
                     Swal.fire('Erro', 'CEP não encontrado.', 'error');
                 } else {
-                    document.getElementById('cust-address').value = data.logradouro;
-                    document.getElementById('cust-bairro').value = data.bairro;
+                    document.getElementById('cust-address').value = data.logradouro || '';
+                    document.getElementById('cust-bairro').value = data.bairro || '';
                     const numField = document.getElementById('cust-number');
-                    numField.focus();
+                    if (numField) numField.focus();
                     mostrarToast("Endereço preenchido! Digite o número.");
+                    if (typeof calcularFreteCliente === 'function') {
+                        calcularFreteCliente().catch(() => {});
+                    }
                 }
             } catch (error) {
                 Swal.fire('Erro', 'Falha ao buscar CEP. Tente digitar manualmente.', 'error');
@@ -590,18 +593,30 @@
         }
 
         async function loadMenu() {
+            const loadingEl = document.getElementById('loading');
             try {
                 const res = await fetch('/api/menu?delivery=true');
-                fullMenu = await res.json();
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                if (!Array.isArray(data)) throw new Error('Resposta de cardápio inválida.');
+                fullMenu = data;
                 renderCategories();
                 renderMenu();
                 document.getElementById('main-content').style.display = 'block';
-                document.getElementById('loading').style.display = 'none';
-            } catch(e) { console.error(e); }
+            } catch (e) {
+                console.error('Erro ao carregar cardápio delivery:', e);
+                const container = document.getElementById('menu-container');
+                if (container) {
+                    container.innerHTML = `<div style="text-align:center; padding: 2rem; color: var(--text-light);"><p>Não foi possível carregar o cardápio agora.</p><button onclick="loadMenu()" style="margin-top:10px; padding:10px 18px; border-radius:8px; border:none; background:var(--primary); color:#fff; font-weight:700; cursor:pointer;">Tentar Novamente</button></div>`;
+                }
+                document.getElementById('main-content').style.display = 'block';
+            } finally {
+                if (loadingEl) loadingEl.style.display = 'none';
+            }
         }
 
         function renderCategories() {
-            const cats = ['Tudo', ...new Set(fullMenu.map(i => i.categoria.trim().toUpperCase()))];
+            const cats = ['Tudo', ...new Set(fullMenu.map(i => (i.categoria || 'OUTROS').trim().toUpperCase()))];
             document.getElementById('categories-container').innerHTML = cats.map(c => `<div class="category-pill ${(currentCategory===null && c==='Tudo')||currentCategory===c?'active':''}" onclick="filterCategory('${c}')">${c}</div>`).join('');
         }
 
@@ -632,7 +647,7 @@
             const container = document.getElementById('menu-container');
             container.innerHTML = '';
             
-            let menuToShow = currentCategory ? fullMenu.filter(i => i.categoria.trim().toUpperCase() === currentCategory) : fullMenu;
+            let menuToShow = currentCategory ? fullMenu.filter(i => (i.categoria || 'OUTROS').trim().toUpperCase() === currentCategory) : fullMenu;
             
             if (searchTerm) {
                 menuToShow = menuToShow.filter(i => 
@@ -651,7 +666,7 @@
                 return;
             }
             
-            const groups = menuToShow.reduce((acc, i) => { const n = i.categoria.trim().toUpperCase(); if(!acc[n]) acc[n]=[]; acc[n].push(i); return acc; }, {});
+            const groups = menuToShow.reduce((acc, i) => { const n = (i.categoria || 'OUTROS').trim().toUpperCase(); if(!acc[n]) acc[n]=[]; acc[n].push(i); return acc; }, {});
             
             for (const cat in groups) {
                 const section = document.createElement('div');
@@ -696,6 +711,7 @@
             renderMenu();
             updateCartBar();
             renderCartModal();
+            updateCartBar();
         }
 
         function updateCartBar() {
@@ -807,6 +823,7 @@
             }
 
             renderCartModal();
+            updateCartBar();
         }
 
         async function calcularFreteCliente() {
@@ -1021,8 +1038,8 @@
                         location.reload();
                     });
                 } else {
-                    const err = await response.json();
-                    Swal.fire('Erro', err.error || 'Falha ao enviar pedido.', 'error');
+                    const err = await response.json().catch(() => ({}));
+                    Swal.fire('Erro', err.message || err.error || 'Falha ao enviar pedido.', 'error');
                 }
             } catch (error) {
                 console.error(error);
@@ -1030,26 +1047,6 @@
             } finally {
                 btn.disabled = false;
                 btn.innerHTML = '<i class="fas fa-check"></i> FINALIZAR PEDIDO';
-            }
-        }
-
-        async function buscarCEP() {
-            const cepInput = document.getElementById('cust-cep')?.value.replace(/\D/g, '');
-            if (!cepInput || cepInput.length !== 8) return Swal.fire('Aviso', 'Digite um CEP válido com 8 dígitos.', 'warning');
-            try {
-                const res = await fetch(`https://viacep.com.br/ws/${cepInput}/json/`);
-                if (res.ok) {
-                    const data = await res.json();
-                    if (!data.erro) {
-                        if (document.getElementById('cust-address')) document.getElementById('cust-address').value = data.logradouro || '';
-                        if (document.getElementById('cust-bairro')) document.getElementById('cust-bairro').value = data.bairro || '';
-                        await calcularFreteCliente();
-                    } else {
-                        Swal.fire('Aviso', 'CEP não encontrado.', 'warning');
-                    }
-                }
-            } catch (e) {
-                console.error('Erro ao buscar CEP:', e);
             }
         }
     </script>
