@@ -663,11 +663,11 @@
             <div class="label-filtrar">
               <span style="font-size: 1.3rem;">🔍</span> BUSCA:
             </div>
-            <input type="text" id="filtro-historico-busca" placeholder="ID ou Mesa..." 
-                   oninput="filtrarHistorico(this.value)"
+            <input type="text" id="filtro-historico-busca" placeholder="ID, Mesa ou Item..." 
+                   oninput="filtrarHistorico(this.value, 'busca')"
                    style="padding: 10px; border-radius: 8px; border: 2px solid #edf2f7; font-size: 0.95rem; width: 150px; font-weight: bold;">
             
-            <select id="filtro-historico-select" onchange="document.getElementById('filtro-historico-busca').value=''; filtrarHistorico(this.value)"
+            <select id="filtro-historico-select" onchange="document.getElementById('filtro-historico-busca').value=''; filtrarHistorico(this.value, 'select')"
                     style="display: none;">
               <option value="">Todas</option>
             </select>
@@ -683,7 +683,7 @@
               </div>
             </div>
             
-            <button onclick="document.getElementById('filtro-historico-busca').value=''; document.getElementById('filtro-historico-select').value=''; filtrarHistorico(''); if (typeof sincronizarFiltroCustomizadoHistorico === 'function') sincronizarFiltroCustomizadoHistorico();" 
+            <button onclick="document.getElementById('filtro-historico-busca').value=''; document.getElementById('filtro-historico-select').value=''; filtrarHistorico('', 'limpar'); if (typeof sincronizarFiltroCustomizadoHistorico === 'function') sincronizarFiltroCustomizadoHistorico();" 
                     class="btn-ver-tudo">
               LIMPAR
             </button>
@@ -2618,7 +2618,7 @@
   <script src="https://js.pusher.com/8.2.0/pusher.min.js"></script>
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-  <script src="app_v3.js?v=4.1.2-balcao-categoria-fix"></script>
+  <script src="app_v3.js?v=4.1.3-historico-busca-precisa"></script>
   <!-- Modal: Mesa Aguardando Cliente -->
   <div id="modal-mesa-aguardando" class="modal">
     <div class="modal-content" style="max-width: 420px; border-radius: 16px; overflow: hidden; padding: 0;">

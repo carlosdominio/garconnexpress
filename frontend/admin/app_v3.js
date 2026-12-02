@@ -5829,7 +5829,7 @@ function sincronizarFiltroCustomizado() {
 
   // Sincroniza label inicial com o valor selecionado nativamente
   const selectedOpt = nativeSelect.options[nativeSelect.selectedIndex];
-  if (selectedOpt) customLabel.innerText = selectedOpt.innerText;
+  customLabel.innerText = selectedOpt ? selectedOpt.innerText : 'Todas';
 
   customOptionsDiv.innerHTML = '';
 
@@ -5880,7 +5880,7 @@ function sincronizarFiltroCustomizadoMesas() {
   
   // Sincroniza label inicial com o valor selecionado nativamente
   const selectedOpt = nativeSelect.options[nativeSelect.selectedIndex];
-  if (selectedOpt) customLabel.innerText = selectedOpt.innerText;
+  customLabel.innerText = selectedOpt ? selectedOpt.innerText : 'Todas';
 
   Array.from(nativeSelect.options).forEach(opt => {
     const item = document.createElement('div');
@@ -5983,7 +5983,7 @@ function sincronizarFiltroCustomizadoHistorico() {
   customOptionsDiv.innerHTML = '';
   
   const selectedOpt = nativeSelect.options[nativeSelect.selectedIndex];
-  if (selectedOpt) customLabel.innerText = selectedOpt.innerText;
+  customLabel.innerText = selectedOpt ? selectedOpt.innerText : 'Todas';
 
   Array.from(nativeSelect.options).forEach(opt => {
     const item = document.createElement('div');
@@ -6440,6 +6440,26 @@ function verificarSePedidoEhDeHoje(p, dataHojeStr) {
   return false;
 }
 
+function normalizarTextoBuscaHistorico(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function obterChaveLocalSelectHistorico(p) {
+  if (!p) return 'BALCÃO';
+  if (p.garcom_id === 'DELIVERY') return isPedidoRetiradaLocal(p) ? 'RETIRADA' : 'DELIVERY';
+  if (isPedidoFuncionario(p)) return formatarNomeMesaHistorico(p);
+  const numRaw = p.mesa_numero !== undefined && p.mesa_numero !== null ? String(p.mesa_numero).trim() : '';
+  if (isPedidoBalcao(p) || (!numRaw && (!p.mesa_id || String(p.mesa_id).toLowerCase() === 'null'))) {
+    const limpo = numRaw.replace(/^((comanda\s*balc[aã]o|balc[aã]o|balcao|comanda)\s*:?\s*)+/gi, '').trim();
+    return limpo ? `BALCÃO ${limpo.toUpperCase()}` : 'BALCÃO';
+  }
+  return formatarNomeMesaHistorico(p);
+}
+
 async function carregarHistorico() {
   const res = await fetch('/api/pedidos/historico-detalhado');
   if (!res.ok) return;
@@ -6454,25 +6474,42 @@ async function exibirHistorico() {
   const containerCancelados = document.getElementById('lista-cancelados');
   if (!containerFinalizados || !containerCancelados) return;
 
-  // 1. Filtrar Dados (Select Inteligente + Busca Texto)
+  // 1. Filtrar Dados (Select Inteligente + Busca Texto normalizada sem acentos)
   const selectFiltro = document.getElementById('filtro-historico-select');
   const filtroMesa = selectFiltro?.value || '';
-  const buscaTexto = document.getElementById('filtro-historico-busca')?.value.toLowerCase().trim() || '';
+  const buscaRaw = document.getElementById('filtro-historico-busca')?.value || '';
+  const buscaTexto = normalizarTextoBuscaHistorico(buscaRaw);
+  const buscaIdSemHash = buscaTexto.replace(/^#/, '');
   
   let pedidosFiltrados = historico;
   
   if (filtroMesa || buscaTexto) {
     pedidosFiltrados = historico.filter(p => {
       const mesaIdentificador = formatarNomeMesaHistorico(p);
-      const garcom = (p.garcom_nome || '').toLowerCase();
+      const chaveLocal = obterChaveLocalSelectHistorico(p);
+      const garcomNome = String(p.garcom_nome || '').trim();
+      const garcomId = String(p.garcom_id || '').trim();
       const idPedido = String(p.id);
       
-      const matchesItens = !buscaTexto || (p.itens && p.itens.some(item => (item.nome || '').toLowerCase().includes(buscaTexto)));
-      const matchesSelect = !filtroMesa || (mesaIdentificador === filtroMesa || p.garcom_nome === filtroMesa);
+      let matchesSelect = true;
+      if (filtroMesa) {
+        if (filtroMesa.startsWith('local:')) {
+          matchesSelect = (chaveLocal === filtroMesa.slice(6));
+        } else if (filtroMesa.startsWith('garcom:')) {
+          const alvoGarcom = filtroMesa.slice(7);
+          matchesSelect = (garcomNome === alvoGarcom || (!garcomNome && garcomId === alvoGarcom));
+        } else {
+          matchesSelect = (mesaIdentificador === filtroMesa || chaveLocal === filtroMesa || garcomNome === filtroMesa);
+        }
+      }
+
+      const matchesItens = !buscaTexto || (p.itens && p.itens.some(item => normalizarTextoBuscaHistorico(item.nome).includes(buscaTexto)));
       const matchesBusca = !buscaTexto || (
-        idPedido.includes(buscaTexto) || 
-        mesaIdentificador.toLowerCase().includes(buscaTexto) || 
-        garcom.includes(buscaTexto) ||
+        (buscaIdSemHash && idPedido.includes(buscaIdSemHash)) || 
+        normalizarTextoBuscaHistorico(mesaIdentificador).includes(buscaTexto) || 
+        normalizarTextoBuscaHistorico(chaveLocal).includes(buscaTexto) || 
+        normalizarTextoBuscaHistorico(garcomNome).includes(buscaTexto) ||
+        normalizarTextoBuscaHistorico(garcomId).includes(buscaTexto) ||
         matchesItens
       );
       
@@ -6483,9 +6520,10 @@ async function exibirHistorico() {
   pedidosFiltradosHistoricoFinalizados = pedidosFiltrados.filter(p => p.status === 'entregue');
   pedidosFiltradosHistoricoCancelados = pedidosFiltrados.filter(p => p.status === 'cancelado');
 
-  // 2. Faturamento e População do Select
+  // 2. Faturamento e População do Select (separa Locais de Garçons para evitar colisão de nomes)
   let faturamentoTotal = 0;
-  const opcoesFiltro = new Set();
+  const opcoesLocais = new Set();
+  const opcoesGarcons = new Set();
   const dataHojeStr = new Date().toLocaleDateString('pt-BR');
   
   historico.forEach(p => {
@@ -6494,8 +6532,8 @@ async function exibirHistorico() {
     if (p.status === 'entregue' && verificarSePedidoEhDeHoje(p, dataHojeStr)) {
       faturamentoTotal += valorConsolidado;
     }
-    opcoesFiltro.add(formatarNomeMesaHistorico(p));
-    if (p.garcom_nome) opcoesFiltro.add(p.garcom_nome);
+    opcoesLocais.add(obterChaveLocalSelectHistorico(p));
+    if (p.garcom_nome) opcoesGarcons.add(String(p.garcom_nome).trim());
   });
   
   const fatEl = document.getElementById('faturamento-total-dia');
@@ -6506,29 +6544,49 @@ async function exibirHistorico() {
 
   if (selectFiltro) {
     const valAnterior = selectFiltro.value;
-    const currentOptions = Array.from(selectFiltro.options).map(o => o.value).filter(v => v !== "");
-    const newOptionsList = Array.from(opcoesFiltro).sort((a,b) => a.localeCompare(b, undefined, {numeric:true}));
+    const locaisOrdenados = Array.from(opcoesLocais)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .map(l => ({ value: `local:${l}`, label: l }));
+    const garconsOrdenados = Array.from(opcoesGarcons)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .map(g => ({ value: `garcom:${g}`, label: `👤 ${g}` }));
+    const newOptionsList = [...locaisOrdenados, ...garconsOrdenados];
+    const currentSignature = Array.from(selectFiltro.options)
+      .filter(o => o.value !== '')
+      .map(o => `${o.value}::${o.textContent}`);
+    const nextSignature = newOptionsList.map(o => `${o.value}::${o.label}`);
     
-    if (JSON.stringify(currentOptions) !== JSON.stringify(newOptionsList)) {
-      selectFiltro.innerHTML = '<option value="">Todos</option>';
+    if (JSON.stringify(currentSignature) !== JSON.stringify(nextSignature)) {
+      selectFiltro.innerHTML = '<option value="">Todas</option>';
       newOptionsList.forEach(opt => {
         const o = document.createElement('option');
-        o.value = opt;
-        o.innerText = opt;
+        o.value = opt.value;
+        o.innerText = opt.label;
         selectFiltro.appendChild(o);
       });
-      if (newOptionsList.includes(valAnterior)) {
+      if (newOptionsList.some(o => o.value === valAnterior)) {
         selectFiltro.value = valAnterior;
+      } else {
+        selectFiltro.value = '';
       }
     }
   }
   sincronizarFiltroCustomizadoHistorico();
 
-  // 3. Renderizar Colunas
+  // 3. Ajusta páginas válidas ANTES de renderizar as colunas
+  const totalPaginasFinalizados = Math.ceil(pedidosFiltradosHistoricoFinalizados.length / ITENS_POR_PAGINA_HISTORICO);
+  const totalPaginasCancelados = Math.ceil(pedidosFiltradosHistoricoCancelados.length / ITENS_POR_PAGINA_HISTORICO);
+  if (pedidosFiltradosHistoricoFinalizados.length === 0) paginaAtualFinalizados = 0;
+  else if (paginaAtualFinalizados < 1) paginaAtualFinalizados = 1;
+  else if (paginaAtualFinalizados > totalPaginasFinalizados) paginaAtualFinalizados = totalPaginasFinalizados;
+
+  if (pedidosFiltradosHistoricoCancelados.length === 0) paginaAtualCancelados = 0;
+  else if (paginaAtualCancelados < 1) paginaAtualCancelados = 1;
+  else if (paginaAtualCancelados > totalPaginasCancelados) paginaAtualCancelados = totalPaginasCancelados;
+
+  // 4. Renderizar Colunas e UI de Paginação sincronizadas
   renderizarColunaHistorico('finalizados', pedidosFiltradosHistoricoFinalizados, paginaAtualFinalizados, containerFinalizados);
   renderizarColunaHistorico('cancelados', pedidosFiltradosHistoricoCancelados, paginaAtualCancelados, containerCancelados);
-
-  // 4. Atualizar UI de Paginação
   atualizarPaginacaoHistorico();
 }
 
@@ -6736,7 +6794,18 @@ function atualizarPaginacaoHistorico() {
   }
 }
 
-function filtrarHistorico(valor) {
+function filtrarHistorico(valor, origem = 'busca') {
+  paginaAtualFinalizados = 1;
+  paginaAtualCancelados = 1;
+  if (origem === 'busca') {
+    const selectFiltro = document.getElementById('filtro-historico-select');
+    if (selectFiltro && selectFiltro.value) {
+      selectFiltro.value = '';
+      if (typeof sincronizarFiltroCustomizadoHistorico === 'function') {
+        sincronizarFiltroCustomizadoHistorico();
+      }
+    }
+  }
   exibirHistorico();
 }
 
