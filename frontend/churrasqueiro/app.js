@@ -878,6 +878,10 @@ async function configurarPusher() {
 
         canal.bind('versao-app-atualizada', (data) => {
             console.log('🔄 Versão do código atualizada pelo Admin!', data);
+            const vRaw = data && (data.web_version || data.versao) ? String(data.web_version || data.versao).trim() : '';
+            if (vRaw && !['1.0.0', '1.3.1', '5.0.5'].includes(vRaw)) {
+                try { localStorage.setItem('versao_web_churrasqueiro', vRaw); } catch (e) {}
+            }
             if (isNativeApp) {
                 verificarAtualizacaoApk('churrasqueiro', true);
             } else {
@@ -1676,15 +1680,32 @@ async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
 }
 
 const CLIENT_VERSION = '4.0.0';
+let _recarregandoPorVersaoChurrasco = false;
 async function verificarVersaoSistema() {
+    if (_recarregandoPorVersaoChurrasco) return;
     try {
-        const res = await fetch(`${API_BASE_URL}/api/versao?_t=${Date.now()}`);
+        const baseVersao = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:')
+            ? API_BASE_URL
+            : '';
+        const res = await fetch(`${baseVersao}/api/versao?_t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
-        if (data && data.versao && data.versao !== CLIENT_VERSION) {
-            console.log(`🔄 Nova versão do sistema encontrada (${data.versao}). Recarregando...`);
-            exibirTelaCarregamentoSistema('⚡ Atualizando Churrasqueiro', 'Nova versão do sistema detectada. Aplicando atualizações...');
-            setTimeout(() => window.location.reload(true), 1500);
+        if (data && data.versao) {
+            const vServidor = String(data.versao).trim();
+            const versaoSalva = localStorage.getItem('versao_web_churrasqueiro') || CLIENT_VERSION;
+            if (vServidor !== versaoSalva) {
+                try {
+                    localStorage.setItem('versao_web_churrasqueiro', vServidor);
+                } catch (storageErr) {
+                    console.warn('⚠️ Falha ao salvar versao_web_churrasqueiro no localStorage:', storageErr);
+                    return;
+                }
+                if (localStorage.getItem('versao_web_churrasqueiro') !== vServidor) return;
+                _recarregandoPorVersaoChurrasco = true;
+                console.log(`🔄 Nova versão do sistema encontrada (${vServidor} vs ${versaoSalva}). Recarregando...`);
+                exibirTelaCarregamentoSistema('⚡ Atualizando Churrasqueiro', 'Nova versão do sistema detectada. Aplicando atualizações...');
+                setTimeout(() => window.location.reload(true), 1500);
+            }
         }
     } catch (e) {
         console.error('Erro ao verificar versão do sistema:', e);

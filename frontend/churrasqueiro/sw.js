@@ -1,4 +1,4 @@
-const CACHE_NAME = 'churrasqueiro-cache-v3';
+const CACHE_NAME = 'churrasqueiro-cache-v4';
 const urlsToCache = [
   'index.html',
   'style.css',
@@ -105,12 +105,20 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Network-First para página principal
-  if (event.request.mode === 'navigate' || event.request.url.includes('index.html')) {
+  // Network-First para página principal, scripts e folhas de estilo (garante última versão online)
+  if (event.request.mode === 'navigate' || event.request.url.includes('index.html') || event.request.url.includes('app.js') || event.request.url.includes('style.css')) {
     event.respondWith(
-      fetch(event.request).catch(() => {
-        return caches.match(event.request).then(res => res || new Response("", { status: 200, statusText: "OK" }));
-      })
+      fetch(event.request)
+        .then(response => {
+          if (response && response.status === 200) {
+            const cloned = response.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put(event.request, cloned));
+          }
+          return response;
+        })
+        .catch(() => {
+          return caches.match(event.request).then(res => res || new Response("", { status: 200, statusText: "OK" }));
+        })
     );
     return;
   }

@@ -91,15 +91,6 @@
                 </div>
 
                 <script>
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('sw.js')
-          .then(reg => {
-            console.log('✅ Service Worker do Churrasqueiro registrado!', reg.scope);
-          })
-          .catch(err => console.error('Erro no Service Worker:', err));
-      }
-    </script>
-                <script>
                     function toggleMostrarSenha(inputId, button) {
                         const input = document.getElementById(inputId);
                         if (!input) return;
@@ -259,9 +250,13 @@
 
     <script src="https://js.pusher.com/8.2.0/pusher.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-    <script src="app.js?v=1.0.3-user-badge"></script>
+    <script src="app.js?v=1.0.4-versao-sync"></script>
     <script>
-      if ('serviceWorker' in navigator) {
+      const isNativeSwChurrasco = (window.Capacitor && window.Capacitor.isNativePlatform()) ||
+                                  navigator.userAgent.includes('Capacitor') ||
+                                  navigator.userAgent.includes('GarconnExpress') ||
+                                  window.location.protocol === 'file:';
+      if (!isNativeSwChurrasco && 'serviceWorker' in navigator) {
         navigator.serviceWorker.register('sw.js')
           .then(reg => console.log('✅ SW Churrasqueiro registrado!', reg.scope))
           .catch(err => console.error('Erro no SW:', err));

@@ -337,7 +337,9 @@ const App = {
         }
 
         setTimeout(() => {
-            ocultarTelaCarregamentoSistema();
+            if (!this._recarregandoPorVersao) {
+                ocultarTelaCarregamentoSistema();
+            }
             if (window.Capacitor && window.Capacitor.Plugins.SplashScreen) {
                 window.Capacitor.Plugins.SplashScreen.hide();
             }
@@ -345,15 +347,28 @@ const App = {
     },
 
     async verificarVersaoSistema() {
-        const CLIENT_VERSION = '1.3.1';
+        const CLIENT_VERSION = '4.0.0';
+        if (this._recarregandoPorVersao) return;
         try {
-            const res = await fetch(`${API_BASE_URL}/api/versao?_t=${new Date().getTime()}`);
+            const res = await fetch(`${API_BASE_URL}/api/versao?_t=${new Date().getTime()}`, { cache: 'no-store' });
             if (!res.ok) return;
             const data = await res.json();
-            if (data && data.versao && data.versao !== CLIENT_VERSION) {
-                console.log(`🔄 Nova versão do sistema encontrada (${data.versao}). Recarregando...`);
-                exibirTelaCarregamentoSistema('🛵 Atualizando Entregas', 'Nova versão do sistema detectada. Aplicando atualizações...');
-                setTimeout(() => window.location.reload(true), 1500);
+            if (data && data.versao) {
+                const vServidor = String(data.versao).trim();
+                const versaoSalva = localStorage.getItem('versao_web_motoboy') || CLIENT_VERSION;
+                if (vServidor !== versaoSalva) {
+                    try {
+                        localStorage.setItem('versao_web_motoboy', vServidor);
+                    } catch (storageErr) {
+                        console.warn('⚠️ Falha ao salvar versao_web_motoboy no localStorage:', storageErr);
+                        return;
+                    }
+                    if (localStorage.getItem('versao_web_motoboy') !== vServidor) return;
+                    this._recarregandoPorVersao = true;
+                    console.log(`🔄 Nova versão do sistema encontrada (${vServidor} vs ${versaoSalva}). Recarregando...`);
+                    exibirTelaCarregamentoSistema('🛵 Atualizando Entregas', 'Nova versão do sistema detectada. Aplicando atualizações...');
+                    setTimeout(() => window.location.reload(true), 1500);
+                }
             }
         } catch (e) {
             console.error('Erro ao verificar versão do sistema:', e);
@@ -1085,6 +1100,10 @@ const App = {
 
                 this.channel.bind('versao-app-atualizada', (data) => {
                     console.log('🔄 Versão do código atualizada pelo Admin!', data);
+                    const vRaw = data && (data.web_version || data.versao) ? String(data.web_version || data.versao).trim() : '';
+                    if (vRaw && !['1.0.0', '1.3.1', '5.0.5'].includes(vRaw)) {
+                        try { localStorage.setItem('versao_web_motoboy', vRaw); } catch (e) {}
+                    }
                     if (isNativeApp) {
                         verificarAtualizacaoApk('motoboy', true);
                     } else {
