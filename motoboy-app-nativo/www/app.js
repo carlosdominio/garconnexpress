@@ -375,13 +375,49 @@ const App = {
         }
     },
 
+    limparSessaoLocal() {
+        localStorage.removeItem('motoboy_token');
+        localStorage.removeItem('motoboy_user');
+        localStorage.removeItem('motoboy_pausado');
+        this.state.token = null;
+        this.state.user = {};
+    },
+
+    isTokenExpirado(token) {
+        if (!token || typeof token !== 'string') return true;
+        const partes = token.split('.');
+        if (partes.length !== 3) return false;
+        try {
+            const base64 = partes[1].replace(/-/g, '+').replace(/_/g, '/');
+            const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+            const payload = JSON.parse(atob(padded));
+            return Boolean(payload && typeof payload.exp === 'number' && Date.now() >= payload.exp * 1000);
+        } catch (e) {
+            return false;
+        }
+    },
+
+    encerrarSessaoExpirada() {
+        const hadToken = Boolean(this.state.token || localStorage.getItem('motoboy_token'));
+        this.limparSessaoLocal();
+        this.checkAuth();
+        if (hadToken && this.ui && typeof this.ui.showToast === 'function') {
+            this.ui.showToast('Sessão expirada. Faça login novamente.', 'warning');
+        }
+    },
+
     checkAuth() {
         const screen = document.getElementById('login-screen');
+        const tokenAtual = this.state.token || localStorage.getItem('motoboy_token');
+        if (tokenAtual && this.isTokenExpirado(tokenAtual)) {
+            console.warn('⚠️ Token JWT do Motoboy expirado detectado localmente. Retornando ao login.');
+            this.limparSessaoLocal();
+        }
         if (!this.state.token) {
             if (screen) screen.style.display = 'flex';
             document.body.style.overflow = 'hidden';
             ocultarTelaCarregamentoSistema();
-            if (window.Capacitor && window.Capacitor.Plugins.SplashScreen) {
+            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SplashScreen) {
                 window.Capacitor.Plugins.SplashScreen.hide();
             }
             this.setupLoginForm();
@@ -522,7 +558,7 @@ const App = {
             });
             
             if (res.status === 401 || res.status === 403) {
-                this.logout();
+                this.encerrarSessaoExpirada();
                 return;
             }
 
@@ -630,6 +666,10 @@ const App = {
                 },
                 body: JSON.stringify({ pausado: novoStatusPausado })
             });
+            if (res.status === 401 || res.status === 403) {
+                this.encerrarSessaoExpirada();
+                return;
+            }
             const data = await res.json();
             if (!data.success) {
                 // Reverte estado local se o servidor recusar a alteração
@@ -650,6 +690,10 @@ const App = {
             const res = await fetch(`${API_BASE_URL}/api/setor/status-fila?app_type=motoboy`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
+            if (res.status === 401 || res.status === 403) {
+                this.encerrarSessaoExpirada();
+                return;
+            }
             if (res.ok) {
                 const data = await res.json();
                 if (data && typeof data.pausado === 'boolean') {
@@ -940,11 +984,14 @@ const App = {
         async syncToken(token) {
             window._ultimoTokenFcm = token;
             try {
-                await fetch(`${API_BASE_URL}/api/subscribe-motoboy`, {
+                const res = await fetch(`${API_BASE_URL}/api/subscribe-motoboy`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${App.state.token}` },
                     body: JSON.stringify({ endpoint: token, pausado: App.state.pausado })
                 });
+                if (res.status === 401 || res.status === 403) {
+                    App.encerrarSessaoExpirada();
+                }
             } catch (e) {}
         },
 
@@ -1605,6 +1652,10 @@ const App = {
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${App.state.token}` },
                     body: JSON.stringify({ status: 'aguardando_fechamento' })
                 });
+                if (res.status === 401 || res.status === 403) {
+                    App.encerrarSessaoExpirada();
+                    return;
+                }
                 if (res.ok) await App.loadPedidos(); else btn.disabled = false;
             } catch (e) { btn.disabled = false; } finally {
                 showLoading(false);

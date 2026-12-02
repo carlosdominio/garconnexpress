@@ -3699,6 +3699,19 @@ async function lazyInitDb() {
           } catch(e) {
             console.warn('Aviso ao adicionar coluna ativo em garcons:', e.message);
           }
+
+          // Controle de sessão única e disponibilidade online dos colaboradores
+          for (const [col, def] of [
+            ['is_online', 'BOOLEAN DEFAULT FALSE'],
+            ['last_assigned_at', 'TIMESTAMP'],
+            ['session_id', 'TEXT']
+          ]) {
+            try {
+              await db.query(`ALTER TABLE garcons ADD COLUMN IF NOT EXISTS ${col} ${def}`);
+            } catch (e) {
+              console.warn(`Aviso ao adicionar coluna ${col} em garcons:`, e.message);
+            }
+          }
           
           try {
             const migCheck = await query("SELECT valor FROM sistema_config WHERE chave = 'mig_churrasco_clean'");
