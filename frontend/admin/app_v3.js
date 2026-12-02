@@ -541,6 +541,21 @@ function formatarTituloBalcaoLimpo(numero, comPrefixoComanda = true) {
 }
 window.formatarTituloBalcaoLimpo = formatarTituloBalcaoLimpo;
 
+function formatarRotuloBalcaoAdmin(entity, { comIcone = true, comPrefixoComanda = false, maiusculo = false } = {}) {
+  const rawNum = entity && (entity.mesa_numero !== undefined ? entity.mesa_numero : entity.numero);
+  const limpo = extrairNomeLimpoComanda(rawNum);
+  const pedId = entity && (entity.id || entity.pedido_id);
+  let texto;
+  if (limpo) {
+    texto = comPrefixoComanda ? `Comanda Balcão ${limpo}` : `Balcão ${limpo}`;
+  } else {
+    texto = pedId ? `Balcão #${pedId}` : 'Balcão';
+  }
+  if (maiusculo) texto = texto.toUpperCase();
+  return comIcone ? `🏪 ${texto}` : texto;
+}
+window.formatarRotuloBalcaoAdmin = formatarRotuloBalcaoAdmin;
+
 function obterCabecalhoModalMesaOuComanda(entity) {
   if (!entity) {
     return { titulo: 'Balcão', subtituloTipo: '', isComanda: false, isBalcao: true, isDelivery: false, isRetirada: false, isFuncionario: false, nomeLimpo: '' };
@@ -594,7 +609,7 @@ function obterCabecalhoModalMesaOuComanda(entity) {
       };
     }
     return {
-      titulo: '🏪 Balcão',
+      titulo: formatarRotuloBalcaoAdmin(entity, { comIcone: true }),
       subtituloTipo: '',
       isComanda: false,
       isBalcao: true,
@@ -698,7 +713,7 @@ function formatarNomeLimpoPedidoModal(pedido) {
     return `Funcionário: ${fn}`;
   }
   if (isPedidoBalcao(pedido)) {
-    return formatarTituloBalcaoLimpo(pedido.mesa_numero || '', true);
+    return formatarRotuloBalcaoAdmin(pedido, { comIcone: false, comPrefixoComanda: true });
   }
   if (pedido.mesa_numero) {
     const isCom = typeof isPedidoOuMesaComanda === 'function' && isPedidoOuMesaComanda(pedido);
@@ -721,7 +736,7 @@ function obterNomeExibicaoCard(pedido) {
     return `Funcionário: ${fn}`;
   }
   if (isPedidoBalcao(pedido)) {
-    return `🏪 ${formatarTituloBalcaoLimpo(pedido.mesa_numero || '', true)}`;
+    return formatarRotuloBalcaoAdmin(pedido, { comIcone: true, comPrefixoComanda: true });
   }
   return formatarNomeLimpoPedidoModal(pedido);
 }
@@ -6371,8 +6386,8 @@ function formatarNomeMesaHistorico(p) {
   let str = String(numRaw).trim();
   if (!str) return `BALCÃO #${p.id}`;
 
-  if (p.mesa_tipo === 'balcao') {
-    return formatarTituloBalcaoLimpo(str, true).toUpperCase();
+  if (p.mesa_tipo === 'balcao' || isPedidoBalcao(p)) {
+    return formatarRotuloBalcaoAdmin(p, { comIcone: false, comPrefixoComanda: true, maiusculo: true });
   }
 
   const isCom = (p.is_comanda == 1 || p.is_comanda === true || (p.mesa_tipo && p.mesa_tipo.includes('comanda')));
@@ -6454,8 +6469,7 @@ function obterChaveLocalSelectHistorico(p) {
   if (isPedidoFuncionario(p)) return formatarNomeMesaHistorico(p);
   const numRaw = p.mesa_numero !== undefined && p.mesa_numero !== null ? String(p.mesa_numero).trim() : '';
   if (isPedidoBalcao(p) || (!numRaw && (!p.mesa_id || String(p.mesa_id).toLowerCase() === 'null'))) {
-    const limpo = numRaw.replace(/^((comanda\s*balc[aã]o|balc[aã]o|balcao|comanda)\s*:?\s*)+/gi, '').trim();
-    return limpo ? `BALCÃO ${limpo.toUpperCase()}` : 'BALCÃO';
+    return formatarRotuloBalcaoAdmin(p, { comIcone: false, comPrefixoComanda: false, maiusculo: true });
   }
   return formatarNomeMesaHistorico(p);
 }
@@ -7725,11 +7739,25 @@ function aplicarFiltrosVisuais() {
     delivery: { pendentes: [], servidos: [], fechamento: [] }
   };
 
+  const normBusca = (v) => String(v || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  const buscaNorm = normBusca(filtroBuscaMesa);
+  const buscaIdSemHash = buscaNorm.replace(/^#/, '');
+
   cards.forEach(card => {
-    const mesaNome = (card.dataset.mesa || '').trim().toLowerCase();
-    const funcNome = (card.dataset.funcionario || '').trim().toLowerCase();
-    const matchesBusca = !filtroBuscaMesa || mesaNome.includes(filtroBuscaMesa) || funcNome.includes(filtroBuscaMesa) || (filtroBuscaMesa === 'func' && !!card.dataset.funcionario);
-    const matchesSelect = !filtroSelectMesa || mesaNome === filtroSelectMesa.toLowerCase();
+    const mesaNomeRaw = (card.dataset.mesa || '').trim().toLowerCase();
+    const mesaNome = normBusca(card.dataset.mesa);
+    const funcNome = normBusca(card.dataset.funcionario);
+    const pedidoIdStr = String(card.dataset.pedidoId || '').trim();
+    const matchesBusca = !buscaNorm ||
+      (buscaIdSemHash && pedidoIdStr.includes(buscaIdSemHash)) ||
+      mesaNome.includes(buscaNorm) ||
+      funcNome.includes(buscaNorm) ||
+      (buscaNorm === 'func' && !!card.dataset.funcionario);
+    const matchesSelect = !filtroSelectMesa || mesaNomeRaw === filtroSelectMesa.toLowerCase();
 
     const listId = card.parentElement ? card.parentElement.id : '';
     let group = 'garcom';
@@ -7847,8 +7875,7 @@ function atualizarSelectMesasAtivas() {
       return `Funcionário: ${fNome}`;
     }
     if (isPedidoBalcao(p)) {
-      const numTrim = String(p.mesa_numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').trim();
-      return numTrim ? `🏪 Balcão ${numTrim}` : `🏪 Balcão`;
+      return formatarRotuloBalcaoAdmin(p, { comIcone: true });
     }
     const numTrim = String(p.mesa_numero || '').replace(/^comanda\s*mesa\s*/i, '').replace(/^comanda\s*/i, '').replace(/^mesa\s*/i, '').trim();
     if (numTrim) return `Mesa ${numTrim}`;
@@ -7956,8 +7983,7 @@ async function exibirPedidos() {
       } else if (isFuncionario) {
         mesaNomeExibicao = `Funcionário: ${funcionarioNome}`;
       } else if (isBalcao) {
-        const numTrim = String(pedido.mesa_numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').trim();
-        mesaNomeExibicao = numTrim ? `🏪 Balcão ${numTrim}` : `🏪 Balcão`;
+        mesaNomeExibicao = formatarRotuloBalcaoAdmin(pedido, { comIcone: true });
       } else if (pedido.mesa_numero) {
         const numTrim = String(pedido.mesa_numero || '').replace(/^comanda\s*mesa\s*/i, '').replace(/^comanda\s*/i, '').replace(/^mesa\s*/i, '').trim();
         mesaNomeExibicao = numTrim ? `Mesa ${numTrim}` : `Mesa ${pedido.mesa_numero}`;
