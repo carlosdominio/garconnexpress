@@ -5472,7 +5472,13 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
           COALESCE(m.tipo, CASE WHEN p.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN 'funcionario' WHEN p.mesa_id IS NULL AND (p.garcom_id IS NULL OR p.garcom_id != 'DELIVERY') THEN 'balcao' WHEN UPPER(COALESCE(p.mesa_numero, '')) LIKE '%BALC%' THEN 'balcao' ELSE NULL END) as mesa_tipo,
           g.nome as garcom_nome 
         FROM pedidos p 
-        LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) 
+        LEFT JOIN mesas m ON (
+          CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT)
+          OR (
+            NOT EXISTS (SELECT 1 FROM mesas m_id WHERE CAST(p.mesa_id AS TEXT) = CAST(m_id.id AS TEXT))
+            AND CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)
+          )
+        )
         LEFT JOIN garcons g ON p.garcom_id = g.usuario 
         WHERE p.status IN ('entregue', 'cancelado') 
         ORDER BY p.created_at DESC 
@@ -5486,14 +5492,20 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
       }
       pedidosRes = await query(`
         SELECT p.*, 
-          m.numero as mesa_numero, 
-          m.is_comanda as is_comanda, 
+          COALESCE(p.mesa_numero, m.numero) as mesa_numero, 
+          COALESCE(p.is_comanda, m.is_comanda) as is_comanda, 
           (CASE WHEN p.is_funcionario IS TRUE OR m.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN TRUE ELSE FALSE END) as is_funcionario,
           COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome,
           COALESCE(m.tipo, CASE WHEN p.is_funcionario IS TRUE OR p.forma_pagamento LIKE '%Diária%' OR p.forma_pagamento LIKE '%Diaria%' THEN 'funcionario' WHEN p.mesa_id IS NULL AND (p.garcom_id IS NULL OR p.garcom_id != 'DELIVERY') THEN 'balcao' ELSE NULL END) as mesa_tipo,
           g.nome as garcom_nome 
         FROM pedidos p 
-        LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) 
+        LEFT JOIN mesas m ON (
+          CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT)
+          OR (
+            NOT EXISTS (SELECT 1 FROM mesas m_id WHERE CAST(p.mesa_id AS TEXT) = CAST(m_id.id AS TEXT))
+            AND CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)
+          )
+        )
         LEFT JOIN garcons g ON p.garcom_id = g.usuario 
         WHERE p.status IN ('entregue', 'cancelado') 
         ORDER BY p.created_at DESC 
@@ -5501,7 +5513,13 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
       `);
     }
     
-    const pedidos = pedidosRes.rows;
+    const vistosHistIds = new Set();
+    const pedidos = (pedidosRes.rows || []).filter(p => {
+      const k = String(p.id);
+      if (vistosHistIds.has(k)) return false;
+      vistosHistIds.add(k);
+      return true;
+    });
     if (pedidos.length === 0) return res.json([]);
 
     const ids = pedidos.map(p => p.id);
@@ -5540,12 +5558,25 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
 app.get('/api/pedidos/historico', isAuthenticated, async (req, res) => {
   try {
     let result;
+    const joinMesaHist = `(
+      CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT)
+      OR (
+        NOT EXISTS (SELECT 1 FROM mesas m_id WHERE CAST(p.mesa_id AS TEXT) = CAST(m_id.id AS TEXT))
+        AND CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)
+      )
+    )`;
     try {
-      result = await query(`SELECT p.*, COALESCE(p.mesa_numero, m.numero) as mesa_numero, COALESCE(p.is_comanda, m.is_comanda) as is_comanda, g.nome as garcom_nome FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) LEFT JOIN garcons g ON p.garcom_id = g.usuario WHERE p.status IN ('entregue', 'cancelado') ORDER BY p.created_at DESC LIMIT 50`);
+      result = await query(`SELECT p.*, COALESCE(p.mesa_numero, m.numero) as mesa_numero, COALESCE(p.is_comanda, m.is_comanda) as is_comanda, g.nome as garcom_nome FROM pedidos p LEFT JOIN mesas m ON ${joinMesaHist} LEFT JOIN garcons g ON p.garcom_id = g.usuario WHERE p.status IN ('entregue', 'cancelado') ORDER BY p.created_at DESC LIMIT 50`);
     } catch(e) {
-      result = await query(`SELECT p.*, m.numero as mesa_numero, m.is_comanda as is_comanda, g.nome as garcom_nome FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) LEFT JOIN garcons g ON p.garcom_id = g.usuario WHERE p.status IN ('entregue', 'cancelado') ORDER BY p.created_at DESC LIMIT 50`);
+      result = await query(`SELECT p.*, m.numero as mesa_numero, m.is_comanda as is_comanda, g.nome as garcom_nome FROM pedidos p LEFT JOIN mesas m ON ${joinMesaHist} LEFT JOIN garcons g ON p.garcom_id = g.usuario WHERE p.status IN ('entregue', 'cancelado') ORDER BY p.created_at DESC LIMIT 50`);
     }
-    res.json(result.rows);
+    const vistosHist = new Set();
+    res.json((result.rows || []).filter(p => {
+      const k = String(p.id);
+      if (vistosHist.has(k)) return false;
+      vistosHist.add(k);
+      return true;
+    }));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
