@@ -94,7 +94,8 @@ window.fetch = async (...args) => {
         const response = await originalFetch(...args);
 
         // Se sessão expirar (401/403)
-        if ((response.status === 401 || response.status === 403) && !args[0].includes('/api/login') && !args[0].includes('/api/admin/login')) {
+        const reqUrlStr = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
+        if ((response.status === 401 || response.status === 403) && !reqUrlStr.includes('/api/login') && !reqUrlStr.includes('/api/admin/login')) {
             console.warn("⚠️ Sessão expirada ou acesso negado (401/403).");
             localStorage.removeItem('churrasqueiro_logado');
             localStorage.removeItem('churrasqueiro_token');
@@ -452,14 +453,14 @@ async function carregarPedidos(opcoes = {}) {
             const itensValidos = Array.isArray(itens) ? itens : [];
 
             if (_churrascoPedidosConhecidos !== null) {
-                const idsAtuais = new Set(itensValidos.map(i => i.pedido_id));
-                const novosIds = [...idsAtuais].filter(id => !_churrascoPedidosConhecidos.has(id));
+                const idsAtuais = new Set(itensValidos.map(i => String(i.pedido_id)));
+                const novosIds = [...idsAtuais].filter(id => !_churrascoPedidosConhecidos.has(String(id)));
                 if (novosIds.length > 0) {
                     console.log(`🍢 [Churrasco] Novos pedidos detectados pela API: ${novosIds.join(', ')}`);
-                    const primeiroNovo = itensValidos.find(i => novosIds.includes(i.pedido_id));
+                    const primeiroNovo = itensValidos.find(i => novosIds.includes(String(i.pedido_id)));
                     const mesa = primeiroNovo?.mesa_numero || 'BALCÃO';
                     const labelMesa = (String(mesa).includes('DELIVERY') || String(mesa).startsWith('Mesa')) ? mesa : `Mesa ${mesa}`;
-                    const itensNovosChurrasco = itensValidos.filter(i => novosIds.includes(i.pedido_id));
+                    const itensNovosChurrasco = itensValidos.filter(i => novosIds.includes(String(i.pedido_id)));
                     const nomesItens = itensNovosChurrasco.slice(0, 3).map(i => `${i.quantidade || 1}x ${i.item_nome || i.nome || 'Item'}`);
                     const restantes = itensNovosChurrasco.length - nomesItens.length;
                     const resumoItens = nomesItens.length > 0 
@@ -472,7 +473,7 @@ async function carregarPedidos(opcoes = {}) {
                 _churrascoPedidosConhecidos = idsAtuais;
             } else {
                 // Primeira carga: memoriza os IDs existentes + os já notificados pelo FCM, sem notificar nada
-                _churrascoPedidosConhecidos = new Set(itensValidos.map(i => i.pedido_id));
+                _churrascoPedidosConhecidos = new Set(itensValidos.map(i => String(i.pedido_id)));
                 _fcmPedidosJaNotificados.forEach(id => _churrascoPedidosConhecidos.add(String(id)));
                 console.log('🔕 [Churrasco] Pedidos do FCM absorvidos no carregamento inicial:', [..._fcmPedidosJaNotificados]);
             }
@@ -568,7 +569,7 @@ function renderizarPedidos(itens) {
         const iStatus = (item.item_status || '').toLowerCase();
 
         if (pStatus === 'cancelado' || iStatus === 'cancelado') return false;
-        if (pStatus && !['recebido', 'aguardando_fechamento'].includes(pStatus)) return false;
+        if (pStatus && !['recebido', 'aguardando_fechamento', 'pronto'].includes(pStatus)) return false;
 
         return true;
     });
@@ -724,7 +725,8 @@ function atualizarCronometros() {
                 // NOTIFICAÇÃO DE ATRASO CRÍTICO (15 MIN)
                 if (pedidoId && !pedidosAtrasadosNotificados.has(pedidoId)) {
                     tocarSomNotificacao();
-                    exibirNotificacaoNativa(`⚠️ ATRASO NA CHURRASQUEIRA`, `Mesa ${mesa} está esperando há ${diffMin} min!`, `atraso-churrasco-${pedidoId}`);
+                    const labelMesaAtraso = /^(mesa|delivery|balc|comanda|func)/i.test(String(mesa).trim()) ? mesa : `Mesa ${mesa}`;
+                    exibirNotificacaoNativa(`⚠️ ATRASO NA CHURRASQUEIRA`, `${labelMesaAtraso} está esperando há ${diffMin} min!`, `atraso-churrasco-${pedidoId}`);
                     pedidosAtrasadosNotificados.add(pedidoId);
                 }
             } else if (diffMin >= 10) {
@@ -1219,7 +1221,7 @@ async function registerNativePush() {
 
       // Para eventos não tratados pelo Pusher (ex: pedido-atrasado-churrasco): toca o som
       if (deveTocarSom(ev || 'status-atualizado')) tocarCampainha();
-      if (window.Capacitor && window.Capacitor.Plugins.Haptics) {
+      if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Haptics) {
         try {
           await window.Capacitor.Plugins.Haptics.vibrate();
         } catch (e) { console.error("Erro vibração:", e); }
@@ -1347,7 +1349,7 @@ async function iniciarApp() {
     ocultarTelaCarregamentoSistema();
 }
 
-async function realizarLogin() {
+async function realizarLogin(forcarLogin = false) {
     const usuario = document.getElementById('login-usuario').value;
     const senha = document.getElementById('login-senha').value;
     const btn = document.getElementById('btn-login');
@@ -1390,7 +1392,7 @@ async function realizarLogin() {
         res = await fetch('/api/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ usuario, senha, app: 'churrasqueiro' })
+            body: JSON.stringify({ usuario, senha, app: 'churrasqueiro', forcarLogin })
         });
         
         if (res.ok) {
@@ -1402,6 +1404,22 @@ async function realizarLogin() {
             atualizarNomeUsuarioChurrasqueiro(nome);
             mostrarToast("Login realizado com sucesso!", "success");
             setTimeout(() => { location.reload(); }, 1500);
+        } else if (res.status === 409) {
+            ocultarTelaCarregamentoSistema();
+            if (btn) btn.disabled = false;
+            if (btnText) btnText.innerText = "Entrar";
+            const resConfirm = await Swal.fire({
+                title: '🔒 Conta em Uso',
+                html: `O usuário <strong>${usuario}</strong> já está conectado em outro aparelho.<br><br>Deseja <strong>desconectar o outro aparelho</strong> e entrar neste?`,
+                icon: 'warning',
+                showCancelButton: true,
+                confirmButtonText: '⚡ Desconectar Outro e Entrar',
+                confirmButtonColor: '#e67e22',
+                cancelButtonText: 'Cancelar'
+            });
+            if (resConfirm.isConfirmed) {
+                return await realizarLogin(true);
+            }
         } else if (res.status === 429) {
             ocultarTelaCarregamentoSistema();
             Swal.fire({
@@ -1574,6 +1592,10 @@ function verificarSessao() {
         if (telaLogin) telaLogin.style.display = 'flex';
         if (header) header.style.display = 'none';
         if (container) container.style.display = 'none';
+        ocultarTelaCarregamentoSistema();
+        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SplashScreen) {
+            window.Capacitor.Plugins.SplashScreen.hide();
+        }
     }
 }
 
@@ -1635,7 +1657,9 @@ async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
       console.log(`[APK Update] Nova versão detectada para ${appTipo}: ${serverVersion} (Atual: ${currentVersion})`);
       
       const downloadEndpoint = `/api/config/download-apk/${appTipo}`;
-      const finalDownloadUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const rawUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const baseOrigin = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:') ? API_BASE_URL : window.location.origin;
+      const finalDownloadUrl = new URL(rawUrl, baseOrigin).href;
 
       if (typeof Swal !== 'undefined') {
         Swal.fire({

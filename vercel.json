@@ -12,7 +12,8 @@
           "cozinha-app-nativo/www/**",
           "garcom-app-nativo/www/**",
           "churrasqueiro-app-nativo/www/**",
-          "routes/**"
+          "routes/**",
+          "apks/latest/**"
         ]
       }
     },

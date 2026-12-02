@@ -219,7 +219,8 @@ main {
     border-left-color: #e67e22;
 }
 
-.pedido-card.pronto {
+.pedido-card.pronto,
+.pedido-card.a-caminho {
     border-left-color: var(--success);
 }
 

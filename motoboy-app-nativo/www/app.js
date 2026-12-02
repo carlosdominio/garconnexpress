@@ -88,7 +88,9 @@ async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
       console.log(`[APK Update] Nova versão detectada para ${appTipo}: ${serverVersion} (Atual: ${currentVersion})`);
       
       const downloadEndpoint = `/api/config/download-apk/${appTipo}`;
-      const finalDownloadUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const rawUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const baseOrigin = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:') ? 'https://garconnexpress.vercel.app' : window.location.origin;
+      const finalDownloadUrl = new URL(rawUrl, baseOrigin).href;
 
       if (typeof Swal !== 'undefined') {
         Swal.fire({
@@ -340,7 +342,7 @@ const App = {
             if (!this._recarregandoPorVersao) {
                 ocultarTelaCarregamentoSistema();
             }
-            if (window.Capacitor && window.Capacitor.Plugins.SplashScreen) {
+            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SplashScreen) {
                 window.Capacitor.Plugins.SplashScreen.hide();
             }
         }, 600);
@@ -431,9 +433,8 @@ const App = {
     setupLoginForm() {
         const form = document.getElementById('login-form');
         if (!form) return;
-        
-        form.onsubmit = async (e) => {
-            e.preventDefault();
+
+        const enviarLoginMotoboy = async (forcarLogin = false) => {
             const usuario = document.getElementById('login-user').value;
             const senha = document.getElementById('login-pass').value;
             const btn = document.getElementById('btn-login-submit');
@@ -448,50 +449,97 @@ const App = {
             // Atraso de 600ms para a tela de carregamento aparecer
             setTimeout(async () => {
                 try {
+                    const res = await fetch(`${API_BASE_URL}/api/login`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ usuario, senha, app: 'motoboy', forcarLogin })
+                    });
 
-                const res = await fetch(`${API_BASE_URL}/api/login`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ usuario, senha, app: 'motoboy' })
-                });
+                    const data = await res.json();
 
-                const data = await res.json();
+                    if (data.success) {
+                        const estadoPausado = Boolean(data.garcom && data.garcom.pausado);
+                        localStorage.setItem('motoboy_token', data.token);
+                        localStorage.setItem('motoboy_user', JSON.stringify(data.garcom));
+                        localStorage.setItem('motoboy_pausado', estadoPausado);
 
-                if (data.success) {
-                    localStorage.setItem('motoboy_token', data.token);
-                    localStorage.setItem('motoboy_user', JSON.stringify(data.garcom));
-                    if (data.garcom && typeof data.garcom.is_online !== 'undefined') {
-                        localStorage.setItem('motoboy_pausado', !Boolean(data.garcom.is_online));
+                        try {
+                            await fetch(`${API_BASE_URL}/api/setor/toggle-fila`, {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    'Authorization': `Bearer ${data.token}`
+                                },
+                                body: JSON.stringify({
+                                    app_type: 'motoboy',
+                                    pausado: estadoPausado,
+                                    tipo_acao: 'login',
+                                    endpoint: window._ultimoTokenFcm || null
+                                })
+                            }).catch(() => {});
+                        } catch(e) {}
+
+                        sessionStorage.setItem('motoboy_login_toast', 'true');
+                        App.ui.showToast("Login realizado com sucesso!", "success");
+                        exibirTelaCarregamentoSistema('Carregando...', 'Buscando entregas do sistema...');
+                        setTimeout(() => location.reload(), 800);
+
+                    } else if (res.status === 409) {
+                        ocultarTelaCarregamentoSistema();
+                        if (btn) {
+                            btn.disabled = false;
+                            btn.innerHTML = 'ENTRAR NO APP <i class="fas fa-arrow-right"></i>';
+                        }
+                        const resConfirm = await Swal.fire({
+                            title: '🔒 Conta em Uso',
+                            html: `O usuário <strong>${usuario}</strong> já está conectado em outro aparelho.<br><br>Deseja <strong>desconectar o outro aparelho</strong> e entrar neste?`,
+                            icon: 'warning',
+                            showCancelButton: true,
+                            confirmButtonText: '⚡ Desconectar Outro e Entrar',
+                            confirmButtonColor: '#2980b9',
+                            cancelButtonText: 'Cancelar',
+                            customClass: { container: 'my-swal-container' }
+                        });
+                        if (resConfirm.isConfirmed) {
+                            await enviarLoginMotoboy(true);
+                        }
+                    } else if (res.status === 429) {
+                        ocultarTelaCarregamentoSistema();
+                        Swal.fire({
+                            title: 'Sistema de Segurança',
+                            text: 'Muitas tentativas incorretas. Conta bloqueada por 15 minutos.',
+                            icon: 'warning',
+                            confirmButtonColor: '#e67e22',
+                            confirmButtonText: 'OK',
+                            customClass: { container: 'my-swal-container' }
+                        });
+                        if (btn) {
+                            btn.disabled = false;
+                            btn.innerHTML = 'ENTRAR NO APP <i class="fas fa-arrow-right"></i>';
+                        }
+                    } else {
+                        ocultarTelaCarregamentoSistema();
+                        console.log('❌ Login falhou: Resposta do servidor indicou falha.');
+                        Swal.fire({
+                            title: 'Acesso Negado',
+                            text: data.error || 'Usuário ou senha incorretos. Verifique seus dados e tente novamente.',
+                            icon: 'error',
+                            confirmButtonColor: '#e74c3c',
+                            confirmButtonText: 'TENTAR NOVAMENTE',
+                            customClass: { container: 'my-swal-container' }
+                        });
+                        if (btn) {
+                            btn.disabled = false;
+                            btn.innerHTML = 'ENTRAR NO APP <i class="fas fa-arrow-right"></i>';
+                        }
                     }
-                    
-                    try {
-                        await fetch(`${API_BASE_URL}/api/setor/toggle-fila`, {
-                            method: 'POST',
-                            headers: {
-                                'Content-Type': 'application/json',
-                                'Authorization': `Bearer ${data.token}`
-                            },
-                            body: JSON.stringify({
-                                app_type: 'motoboy',
-                                pausado: false,
-                                tipo_acao: 'login',
-                                endpoint: window._ultimoTokenFcm || null
-                            })
-                        }).catch(() => {});
-                    } catch(e) {}
-
-                    sessionStorage.setItem('motoboy_login_toast', 'true');
-                    App.ui.showToast("Login realizado com sucesso!", "success");
-                    exibirTelaCarregamentoSistema('Carregando...', 'Buscando entregas do sistema...');
-                    setTimeout(() => location.reload(), 800);
-
-                } else if (res.status === 429) {
+                } catch (err) {
                     ocultarTelaCarregamentoSistema();
+                    console.error('❌ Erro na requisição de login (catch block):', err);
                     Swal.fire({
-                        title: 'Sistema de Segurança',
-                        text: 'Muitas tentativas incorretas. Conta bloqueada por 15 minutos.',
+                        title: 'Erro de Conexão',
+                        text: 'Não foi possível conectar ao servidor. Verifique sua internet.',
                         icon: 'warning',
-                        confirmButtonColor: '#e67e22',
                         confirmButtonText: 'OK',
                         customClass: { container: 'my-swal-container' }
                     });
@@ -499,38 +547,13 @@ const App = {
                         btn.disabled = false;
                         btn.innerHTML = 'ENTRAR NO APP <i class="fas fa-arrow-right"></i>';
                     }
-                } else {
-                    ocultarTelaCarregamentoSistema();
-                    console.log('❌ Login falhou: Resposta do servidor indicou falha.');
-                    Swal.fire({
-                        title: 'Acesso Negado',
-                        text: data.error || 'Usuário ou senha incorretos. Verifique seus dados e tente novamente.',
-                        icon: 'error',
-                        confirmButtonColor: '#e74c3c',
-                        confirmButtonText: 'TENTAR NOVAMENTE',
-                        customClass: { container: 'my-swal-container' }
-                    });
-                    if (btn) {
-                        btn.disabled = false;
-                        btn.innerHTML = 'ENTRAR NO APP <i class="fas fa-arrow-right"></i>';
-                    }
                 }
-            } catch (err) {
-                ocultarTelaCarregamentoSistema();
-                console.error('❌ Erro na requisição de login (catch block):', err);
-                Swal.fire({
-                    title: 'Erro de Conexão',
-                    text: 'Não foi possível conectar ao servidor. Verifique sua internet.',
-                    icon: 'warning',
-                    confirmButtonText: 'OK',
-                    customClass: { container: 'my-swal-container' }
-                });
-                if (btn) {
-                    btn.disabled = false;
-                    btn.innerHTML = 'ENTRAR NO APP <i class="fas fa-arrow-right"></i>';
-                }
-            }
             }, 600); // fim setTimeout login
+        };
+
+        form.onsubmit = async (e) => {
+            e.preventDefault();
+            await enviarLoginMotoboy(false);
         };
     },
 
@@ -839,13 +862,18 @@ const App = {
             // Sincroniza status e limpa notificações ao mudar visibilidade do app (primeiro/segundo plano)
             const handleAppStateResume = async () => {
                 exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
-                await this.clearNotifications();
-                await App.checkCaixaStatus();
-                const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-                if (App.state.caixaAberto && !isPausadoAtual) {
-                    await App.loadPedidos();
+                try {
+                    await this.clearNotifications();
+                    await App.checkCaixaStatus();
+                    const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                    if (App.state.caixaAberto && !isPausadoAtual) {
+                        await App.loadPedidos();
+                    }
+                } catch (err) {
+                    console.warn('⚠️ Falha ao sincronizar Motoboy ao retomar tela:', err);
+                } finally {
+                    setTimeout(() => ocultarTelaCarregamentoSistema(), 300);
                 }
-                setTimeout(() => ocultarTelaCarregamentoSistema(), 300);
             };
 
             document.addEventListener('visibilitychange', async () => {
@@ -1172,7 +1200,7 @@ const App = {
                             if (PushNotifications) {
                                 await PushNotifications.deleteChannel({ id: 'motoboy_canal_' + somAntigo });
                                 const newCanalId = 'motoboy_canal_' + novoSom;
-                                const fcmSound = novoSom === 'original' ? 'notificacao.mp3' : `${novoSom}.wav`;
+                                const fcmSound = novoSom === 'original' ? 'notificacao' : novoSom;
                                 await PushNotifications.createChannel({
                                     id: newCanalId,
                                     name: 'Pedidos e Alertas (' + novoSom + ')',
@@ -1284,7 +1312,6 @@ const App = {
                 this.channel.bind('pedido-cancelado', (data) => {
                     const pId = String(data.pedido_id || data.id || (data.pedido ? data.pedido.id : '') || '');
                     if (String(data.garcom_id) !== 'DELIVERY' && !(data.pedido && String(data.pedido.garcom_id) === 'DELIVERY')) return;
-                    if (data.para_cozinha === true) return; // Cozinha já vai lidar com o cancelamento
                     App.loadPedidos();
                     if (pId) {
                         App.notifications.showLocal(`❌ PEDIDO REMOVIDO`, `O pedido #${pId} foi cancelado.`, `cancelado_${pId}`);

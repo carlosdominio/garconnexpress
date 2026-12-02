@@ -1,4 +1,4 @@
-const CACHE_NAME = 'garcom-cache-v23'; // Incrementado para forçar atualização de tempo individual e reset de adição
+const CACHE_NAME = 'garcom-cache-v24'; // Corrigido base nativo, audios e fallback offline
 const urlsToCache = [
   'index.html',
   'style.css',

@@ -907,6 +907,10 @@ async function configurarPusher() {
 
         canal.bind('versao-app-atualizada', (data) => {
             console.log('🔄 Versão do código atualizada pelo Admin!', data);
+            const vRaw = data && (data.web_version || data.versao) ? String(data.web_version || data.versao).trim() : '';
+            if (vRaw && !['1.0.0', '1.3.1', '5.0.5'].includes(vRaw)) {
+                try { localStorage.setItem('versao_web_cozinha', vRaw); } catch (e) {}
+            }
             if (isNativeApp) {
                 verificarAtualizacaoApk('cozinha', true);
             } else {
@@ -1654,7 +1658,9 @@ async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
       console.log(`[APK Update] Nova versão detectada para ${appTipo}: ${serverVersion} (Atual: ${currentVersion})`);
       
       const downloadEndpoint = `/api/config/download-apk/${appTipo}`;
-      const finalDownloadUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const rawUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const baseOrigin = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:') ? API_BASE_URL : window.location.origin;
+      const finalDownloadUrl = new URL(rawUrl, baseOrigin).href;
 
       if (typeof Swal !== 'undefined') {
         Swal.fire({
@@ -1698,16 +1704,33 @@ async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
   }
 }
 
-const CLIENT_VERSION = '1.3.1';
+const CLIENT_VERSION = '4.0.0';
+let _recarregandoPorVersaoCozinha = false;
 async function verificarVersaoSistema() {
+    if (_recarregandoPorVersaoCozinha) return;
     try {
-        const res = await fetch(`${API_BASE_URL}/api/versao?_t=${Date.now()}`);
+        const baseVersao = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:')
+            ? API_BASE_URL
+            : '';
+        const res = await fetch(`${baseVersao}/api/versao?_t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
-        if (data && data.versao && data.versao !== CLIENT_VERSION) {
-            console.log(`🔄 Nova versão do sistema encontrada (${data.versao}). Recarregando...`);
-            exibirTelaCarregamentoSistema('🍳 Atualizando Cozinha', 'Nova versão do sistema detectada. Aplicando atualizações...');
-            setTimeout(() => window.location.reload(true), 1500);
+        if (data && data.versao) {
+            const vServidor = String(data.versao).trim();
+            const versaoSalva = localStorage.getItem('versao_web_cozinha') || CLIENT_VERSION;
+            if (vServidor !== versaoSalva) {
+                try {
+                    localStorage.setItem('versao_web_cozinha', vServidor);
+                } catch (storageErr) {
+                    console.warn('⚠️ Falha ao salvar versao_web_cozinha no localStorage:', storageErr);
+                    return;
+                }
+                if (localStorage.getItem('versao_web_cozinha') !== vServidor) return;
+                _recarregandoPorVersaoCozinha = true;
+                console.log(`🔄 Nova versão do sistema encontrada (${vServidor} vs ${versaoSalva}). Recarregando...`);
+                exibirTelaCarregamentoSistema('🍳 Atualizando Cozinha', 'Nova versão do sistema detectada. Aplicando atualizações...');
+                setTimeout(() => window.location.reload(true), 1500);
+            }
         }
     } catch (e) {
         console.error('Erro ao verificar versão do sistema:', e);

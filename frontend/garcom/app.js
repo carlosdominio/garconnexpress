@@ -181,7 +181,9 @@ async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
       console.log(`[APK Update] Nova versão detectada para ${appTipo}: ${serverVersion} (Atual: ${currentVersion})`);
       
       const downloadEndpoint = `/api/config/download-apk/${appTipo}`;
-      const finalDownloadUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const rawUrl = apkUrl.startsWith('http') ? apkUrl : downloadEndpoint;
+      const baseOrigin = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:') ? API_BASE_URL : window.location.origin;
+      const finalDownloadUrl = new URL(rawUrl, baseOrigin).href;
 
       if (typeof Swal !== 'undefined') {
         Swal.fire({
@@ -1012,42 +1014,46 @@ async function logout() {
 async function iniciarApp() {
   exibirTelaCarregamentoSistema('Conectando...', 'Autenticando e carregando configurações...');
   solicitarPermissaoNotificacao();
-  if (window.Capacitor && window.Capacitor.Plugins && typeof registerNativePush === 'function') {
+  try {
+    if (window.Capacitor && window.Capacitor.Plugins && typeof registerNativePush === 'function') {
       await registerNativePush();
+    }
+    // Primeiro carrega as configurações de categorias
+    await Promise.all([
+      carregarConfigCozinha(),
+      carregarConfigChurrasco(),
+      carregarConfigMesasCompartilhadas(),
+      carregarSomGlobalGarcom(),
+      carregarConfiguracoesToasts(),
+      atualizarStatusCaixa(),
+      calcularClockOffset()
+    ]);
+
+    exibirTelaCarregamentoSistema('Carregando...', 'Buscando cardápio digital e mesas atualizadas...');
+    // Agora que as configurações de categorias estão 100% carregadas, podemos carregar o menu e as mesas
+    await Promise.all([
+      carregarMenu(),
+      carregarMesas()
+    ]);
+    atualizarIconeSom();
+    configurarEventos();
+    configurarPusher();
+
+    // Atualiza os cronômetros das mesas a cada 1 segundo (visual apenas)
+    setInterval(() => {
+      exibirMesas();
+      atualizarCronometrosItensModalGarcom();
+    }, 1000);
+
+    // Recarrega os dados das mesas a cada 60 segundos para garantir sincronia
+    setInterval(() => {
+      carregarMesas();
+    }, 60000);
+  } catch (err) {
+    console.error('❌ Erro ao inicializar Garçom:', err);
+  } finally {
+    ocultarTelaCarregamentoSistema();
   }
-  // Primeiro carrega as configurações de categorias
-  await Promise.all([
-    carregarConfigCozinha(),
-    carregarConfigChurrasco(),
-    carregarConfigMesasCompartilhadas(),
-    carregarSomGlobalGarcom(),
-    carregarConfiguracoesToasts(),
-    atualizarStatusCaixa(),
-    calcularClockOffset()
-  ]);
-  
-  exibirTelaCarregamentoSistema('Carregando...', 'Buscando cardápio digital e mesas atualizadas...');
-  // Agora que as configurações de categorias estão 100% carregadas, podemos carregar o menu e as mesas
-  await Promise.all([
-    carregarMenu(),
-    carregarMesas()
-  ]);
-  atualizarIconeSom();
-  configurarEventos();
-  configurarPusher();
-  
-  // Atualiza os cronômetros das mesas a cada 1 segundo (visual apenas)
-  setInterval(() => {
-    exibirMesas();
-    atualizarCronometrosItensModalGarcom();
-  }, 1000);
-
-  // Recarrega os dados das mesas a cada 60 segundos para garantir sincronia
-  setInterval(() => {
-    carregarMesas();
-  }, 60000);
-
-  ocultarTelaCarregamentoSistema();
 }
 
 async function carregarConfigCozinha() {
@@ -1238,19 +1244,14 @@ function tocarCampainha(suave = false) {
 }
 
 function getSoundPath(somTipo) {
+  const isNativeScope = window.location.protocol === 'file:' ||
+                        window.location.protocol === 'capacitor:' ||
+                        (window.location.pathname && window.location.pathname.startsWith('/app-'));
   if (somTipo === 'original') {
-    const isCordova = window.cordova || window.Capacitor || window.location.protocol === 'file:';
-    if (isCordova) {
-      return 'notificacao.mp3';
-    }
-    return '/notificacao.mp3';
+    return isNativeScope ? 'notificacao.mp3' : '/notificacao.mp3';
   }
   const file = somTipo ? `${somTipo}.wav` : 'campainha_classica.wav';
-  const isCordova = window.cordova || window.Capacitor || window.location.protocol === 'file:';
-  if (isCordova) {
-    return `sons/${file}`;
-  }
-  return `/sons/${file}`;
+  return isNativeScope ? `sons/${file}` : `/sons/${file}`;
 }
 
 async function carregarSomGlobalGarcom() {
@@ -1907,8 +1908,9 @@ async function configurarPusher() {
 
     channel.bind('versao-app-atualizada', (data) => {
       console.log('🔄 Versão do código atualizada pelo Admin!', data);
-      if (data && data.web_version) {
-        localStorage.setItem('versao_web_garcom', String(data.web_version));
+      const vRaw = data && (data.web_version || data.versao) ? String(data.web_version || data.versao).trim() : '';
+      if (vRaw && !['1.0.0', '1.3.1', '5.0.5'].includes(vRaw)) {
+        try { localStorage.setItem('versao_web_garcom', vRaw); } catch (e) {}
       }
       const isAndroid = (window.Capacitor && typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() === 'android') ||
                         /Android/i.test(navigator.userAgent);
@@ -2229,22 +2231,26 @@ function fecharToast(el) {
 }
 
 async function carregarMenu() {
-  const res = await fetch('/api/menu?garcom=true');
-  if (!res.ok) return; // Evita crash se não autenticado
-  menu = await res.json();
-  if (Array.isArray(menu)) {
-    // Verifica se a categoria atual ainda existe
-    const categoriasExistentes = ['todas', ...new Set(menu.map(i => i.categoria))];
-    if (!categoriasExistentes.includes(categoriaAtual)) {
-      categoriaAtual = 'todas';
-      sessionStorage.setItem('garcom_categoria_atual', 'todas');
+  try {
+    const res = await fetch('/api/menu?garcom=true');
+    if (!res.ok) return; // Evita crash se não autenticado
+    menu = await res.json();
+    if (Array.isArray(menu)) {
+      // Verifica se a categoria atual ainda existe
+      const categoriasExistentes = ['todas', ...new Set(menu.map(i => i.categoria))];
+      if (!categoriasExistentes.includes(categoriaAtual)) {
+        categoriaAtual = 'todas';
+        sessionStorage.setItem('garcom_categoria_atual', 'todas');
+      }
+      exibirMenu(categoriaAtual);
+      // Se as categorias já foram renderizadas, atualiza o visual
+      const container = document.getElementById('categorias');
+      if (container && container.innerHTML !== '') {
+          configurarEventos(); 
+      }
     }
-    exibirMenu(categoriaAtual);
-    // Se as categorias já foram renderizadas, atualiza o visual
-    const container = document.getElementById('categorias');
-    if (container && container.innerHTML !== '') {
-        configurarEventos(); 
-    }
+  } catch (err) {
+    console.error('❌ Erro ao carregar menu no Garçom:', err);
   }
 }
 

@@ -3790,22 +3790,55 @@ if (!isPostgres) {
   console.log('â ³ Inicialização do banco adiada (lazy loading)');
 }
 
+function resolveLocalApkPath(filename) {
+  const fsMod = require('fs');
+  const pathMod = require('path');
+  const safeName = pathMod.basename(String(filename || ''));
+  if (!safeName || !safeName.endsWith('.apk')) return null;
+  const candidates = [
+    pathMod.join(__dirname, safeName),
+    pathMod.join(__dirname, 'apks', 'latest', safeName),
+    pathMod.join('/tmp', safeName)
+  ];
+  return candidates.find(p => fsMod.existsSync(p)) || null;
+}
+
+app.get('/api/config/download-apk/:appTipo', ensureDbInitialized, async (req, res) => {
+  const pathMod = require('path');
+  try {
+    const appTipo = String(req.params.appTipo || '').toLowerCase().trim();
+    const defaults = {
+      garcom: '/garcom-v1.1.0-portrait.apk',
+      cozinha: '/cozinha-v1.1.0-portrait.apk',
+      motoboy: '/motoboy-v2.0.0-portrait.apk',
+      churrasqueiro: '/churrasqueiro-final.apk'
+    };
+    const chave = `config_${appTipo}_apk_url`;
+    const row = (await query('SELECT valor FROM sistema_config WHERE chave = ?', [chave])).rows[0];
+    const configuredUrl = (row && row.valor) ? String(row.valor).trim() : (defaults[appTipo] || '');
+    if (configuredUrl.startsWith('http://') || configuredUrl.startsWith('https://')) {
+      return res.redirect(configuredUrl);
+    }
+    const localFile = resolveLocalApkPath(configuredUrl) || resolveLocalApkPath(defaults[appTipo]);
+    if (localFile) {
+      res.setHeader('Content-Disposition', `attachment; filename="${pathMod.basename(localFile)}"`);
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      return res.sendFile(localFile);
+    }
+    return res.status(404).send('APK não encontrado.');
+  } catch (e) {
+    return res.status(500).json({ error: e.message });
+  }
+});
+
 app.get('/*.apk', (req, res) => {
-  const fs = require('fs');
-  const path = require('path');
-  
-  // 1. Tenta servir da pasta local (build assets originais)
-  let filePath = path.join(__dirname, req.path);
-  if (fs.existsSync(filePath)) {
-    return res.sendFile(filePath);
+  const pathMod = require('path');
+  const localFile = resolveLocalApkPath(req.path);
+  if (localFile) {
+    res.setHeader('Content-Disposition', `attachment; filename="${pathMod.basename(localFile)}"`);
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    return res.sendFile(localFile);
   }
-  
-  // 2. Se for na Vercel (read-only), tenta servir do diretório temporário /tmp
-  filePath = path.join('/tmp', req.path);
-  if (fs.existsSync(filePath)) {
-    return res.sendFile(filePath);
-  }
-  
   res.status(404).send('APK não encontrado.');
 });
 
