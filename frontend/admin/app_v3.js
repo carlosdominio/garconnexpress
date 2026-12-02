@@ -7762,7 +7762,8 @@ function atualizarSelectMesasAtivas() {
   // Filtra os pedidos baseado na aba ativa (Garçom, Balcão ou Delivery)
   const pedidosFiltrados = pedidos.filter(p => {
     const isDelivery = (p.garcom_id === 'DELIVERY');
-    const isMesa = (p.mesa_id !== null && p.mesa_id !== undefined && p.mesa_id !== '') && (p.mesa_tipo !== 'balcao');
+    const isBalcao = !isDelivery && isPedidoBalcao(p);
+    const isMesa = (p.mesa_id !== null && p.mesa_id !== undefined && p.mesa_id !== '') && !isBalcao;
 
     if (subAbaAtiva === 'delivery') return isDelivery;
     if (subAbaAtiva === 'garcom') return isMesa && !isDelivery;
@@ -7776,7 +7777,7 @@ function atualizarSelectMesasAtivas() {
       const fNome = extrairNomeLimpoFuncionario(p);
       return `Funcionário: ${fNome}`;
     }
-    if (p.mesa_tipo === 'balcao') {
+    if (isPedidoBalcao(p)) {
       const numTrim = String(p.mesa_numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').trim();
       return numTrim ? `🏪 Balcão ${numTrim}` : `🏪 Balcão`;
     }
@@ -7788,7 +7789,7 @@ function atualizarSelectMesasAtivas() {
   // Também inclui comandas/mesas aguardando cliente da aba ativa
   const mesasAguardandoFiltradas = (mesasPainel || []).filter(m => {
     if (m.status !== 'ocupada' || m.pedido_id) return false;
-    const isBalcao = (m.tipo === 'balcao');
+    const isBalcao = (m.tipo === 'balcao') || isPedidoBalcao(m);
     if (subAbaAtiva === 'delivery') return false;
     if (subAbaAtiva === 'garcom') return !isBalcao;
     return isBalcao;
@@ -7799,6 +7800,10 @@ function atualizarSelectMesasAtivas() {
     if (isFunc) {
       const fNome = extrairNomeLimpoFuncionario(m);
       return `Funcionário: ${fNome}`;
+    }
+    if ((m.tipo === 'balcao') || isPedidoBalcao(m)) {
+      const numTrim = String(m.numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').trim();
+      return numTrim ? `🏪 Balcão ${numTrim}` : `🏪 Balcão`;
     }
     return `📱 Mesa ${m.numero}`;
   });
@@ -7869,8 +7874,8 @@ async function exibirPedidos() {
     for (const pedido of pedidosOrdenados) {
       const isDelivery = (pedido.garcom_id === 'DELIVERY');
       const isRetirada = isDelivery && isPedidoRetiradaLocal(pedido);
-      const isMesa = (pedido.mesa_id !== null && pedido.mesa_id !== undefined && pedido.mesa_id !== '') && (pedido.mesa_tipo !== 'balcao');
-      const isBalcao = isPedidoBalcao(pedido);
+      const isBalcao = !isDelivery && isPedidoBalcao(pedido);
+      const isMesa = (pedido.mesa_id !== null && pedido.mesa_id !== undefined && pedido.mesa_id !== '') && !isBalcao;
       const isFuncionario = !!pedido.is_funcionario || (pedido.mesa_tipo === 'funcionario') || /^(func|staff|f-)/i.test(pedido.mesa_numero || '');
       let funcionarioNome = extrairNomeLimpoFuncionario(pedido);
 
@@ -7881,7 +7886,7 @@ async function exibirPedidos() {
         mesaNomeExibicao = `🛵 DELIVERY #${pedido.id}`;
       } else if (isFuncionario) {
         mesaNomeExibicao = `Funcionário: ${funcionarioNome}`;
-      } else if (pedido.mesa_tipo === 'balcao') {
+      } else if (isBalcao) {
         const numTrim = String(pedido.mesa_numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').trim();
         mesaNomeExibicao = numTrim ? `🏪 Balcão ${numTrim}` : `🏪 Balcão`;
       } else if (pedido.mesa_numero) {
@@ -8162,7 +8167,7 @@ async function exibirPedidos() {
       counts[group][targetCol]++;
     }
 
-    // --- MESAS OCUPADAS AGUARDANDO CLIENTE ---
+    // --- MESAS E COMANDAS DE BALCÃO OCUPADAS AGUARDANDO CLIENTE ---
     const mesasAguardando = (mesasPainel || []).filter(m => m.status === 'ocupada' && !m.pedido_id);
     for (const m of mesasAguardando) {
       const cardId = `mesa-virtual-card-${m.id}`;
@@ -8171,51 +8176,61 @@ async function exibirPedidos() {
       let card = document.getElementById(cardId);
       const minutosEspera = m.codigo_criado_at ? calcularMinutos(m.codigo_criado_at) : 0;
       const isMesaFunc = !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '');
+      const isMesaBalcao = !isMesaFunc && ((m.tipo === 'balcao') || isPedidoBalcao(m));
       const funcNome = extrairNomeLimpoFuncionario(m);
+      const numLimpoBalcao = String(m.numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').trim();
+      const labelMesaAguardando = isMesaFunc
+        ? `Funcionário: ${funcNome}`
+        : (isMesaBalcao ? (numLimpoBalcao ? `🏪 Balcão ${numLimpoBalcao}` : '🏪 Balcão') : `📱 Mesa ${m.numero}`);
       const newClassName = `pedido-card minimized ${isMesaFunc ? 'status-servido pedido-funcionario' : 'status-recebido'}`;
       const cardStyleText = isMesaFunc 
         ? `border-left: 8px solid #8e44ad !important; background: linear-gradient(135deg, #ffffff 0%, #fbf9fd 100%); cursor: pointer;` 
-        : `border-left: 6px solid #3498db; background: #f0f7fc; cursor: pointer;`;
+        : (isMesaBalcao
+            ? `border-left: 6px solid #27ae60; background: #f0fdf4; cursor: pointer;`
+            : `border-left: 6px solid #3498db; background: #f0f7fc; cursor: pointer;`);
       
+      const badgeColor = isMesaFunc ? '#8e44ad' : (isMesaBalcao ? '#27ae60' : '#3498db');
+      const boxBg = isMesaFunc ? '#f4ecf7' : (isMesaBalcao ? '#dcfce7' : '#d6eaf8');
+      const boxText = isMesaFunc ? '#6c3483' : (isMesaBalcao ? '#166534' : '#2980b9');
       const cardInnerHTML = `
         <div class="pedido-header">
           <div>
             <h3 style="display:flex; align-items:center; gap:8px;">
-              ${isMesaFunc ? `Funcionário: ${funcNome}` : `📱 Mesa ${m.numero}`}
+              ${labelMesaAguardando}
               ${!isMesaFunc ? `
               <span class="pedido-cronometro" data-created-at="${m.codigo_criado_at || ''}" style="font-size:0.8rem; background:#2c3e50; padding:2px 8px; border-radius:12px; color:#fff;">
                 ⏱️ ${minutosEspera} min
               </span>
               ` : ''}
             </h3>
-            <span class="status-badge" style="background:${isMesaFunc ? '#8e44ad' : '#3498db'}; color:white;">${isMesaFunc ? 'FUNCIONÁRIO' : '📱 AGUARDANDO CLIENTE'}</span>
+            <span class="status-badge" style="background:${badgeColor}; color:white;">${isMesaFunc ? 'FUNCIONÁRIO' : (isMesaBalcao ? '🏪 BALCÃO AGUARDANDO' : '📱 AGUARDANDO CLIENTE')}</span>
             <small style="display:block; margin-top:4px; opacity:0.6;">📅 Código ativo — aguardando pedido</small>
             <small style="display:block; font-weight:bold; color: #34495e; margin-top:2px;">👤 Garçom: ${m.garcom_id || 'Autônomo'}</small>
           </div>
           <div style="text-align:right">
             <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 8px;">
-              <div style="background:${isMesaFunc ? '#f4ecf7' : '#d6eaf8'}; color:${isMesaFunc ? '#8e44ad' : '#2980b9'}; border-radius:8px; padding:6px 12px; font-weight:900; font-size:0.95rem; border:1px dashed ${isMesaFunc ? '#8e44ad' : '#3498db'};">
+              <div style="background:${boxBg}; color:${boxText}; border-radius:8px; padding:6px 12px; font-weight:900; font-size:0.95rem; border:1px dashed ${badgeColor};">
                 🔑 ${m.codigo_acesso || '----'}
               </div>
             </div>
           </div>
         </div>
         <div class="pedido-itens" style="margin-top:12px;">
-          <div style="border-left:4px solid ${isMesaFunc ? '#8e44ad' : '#3498db'}; background:${isMesaFunc ? '#f4ecf7' : '#d6eaf8'}; border-radius:6px; padding:10px 12px; font-size:0.9rem; color:${isMesaFunc ? '#6c3483' : '#2980b9'}; font-style:italic;">
+          <div style="border-left:4px solid ${badgeColor}; background:${boxBg}; border-radius:6px; padding:10px 12px; font-size:0.9rem; color:${boxText}; font-style:italic;">
             ${isMesaFunc ? 'Comanda de consumo interno aberta para colaborador.' : 'O cliente está navegando no cardápio. O pedido aparecerá aqui automaticamente quando enviado.'}
           </div>
         </div>
 
         <div class="pedido-footer">
           <div class="pedido-actions" style="width: 100%; margin-top: 8px;">
-            <button style="background:${isMesaFunc ? '#8e44ad' : '#3498db'}; width: 100%; padding:12px; font-weight:bold; border-radius:10px; box-shadow:0 4px 0 ${isMesaFunc ? '#6c3483' : '#2980b9'}; border:none; color:white; cursor:pointer;" onclick="event.stopPropagation(); abrirModalMesaAguardando(${m.id})">
-              📱 VER DETALHES DA MESA
+            <button style="background:${badgeColor}; width: 100%; padding:12px; font-weight:bold; border-radius:10px; box-shadow:0 4px 0 ${boxText}; border:none; color:white; cursor:pointer;" onclick="event.stopPropagation(); abrirModalMesaAguardando(${m.id})">
+              ${isMesaBalcao ? '🏪 VER DETALHES DO BALCÃO' : '📱 VER DETALHES DA MESA'}
             </button>
           </div>
         </div>
       `;
 
-      const group = 'garcom';
+      const group = isMesaBalcao ? 'balcao' : 'garcom';
       const targetCol = isMesaFunc ? 'servidos' : 'pendentes';
       const targetList = lists[group][targetCol];
 
@@ -8225,7 +8240,7 @@ async function exibirPedidos() {
           card.id = cardId;
           card.className = newClassName;
           card.setAttribute('style', cardStyleText);
-          card.dataset.mesa = `Mesa ${m.numero}`;
+          card.dataset.mesa = labelMesaAguardando;
           card.dataset.funcionario = isMesaFunc ? (funcNome || 'funcionario') : '';
           card.addEventListener('click', (e) => {
             if (e.target.closest('button')) return;
@@ -8236,11 +8251,12 @@ async function exibirPedidos() {
           targetList.appendChild(card);
         } else {
           if (card.className !== newClassName) card.className = newClassName;
-          if (card.dataset.mesa !== `Mesa ${m.numero}`) card.dataset.mesa = `Mesa ${m.numero}`;
+          card.setAttribute('style', cardStyleText);
+          if (card.dataset.mesa !== labelMesaAguardando) card.dataset.mesa = labelMesaAguardando;
           const mesaFuncVal = isMesaFunc ? (funcNome || 'funcionario') : '';
           if (card.dataset.funcionario !== mesaFuncVal) card.dataset.funcionario = mesaFuncVal;
           const currentSig = card.getAttribute('data-content-signature');
-          const newSig = `virtual_${minutosEspera}_${m.codigo_acesso}_${m.garcom_id}_${isMesaFunc}_${funcNome}`;
+          const newSig = `virtual_${minutosEspera}_${m.codigo_acesso}_${m.garcom_id}_${isMesaFunc}_${isMesaBalcao}_${funcNome}`;
           if (currentSig !== newSig) {
             card.innerHTML = cardInnerHTML;
             card.setAttribute('data-content-signature', newSig);
@@ -8338,7 +8354,8 @@ function verificarAlertasSubTabs() {
     if (pedido.status === 'entregue' || pedido.status === 'cancelado') return;
 
     const isDelivery = (pedido.garcom_id === 'DELIVERY');
-    const isMesa = (pedido.mesa_id !== null && pedido.mesa_id !== undefined && pedido.mesa_id !== '') && (pedido.mesa_tipo !== 'balcao');
+    const isBalcao = !isDelivery && isPedidoBalcao(pedido);
+    const isMesa = (pedido.mesa_id !== null && pedido.mesa_id !== undefined && pedido.mesa_id !== '') && !isBalcao;
     const group = isDelivery ? 'delivery' : (isMesa ? 'garcom' : 'balcao');
 
     // 3. Apenas pedidos que realmente possuem itens para preparar ou entregar (pendente ou pronto)

@@ -193,9 +193,15 @@ module.exports = (ctx) => {
       let pedidosRes;
       try {
         pedidosRes = await query(`
-          SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, COALESCE(p.mesa_numero, m.numero) as mesa_numero, m.tipo as mesa_tipo, (CASE WHEN COALESCE(p.is_comanda, 0) = 1 OR COALESCE(m.is_comanda, 0) = 1 THEN 1 ELSE 0 END) as is_comanda, (CASE WHEN CAST(p.is_funcionario AS TEXT) IN ('1', 'true', 't') OR CAST(m.is_funcionario AS TEXT) IN ('1', 'true', 't') THEN 1 ELSE 0 END) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
+          SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, COALESCE(p.mesa_numero, m.numero) as mesa_numero, COALESCE(m.tipo, CASE WHEN UPPER(COALESCE(p.mesa_numero, '')) LIKE '%BALC%' THEN 'balcao' WHEN p.mesa_id IS NULL AND (p.garcom_id IS NULL OR p.garcom_id != 'DELIVERY') THEN 'balcao' ELSE NULL END) as mesa_tipo, (CASE WHEN COALESCE(p.is_comanda, 0) = 1 OR COALESCE(m.is_comanda, 0) = 1 THEN 1 ELSE 0 END) as is_comanda, (CASE WHEN CAST(p.is_funcionario AS TEXT) IN ('1', 'true', 't') OR CAST(m.is_funcionario AS TEXT) IN ('1', 'true', 't') THEN 1 ELSE 0 END) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
           FROM pedidos p 
-          LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
+          LEFT JOIN mesas m ON (
+            CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT)
+            OR (
+              NOT EXISTS (SELECT 1 FROM mesas m_id WHERE CAST(p.mesa_id AS TEXT) = CAST(m_id.id AS TEXT))
+              AND CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)
+            )
+          )
           LEFT JOIN garcons g ON p.garcom_id = g.usuario
           WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')
           ORDER BY p.created_at DESC
@@ -210,9 +216,15 @@ module.exports = (ctx) => {
         
         try {
           pedidosRes = await query(`
-            SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, 'mesa' as mesa_tipo, (CASE WHEN CAST(p.is_funcionario AS TEXT) IN ('1', 'true', 't') OR CAST(m.is_funcionario AS TEXT) IN ('1', 'true', 't') THEN 1 ELSE 0 END) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
+            SELECT p.*, CAST(p.created_at AS TEXT) as created_str, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, COALESCE(p.mesa_numero, m.numero) as mesa_numero, CASE WHEN UPPER(COALESCE(p.mesa_numero, m.numero, '')) LIKE '%BALC%' THEN 'balcao' WHEN p.mesa_id IS NULL AND (p.garcom_id IS NULL OR p.garcom_id != 'DELIVERY') THEN 'balcao' ELSE 'mesa' END as mesa_tipo, (CASE WHEN CAST(p.is_funcionario AS TEXT) IN ('1', 'true', 't') OR CAST(m.is_funcionario AS TEXT) IN ('1', 'true', 't') THEN 1 ELSE 0 END) as is_funcionario, COALESCE(p.funcionario_nome, m.funcionario_nome) as funcionario_nome, g.nome as garcom_nome 
             FROM pedidos p 
-            LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
+            LEFT JOIN mesas m ON (
+              CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT)
+              OR (
+                NOT EXISTS (SELECT 1 FROM mesas m_id WHERE CAST(p.mesa_id AS TEXT) = CAST(m_id.id AS TEXT))
+                AND CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)
+              )
+            )
             LEFT JOIN garcons g ON p.garcom_id = g.usuario
             WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')
             ORDER BY p.created_at DESC
@@ -1081,11 +1093,17 @@ module.exports = (ctx) => {
       let isComVal = 0;
       let mesaTipo = null;
       if (mesa_id) { 
-        const rm = await query("SELECT numero, is_comanda, tipo FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)", [mesa_id, mesa_id]); 
+        const rm = await query("SELECT numero, is_comanda, tipo FROM mesas WHERE id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT) ORDER BY CASE WHEN CAST(id AS TEXT) = CAST(? AS TEXT) THEN 0 ELSE 1 END LIMIT 1", [mesa_id, mesa_id, mesa_id]); 
         if (rm.rows[0]) {
-          mesaNum = rm.rows[0].numero || 'BALCÃO';
           isComVal = rm.rows[0].is_comanda ? 1 : 0;
           mesaTipo = rm.rows[0].tipo || null;
+          const rawNumStr = String(rm.rows[0].numero || '').trim();
+          if (mesaTipo === 'balcao') {
+            const numLimpoBalc = rawNumStr.replace(/^((comanda\s*balc[aã]o|balc[aã]o|balcao|comanda)\s*:?\s*)+/gi, '').trim();
+            mesaNum = numLimpoBalc ? `Balcão ${numLimpoBalc}` : 'BALCÃO';
+          } else {
+            mesaNum = rawNumStr || 'BALCÃO';
+          }
         }
       } else if (garcom_id === 'DELIVERY') {
         mesaNum = `DELIVERY #${pedidoId}`;
