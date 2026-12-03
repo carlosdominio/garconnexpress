@@ -64,20 +64,30 @@ module.exports = (ctx) => {
   // POST /api/subscribe
   router.post('/subscribe', isAuthenticated, async (req, res) => {
     const subscription = req.body;
-    const garcomId = req.user.id || req.user.usuario;
+    const garcomId = String(req.user.id || req.user.usuario);
+    const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
     const appType = req.body.app_type || 'garcom';
     try {
       if (!subscription || !subscription.endpoint) {
         return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
       }
-      await query("DELETE FROM push_subscriptions WHERE endpoint = ?", [subscription.endpoint]);
-      await query("DELETE FROM push_subscriptions WHERE garcom_id = ? AND app_type = ?", [garcomId, appType]);
-
       const p256dh = subscription.keys?.p256dh || '';
       const auth = subscription.keys?.auth || '';
-      const isNative = subscription.isNative ? 1 : 0;
-      await query("INSERT INTO push_subscriptions (garcom_id, endpoint, p256dh, auth, app_type, is_native) VALUES (?, ?, ?, ?, ?, ?)", 
-        [garcomId, subscription.endpoint, p256dh, auth, appType, isNative]);
+      const isNative = (subscription.isNative || subscription.is_native || (!subscription.endpoint.startsWith('https://') && !subscription.endpoint.includes('fcm.googleapis.com'))) ? 1 : 0;
+      const pausado = (subscription.pausado === true || subscription.pausado === 1 || subscription.pausado === '1') ? 1 : 0;
+
+      const execSub = async (qFn) => {
+        await qFn("DELETE FROM push_subscriptions WHERE endpoint = ?", [subscription.endpoint]);
+        await qFn("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = ?", [garcomId, garcomUsuario || garcomId, appType]);
+        await qFn("INSERT INTO push_subscriptions (garcom_id, endpoint, p256dh, auth, app_type, is_native, pausado) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          [garcomId, subscription.endpoint, p256dh, auth, appType, isNative, pausado]);
+      };
+
+      if (typeof ctx.runInTransaction === 'function') {
+        await ctx.runInTransaction(execSub);
+      } else {
+        await execSub(query);
+      }
 
       res.status(201).json({ success: true });
     } catch (error) {
@@ -88,13 +98,23 @@ module.exports = (ctx) => {
 
   // POST /api/subscribe-motoboy
   router.post('/subscribe-motoboy', isAuthenticated, async (req, res) => {
-    const { endpoint } = req.body;
-    const garcomId = req.user.id || req.user.usuario;
+    const { endpoint, pausado: reqPausado } = req.body;
+    const garcomId = String(req.user.id || req.user.usuario);
+    const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
+    const pausado = (reqPausado === true || reqPausado === 1 || reqPausado === '1') ? 1 : 0;
     try {
       if (!endpoint) return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
-      await query("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
-      await query("DELETE FROM push_subscriptions WHERE garcom_id = ? AND app_type = 'motoboy'", [garcomId]);
-      await query("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type) VALUES (?, ?, 'motoboy')", [garcomId, endpoint]);
+      const isNative = (!endpoint.startsWith('https://') && !endpoint.includes('fcm.googleapis.com')) ? 1 : 0;
+      const execSub = async (qFn) => {
+        await qFn("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
+        await qFn("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = 'motoboy'", [garcomId, garcomUsuario || garcomId]);
+        await qFn("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'motoboy', ?, ?)", [garcomId, endpoint, isNative, pausado]);
+      };
+      if (typeof ctx.runInTransaction === 'function') {
+        await ctx.runInTransaction(execSub);
+      } else {
+        await execSub(query);
+      }
       res.status(201).json({ success: true });
     } catch (error) {
       console.error("Erro ao salvar inscrição motoboy:", error);
@@ -104,13 +124,23 @@ module.exports = (ctx) => {
 
   // POST /api/subscribe-cozinha
   router.post('/subscribe-cozinha', isAuthenticated, async (req, res) => {
-    const { endpoint } = req.body;
-    const garcomId = req.user.id || req.user.usuario;
+    const { endpoint, pausado: reqPausado } = req.body;
+    const garcomId = String(req.user.id || req.user.usuario);
+    const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
+    const pausado = (reqPausado === true || reqPausado === 1 || reqPausado === '1') ? 1 : 0;
     try {
       if (!endpoint) return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
-      await query("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
-      await query("DELETE FROM push_subscriptions WHERE garcom_id = ? AND app_type = 'cozinha'", [garcomId]);
-      await query("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type) VALUES (?, ?, 'cozinha')", [garcomId, endpoint]);
+      const isNative = (!endpoint.startsWith('https://') && !endpoint.includes('fcm.googleapis.com')) ? 1 : 0;
+      const execSub = async (qFn) => {
+        await qFn("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
+        await qFn("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = 'cozinha'", [garcomId, garcomUsuario || garcomId]);
+        await qFn("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'cozinha', ?, ?)", [garcomId, endpoint, isNative, pausado]);
+      };
+      if (typeof ctx.runInTransaction === 'function') {
+        await ctx.runInTransaction(execSub);
+      } else {
+        await execSub(query);
+      }
       res.status(201).json({ success: true });
     } catch (error) {
       console.error("Erro ao salvar inscrição cozinha:", error);

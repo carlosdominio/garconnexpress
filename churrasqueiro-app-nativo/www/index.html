@@ -255,7 +255,9 @@
       const isNativeSwChurrasco = (window.Capacitor && window.Capacitor.isNativePlatform()) ||
                                   navigator.userAgent.includes('Capacitor') ||
                                   navigator.userAgent.includes('GarconnExpress') ||
-                                  window.location.protocol === 'file:';
+                                  window.location.protocol === 'file:' ||
+                                  window.location.protocol === 'capacitor:' ||
+                                  (window.location.hostname === 'localhost' && (window.location.protocol === 'http:' || window.location.protocol === 'https:') && !window.location.port);
       if (!isNativeSwChurrasco && 'serviceWorker' in navigator) {
         navigator.serviceWorker.register('sw.js')
           .then(reg => console.log('✅ SW Churrasqueiro registrado!', reg.scope))

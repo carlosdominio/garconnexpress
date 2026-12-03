@@ -396,8 +396,8 @@ function mostrarToast(msg, tipo = 'success', titulo = '', duracao = 5000) {
     t.innerHTML = html;
     container.appendChild(t);
 
-    // NOVO: Espelha para notificação nativa do Windows automaticamente
-    if (typeof exibirNotificacaoNativa === 'function') {
+    // NOVO: Espelha para notificação nativa apenas no web em background
+    if (!isNativeApp && document.hidden && typeof exibirNotificacaoNativa === 'function') {
         exibirNotificacaoNativa(titulo || (classeTipo.toUpperCase() + ": " + (icones[classeTipo] || "")), msg, 'toast-' + Date.now());
     }
 
@@ -422,8 +422,39 @@ function fecharToast(el) {
 // IDs de pedidos da cozinha já conhecidos (para detectar novos com segurança)
 let _cozinhaPedidosConhecidos = null;
 let _primeiroCarregamentoCozinha = true;
-// IDs já notificados pelo FCM (evita tocar o som duas vezes se for notificado via Push)
+// IDs já notificados pelo FCM (evita tocar o som duas vezes se for notificado via Push em background)
 const _fcmPedidosJaNotificados = new Set();
+const _cozinhaAlertasRecentes = new Map();
+let _carregandoPedidosInFlight = null;
+let _recarregarPedidosPendente = false;
+let _pendenteVerificarNovosCozinha = false;
+
+function jaAlertouPedidoRecentemente(chave, janelaMs = 8000) {
+    if (!chave) return false;
+    const ts = _cozinhaAlertasRecentes.get(String(chave));
+    return Boolean(ts && (Date.now() - ts) < janelaMs);
+}
+
+function marcarPedidoAlertado(chave) {
+    if (!chave) return;
+    const agora = Date.now();
+    _cozinhaAlertasRecentes.set(String(chave), agora);
+    if (_cozinhaAlertasRecentes.size > 100) {
+        for (const [k, t] of _cozinhaAlertasRecentes.entries()) {
+            if (agora - t > 60000) _cozinhaAlertasRecentes.delete(k);
+        }
+    }
+}
+
+function agendarCarregarPedidos(verificarNovos = false) {
+    if (verificarNovos) _pendenteVerificarNovosCozinha = true;
+    clearTimeout(timeoutPusher);
+    timeoutPusher = setTimeout(() => {
+        const flag = _pendenteVerificarNovosCozinha;
+        _pendenteVerificarNovosCozinha = false;
+        carregarPedidos({ verificarNovos: flag });
+    }, 60);
+}
 
 async function carregarPedidos(opcoes = {}) {
     if (cozinhaPausado) {
@@ -431,13 +462,20 @@ async function carregarPedidos(opcoes = {}) {
         return;
     }
     const { verificarNovos = false } = opcoes;
+    if (_carregandoPedidosInFlight) {
+        _recarregarPedidosPendente = true;
+        if (verificarNovos) _pendenteVerificarNovosCozinha = true;
+        return await _carregandoPedidosInFlight;
+    }
+
     const container = document.getElementById('pedidos-container');
-    
     if (_primeiroCarregamentoCozinha) {
         if (typeof showLoading === 'function') {
             showLoading(true, 'Carregando pedidos...');
         }
     }
+
+    _carregandoPedidosInFlight = (async () => {
     try {
         const [caixaRes, pedidosRes] = await Promise.all([
             fetch('/api/caixa/status'),
@@ -474,27 +512,29 @@ async function carregarPedidos(opcoes = {}) {
 
             // Detecta pedidos NOVOS da cozinha pela resposta REAL da API
             if (_cozinhaPedidosConhecidos !== null) {
-                const idsAtuais = new Set(itensValidos.map(i => i.pedido_id));
-                const novosIds = [...idsAtuais].filter(id => !_cozinhaPedidosConhecidos.has(id));
-                if (novosIds.length > 0) {
-                    console.log(`🍳 [Cozinha] Novos pedidos detectados pela API: ${novosIds.join(', ')}`);
-                    const primeiroNovo = itensValidos.find(i => novosIds.includes(i.pedido_id));
+                const idsAtuais = new Set(itensValidos.map(i => String(i.pedido_id)));
+                const novosIds = [...idsAtuais].filter(id => !_cozinhaPedidosConhecidos.has(String(id)));
+                const idsParaAlertar = novosIds.filter(id => !_fcmPedidosJaNotificados.has(String(id)) && !jaAlertouPedidoRecentemente(id));
+                if (idsParaAlertar.length > 0) {
+                    idsParaAlertar.forEach(marcarPedidoAlertado);
+                    console.log(`🍳 [Cozinha] Novos pedidos detectados pela API: ${idsParaAlertar.join(', ')}`);
+                    const primeiroNovo = itensValidos.find(i => idsParaAlertar.includes(String(i.pedido_id)));
                     const mesa = primeiroNovo?.mesa_numero || 'BALCÃO';
                     const labelMesa = (String(mesa).includes('DELIVERY') || String(mesa).startsWith('Mesa')) ? mesa : `Mesa ${mesa}`;
-                    const itensNovosCozinha = itensValidos.filter(i => novosIds.includes(i.pedido_id));
+                    const itensNovosCozinha = itensValidos.filter(i => idsParaAlertar.includes(String(i.pedido_id)));
                     const nomesItens = itensNovosCozinha.slice(0, 3).map(i => `${i.quantidade || 1}x ${i.item_nome || i.nome || 'Item'}`);
                     const restantes = itensNovosCozinha.length - nomesItens.length;
                     const resumoItens = nomesItens.length > 0 
                         ? (restantes > 0 ? `${nomesItens.join(', ')} (+${restantes} ${restantes === 1 ? 'item' : 'itens'})` : nomesItens.join(', '))
                         : '';
                     const fallbackTexto = `🍳 NOVO PEDIDO: ${labelMesa}${resumoItens ? ' • ' + resumoItens : ''}`;
-                    dispararToastSistema('novo-pedido', { mesa: labelMesa, itens: resumoItens, pedido_id: novosIds[0] }, fallbackTexto, 'success');
+                    dispararToastSistema('novo-pedido', { mesa: labelMesa, itens: resumoItens, pedido_id: idsParaAlertar[0] }, fallbackTexto, 'success');
                     if (deveTocarSom('novo-pedido')) tocarSomNotificacao('campainha');
                 }
                 _cozinhaPedidosConhecidos = idsAtuais;
             } else {
                 // Primeira carga: memoriza os IDs existentes + os já notificados pelo FCM, sem notificar nada
-                _cozinhaPedidosConhecidos = new Set(itensValidos.map(i => i.pedido_id));
+                _cozinhaPedidosConhecidos = new Set(itensValidos.map(i => String(i.pedido_id)));
                 _fcmPedidosJaNotificados.forEach(id => _cozinhaPedidosConhecidos.add(String(id)));
                 console.log('🔕 [Cozinha] Pedidos do FCM absorvidos no carregamento inicial:', [..._fcmPedidosJaNotificados]);
             }
@@ -514,13 +554,23 @@ async function carregarPedidos(opcoes = {}) {
         setTimeout(carregarPedidos, 5000);
     } finally {
         _primeiroCarregamentoCozinha = false;
+        _carregandoPedidosInFlight = null;
         if (typeof ocultarTelaCarregamentoSistema === 'function') {
             ocultarTelaCarregamentoSistema();
         }
         if (typeof showLoading === 'function') {
             showLoading(false);
         }
+        if (_recarregarPedidosPendente) {
+            const flag = _pendenteVerificarNovosCozinha;
+            _recarregarPedidosPendente = false;
+            _pendenteVerificarNovosCozinha = false;
+            setTimeout(() => carregarPedidos({ verificarNovos: flag }), 30);
+        }
     }
+    })();
+
+    return await _carregandoPedidosInFlight;
 }
 
 async function verificarCaixa() {
@@ -922,10 +972,7 @@ async function configurarPusher() {
         canal.bind('som-global-atualizado', (data) => {
             console.log('🔄 Som global atualizado:', data);
             localStorage.setItem('cozinha_som_global', data.somCozinha || 'sino_moderno');
-            const isNativeApp = (window.Capacitor && window.Capacitor.isNativePlatform());
-            if (isNativeApp && typeof registerNativePush === 'function') {
-                registerNativePush();
-            }
+            // Os 8 canais de som já são pré-registrados no Android na inicialização; não re-registrar listeners FCM
         });
 
         canal.bind('teste-toast', (data) => {
@@ -1002,14 +1049,16 @@ async function configurarPusher() {
             }
             console.log('📢 Evento: pedido-atrasado-cozinha', data);
             const pId = data && (data.pedido_id || data.id);
-            const jaNotificadoFCM = pId && _fcmPedidosJaNotificados.has(String(pId));
+            const atrasoKey = pId ? `atraso_${pId}` : null;
+            const jaNotificadoFCM = (pId && _fcmPedidosJaNotificados.has(String(pId))) || jaAlertouPedidoRecentemente(atrasoKey, 15000);
+            if (atrasoKey) marcarPedidoAlertado(atrasoKey);
 
             const toastExibido = dispararToastSistema('pedido-atrasado-cozinha', { mesa: data.mesa_numero || 'Mesa', pedido_id: pId }, data.mensagem || 'O pedido da cozinha está atrasado!', 'error');
             
             if (!jaNotificadoFCM && toastExibido && deveTocarSom('pedido-atrasado-cozinha')) {
                 tocarSomNotificacao('campainha');
             } else if (jaNotificadoFCM) {
-                console.log('🔕 Som de atraso do pedido #' + pId + ' suprimido pois já foi notificado via FCM.');
+                console.log('🔕 Som de atraso do pedido #' + pId + ' suprimido pois já foi notificado.');
             }
         });
 
@@ -1024,9 +1073,7 @@ async function configurarPusher() {
                 return;
             }
             // A notificação é controlada pelo carregarPedidos: só dispara se a API retornar itens NOVOS
-            // Isso é 100% confiável pois usa o mesmo filtro SQL do endpoint /api/pedidos/cozinha
-            clearTimeout(timeoutPusher);
-            timeoutPusher = setTimeout(() => carregarPedidos({ verificarNovos: true }), 50);
+            agendarCarregarPedidos(true);
         });
 
         canal.bind('pedido-cancelado', (data) => {
@@ -1042,13 +1089,11 @@ async function configurarPusher() {
                 mostrarNotificacaoCancelamento(data.mensagem || `Pedido #${idParaCancelar} cancelado`, idParaCancelar, data);
             }
             
-            clearTimeout(timeoutPusher);
-            timeoutPusher = setTimeout(carregarPedidos, 50);
+            agendarCarregarPedidos(false);
         });
 
         canal.bind('menu-atualizado', () => {
-            clearTimeout(timeoutPusher);
-            timeoutPusher = setTimeout(carregarPedidos, 50);
+            agendarCarregarPedidos(false);
         });
 
         canal.bind('status-caixa-atualizado', (data) => {
@@ -1072,23 +1117,23 @@ async function configurarPusher() {
             }
 
             // Só processa alertas/toasts/sons se for um pedido da cozinha
-            if (data && data.para_cozinha === false) {
-                clearTimeout(timeoutPusher);
-                timeoutPusher = setTimeout(carregarPedidos, 50);
+            if (data && data.para_cozinha !== true) {
+                agendarCarregarPedidos(false);
                 return;
             }
 
             if (data && (data.status === 'itens_atualizados' || data.status === 'itens_adicionados')) {
-                const card = document.getElementById(`pedido-card-${data.pedido_id || data.id}`);
-                if (card) {
+                const pIdEd = data.pedido_id || data.id;
+                const card = document.getElementById(`pedido-card-${pIdEd}`);
+                if (card && !jaAlertouPedidoRecentemente(pIdEd, 6000)) {
+                    marcarPedidoAlertado(pIdEd);
                     const mesa = data.mesa_numero || 'X';
                     const detalhes = data.detalhes_edicao ? ` • ${data.detalhes_edicao}` : '';
                     dispararToastSistema('item-adicionado', { mesa, detalhes: data.detalhes_edicao || '' }, `📝 Mesa ${mesa}: Itens atualizados${detalhes}`, 'info');
                     if (deveTocarSom('status-atualizado')) tocarSomNotificacao('campainha');
                 }
             }
-            clearTimeout(timeoutPusher);
-            timeoutPusher = setTimeout(carregarPedidos, 50);
+            agendarCarregarPedidos(false);
         });
 
         pusher.connection.bind('connected', () => {
@@ -1123,12 +1168,18 @@ async function limparNotificacoesNativas() {
   }
 }
 
+let _nativePushCanaisCriados = false;
+let _nativePushListenersRegistrados = false;
+let _nativePushRegistrado = false;
+let _ultimoTokenFcmSynced = null;
+let _ultimoTokenFcmSyncAt = 0;
+
 async function registerNativePush() {
   try {
     const { PushNotifications } = window.Capacitor.Plugins;
     if (!PushNotifications) return;
 
-    if (window.Capacitor.getPlatform() === 'android') {
+    if (window.Capacitor.getPlatform() === 'android' && !_nativePushCanaisCriados) {
       // Remove canal legado inválido
       try { await PushNotifications.deleteChannel({ id: 'pedidos_v4' }); } catch(e) {}
 
@@ -1144,7 +1195,6 @@ async function registerNativePush() {
       });
 
       // Pré-registra TODOS os canais de som disponíveis no Android
-      // Isso garante que qualquer som configurado no Painel Admin já esteja registrado no dispositivo
       const todosOsSons = ['sino_moderno', 'campainha_classica', 'alerta_digital', 'alerta_urgente', 'suave', 'sino_cristal', 'alerta_moderno', 'notificacao'];
       for (const som of todosOsSons) {
         try {
@@ -1159,6 +1209,7 @@ async function registerNativePush() {
           });
         } catch(e) { console.warn('Canal já existe ou erro:', som, e); }
       }
+      _nativePushCanaisCriados = true;
       console.log('✅ Todos os canais FCM da Cozinha registrados no Android.');
     }
 
@@ -1172,95 +1223,115 @@ async function registerNativePush() {
       return;
     }
 
-    await PushNotifications.register();
+    if (!_nativePushListenersRegistrados) {
+      _nativePushListenersRegistrados = true;
+      try {
+        if (typeof PushNotifications.removeAllListeners === 'function') {
+          await PushNotifications.removeAllListeners();
+        }
+      } catch (e) {}
 
-    PushNotifications.addListener('registration', async (token) => {
-      console.log('🔥 Token FCM recebido (Cozinha):', token.value);
-      window._ultimoTokenFcm = token.value;
-      await fetch('/api/subscribe', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          endpoint: token.value,
-          keys: { p256dh: '', auth: '' },
-          app_type: 'cozinha',
-          pausado: cozinhaPausado
-        })
+      PushNotifications.addListener('registration', async (token) => {
+        console.log('🔥 Token FCM recebido (Cozinha):', token.value);
+        window._ultimoTokenFcm = token.value;
+        const agora = Date.now();
+        if (_ultimoTokenFcmSynced === token.value && (agora - _ultimoTokenFcmSyncAt) < 10000) {
+          return;
+        }
+        _ultimoTokenFcmSynced = token.value;
+        _ultimoTokenFcmSyncAt = agora;
+        const authToken = localStorage.getItem('cozinha_token');
+        await fetch('/api/subscribe', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+          },
+          body: JSON.stringify({
+            endpoint: token.value,
+            keys: { p256dh: '', auth: '' },
+            app_type: 'cozinha',
+            isNative: true,
+            pausado: cozinhaPausado
+          })
+        }).catch(err => console.warn('Erro ao sincronizar FCM Cozinha:', err));
       });
-    });
 
-    PushNotifications.addListener('pushNotificationReceived', async (notification) => {
-      console.log('📩 Notificação recebida (Cozinha):', notification);
-      
-      const ev = notification.data ? (notification.data.event || notification.data.evento) : null;
-      if (ev === 'status-fila-alterado' || ev === 'garcom-status-alterado') {
-        const isPausado = notification.data.pausado === 'true' || notification.data.pausado === true || notification.data.pausado === 1 || notification.data.pausado === '1';
-        const now = Date.now();
-        const ehEcoLocal = (now - _ultimoToggleLocalFilaCozinha) < 4000;
-        const jaNotificado = (now - _ultimaNotificacaoStatusCozinha) < 3000;
+      PushNotifications.addListener('pushNotificationReceived', async (notification) => {
+        console.log('📩 Notificação recebida (Cozinha):', notification);
+        
+        const ev = notification.data ? (notification.data.event || notification.data.evento) : null;
+        if (ev === 'status-fila-alterado' || ev === 'garcom-status-alterado') {
+          const isPausado = notification.data.pausado === 'true' || notification.data.pausado === true || notification.data.pausado === 1 || notification.data.pausado === '1';
+          const now = Date.now();
+          const ehEcoLocal = (now - _ultimoToggleLocalFilaCozinha) < 4000;
+          const jaNotificado = (now - _ultimaNotificacaoStatusCozinha) < 3000;
 
-        cozinhaPausado = isPausado;
-        localStorage.setItem('cozinha_pausado', cozinhaPausado);
-        atualizarInterfaceFilaCozinha();
+          cozinhaPausado = isPausado;
+          localStorage.setItem('cozinha_pausado', cozinhaPausado);
+          atualizarInterfaceFilaCozinha();
 
-        if (!ehEcoLocal && !jaNotificado) {
-          _ultimaNotificacaoStatusCozinha = now;
-          mostrarToast(cozinhaPausado ? "⏸️ Modo Pausa ativado pelo Admin" : "🟢 Modo Fila ativado pelo Admin", cozinhaPausado ? 'warning' : 'success');
+          if (!ehEcoLocal && !jaNotificado) {
+            _ultimaNotificacaoStatusCozinha = now;
+            mostrarToast(cozinhaPausado ? "⏸️ Modo Pausa ativado pelo Admin" : "🟢 Modo Fila ativado pelo Admin", cozinhaPausado ? 'warning' : 'success');
+          }
+          return;
         }
-        return;
-      }
 
-      if (cozinhaPausado) {
-        console.log('⏸️ [Cozinha FCM Foreground] Notificação ignorada: Cozinha em PAUSA.');
-        return;
-      }
-      const pedidoId = notification.data && (notification.data.pedido_id || notification.data.id);
-
-      // Registra SEMPRE no set de FCM (funciona mesmo se o app estava fechado e o conjunto ainda era null)
-      if (pedidoId) {
-        _fcmPedidosJaNotificados.add(String(pedidoId));
-        if (_cozinhaPedidosConhecidos !== null) {
-          _cozinhaPedidosConhecidos.add(String(pedidoId));
+        if (cozinhaPausado) {
+          console.log('⏸️ [Cozinha FCM Foreground] Notificação ignorada: Cozinha em PAUSA.');
+          return;
         }
-        console.log('🔕 [Cozinha] Pedido', pedidoId, 'marcado via FCM foreground/bg para evitar dupla notificação');
-      }
+        const pedidoId = notification.data && (notification.data.pedido_id || notification.data.id);
 
-      // Se for um evento em tempo real já gerenciado pelo Pusher no foreground, apenas recarrega os pedidos
-      // NOTA: 'pedido-atrasado-cozinha' NÃO está aqui pois é apenas FCM (background), não Pusher
-      const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'status-atualizado', 'estoque-baixo'];
-      if (ev && eventosPusher.includes(ev)) {
-        console.log("Ignorando FCM foreground para evento '" + ev + "' (já tratado pelo Pusher).");
-        if (typeof carregarPedidos === 'function') carregarPedidos();
-        return;
-      }
-
-      // Para eventos não tratados pelo Pusher (ex: pedido-atrasado-cozinha): toca o som
-      if (deveTocarSom(ev || 'status-atualizado')) tocarCampainha();
-      if (window.Capacitor && window.Capacitor.Plugins.Haptics) {
-        try {
-          await window.Capacitor.Plugins.Haptics.vibrate();
-        } catch (e) { console.error("Erro vibração:", e); }
-      }
-
-      if (typeof carregarPedidos === 'function') carregarPedidos();
-    });
-
-    PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
-      console.log('🖱️ Clique na notificação detectado:', notification);
-      // Marca o pedido como já notificado via FCM para evitar tocar o som novamente ao abrir o app
-      const data = notification.notification && notification.notification.data;
-      const pedidoId = data && (data.pedido_id || data.id);
-      if (pedidoId) {
-        _fcmPedidosJaNotificados.add(String(pedidoId));
-        if (_cozinhaPedidosConhecidos !== null) {
-          _cozinhaPedidosConhecidos.add(String(pedidoId));
+        // Eventos em tempo real já gerenciados pelo Pusher no foreground (não duplicam som/banner)
+        const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'status-atualizado', 'estoque-baixo', 'pedido-atrasado', 'pedido-atrasado-cozinha', 'comunicado-geral', 'teste-toast'];
+        if (ev && eventosPusher.includes(ev)) {
+          console.log("🔕 Ignorando FCM foreground para evento '" + ev + "' (tratado em tempo real via Pusher).");
+          if (ev === 'novo-pedido' || ev === 'pedido-cancelado' || ev === 'status-atualizado') {
+            agendarCarregarPedidos(ev === 'novo-pedido');
+          }
+          return;
         }
-        console.log('🔕 [Cozinha] Pedido', pedidoId, 'marcado via clique FCM para evitar dupla notificação');
-      }
-      if (typeof carregarPedidos === 'function') carregarPedidos();
-    });
+
+        if (pedidoId) {
+          _fcmPedidosJaNotificados.add(String(pedidoId));
+          if (jaAlertouPedidoRecentemente('fcm_' + pedidoId, 8000)) return;
+          marcarPedidoAlertado('fcm_' + pedidoId);
+        }
+
+        // Eventos exclusivos FCM em foreground (ex.: comunicados agendados)
+        if (deveTocarSom(ev || 'status-atualizado')) tocarCampainha();
+        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Haptics) {
+          try {
+            await window.Capacitor.Plugins.Haptics.vibrate();
+          } catch (e) { console.error("Erro vibração:", e); }
+        }
+
+        agendarCarregarPedidos(false);
+      });
+
+      PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
+        console.log('🖱️ Clique na notificação detectado:', notification);
+        // Marca o pedido como já notificado via FCM em background para evitar tocar o som novamente ao abrir o app
+        const data = notification.notification && notification.notification.data;
+        const pedidoId = data && (data.pedido_id || data.id);
+        if (pedidoId) {
+          _fcmPedidosJaNotificados.add(String(pedidoId));
+          marcarPedidoAlertado(pedidoId);
+          if (_cozinhaPedidosConhecidos !== null) {
+            _cozinhaPedidosConhecidos.add(String(pedidoId));
+          }
+          console.log('🔕 [Cozinha] Pedido', pedidoId, 'marcado via clique FCM para evitar dupla notificação');
+        }
+        agendarCarregarPedidos(false);
+      });
+    }
+
+    if (!_nativePushRegistrado && !window._ultimoTokenFcm) {
+      _nativePushRegistrado = true;
+      await PushNotifications.register();
+    }
 
   } catch (error) {
     console.error('❌ Erro Push Nativo:', error);
