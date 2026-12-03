@@ -1231,6 +1231,7 @@ async function safePusherTrigger(channel, event, data) {
           const qtdVal = (data.qtd !== undefined && data.qtd !== null) ? data.qtd : ((data.estoque !== undefined && data.estoque !== null) ? data.estoque : '1');
           const clienteLabel = data.cliente_nome || data.cliente || data.nome_cliente || '';
           const enderecoLabel = data.endereco || '';
+          const pedidoIdStr = String(data.pedido_id || data.id || (data.pedido ? (data.pedido.id || data.pedido.pedido_id) : '') || '').trim();
 
           const mapVars = (str, isBody = false) => {
             if (!str) return '';
@@ -1245,9 +1246,17 @@ async function safePusherTrigger(channel, event, data) {
               .replace(/{cliente}/g, String(clienteLabel))
               .replace(/{endereco}/g, String(enderecoLabel))
               .replace(/{detalhes}/g, data.detalhes_edicao || '')
-              .replace(/{pedido_id}/g, String(data.pedido_id || data.id || ''));
+              .replace(/{pedido_id}/g, pedidoIdStr)
+              .replace(/\bMesa\s+(?=(?:BALC[ÃA]O|DELIVERY|Comanda\b|Mesa\b|Funcion[áa]rio\b))/gi, '');
             if (isBody && itemsList && !str.includes('{itens}') && !resStr.includes(itemsList) && (evt === 'novo-pedido' || evt === 'item-adicionado')) {
               resStr += ` • ${itemsList}`;
+            }
+            if (isBody && pedidoIdStr && (setor === 'cozinha' || setor === 'churrasqueiro') && !resStr.includes('#' + pedidoIdStr)) {
+              if (/\bbalc[aã]o\b/i.test(resStr)) {
+                resStr = resStr.replace(/\b(balc[aã]o)\b/i, `$1 #${pedidoIdStr}`);
+              } else {
+                resStr = `#${pedidoIdStr} • ${resStr}`;
+              }
             }
             return resStr;
           };
@@ -1608,7 +1617,11 @@ async function safePusherTrigger(channel, event, data) {
                        event: event,
                        sound: activeSound !== 'mudo' ? fcmSoundFile : '',
                        pedido_id: pId,
-                       status: statusVal
+                       status: statusVal,
+                       title: String(pushTitle),
+                       body: String(currentPushMsg),
+                       mesa_numero: String(mesaFormatada),
+                       channel_id: String(channelName)
                      },
                     android: {
                        priority: 'high',
@@ -1792,13 +1805,23 @@ async function checkAndNotifyDelayedOrders() {
   }
   
   try {
-    // 1. Busca pedidos ativos não notificados ainda
+    // 1. Busca pedidos ativos ainda pendentes de notificação de atraso (geral ou por setor)
     const activeOrdersRes = await query(`
-      SELECT p.id, p.garcom_id, CAST(p.created_at AS TEXT) as created_str, m.numero as mesa_numero
+      SELECT p.id, p.garcom_id, p.mesa_id, p.is_comanda, p.is_funcionario, p.funcionario_nome,
+             COALESCE(NULLIF(p.mesa_numero, ''), m.numero) as mesa_numero,
+             m.tipo as m_mesa_tipo, m.is_comanda as m_is_comanda,
+             CAST(p.created_at AS TEXT) as created_str,
+             COALESCE(p.notificado_atraso, 0) as notificado_atraso,
+             COALESCE(p.notificado_atraso_cozinha, 0) as notificado_atraso_cozinha,
+             COALESCE(p.notificado_atraso_churrasco, 0) as notificado_atraso_churrasco
       FROM pedidos p
-      LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT)
+      LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
       WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho', 'servido', 'aguardando_fechamento')
-        AND (p.notificado_atraso = 0 OR p.notificado_atraso IS NULL)
+        AND (
+          COALESCE(p.notificado_atraso, 0) = 0
+          OR COALESCE(p.notificado_atraso_cozinha, 0) = 0
+          OR COALESCE(p.notificado_atraso_churrasco, 0) = 0
+        )
     `);
 
     const now = new Date();
@@ -1807,6 +1830,7 @@ async function checkAndNotifyDelayedOrders() {
       if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
       const createdAt = new Date(dateStr);
       const diffMinutes = (now - createdAt) / 60000;
+      p._diffMinutesExact = diffMinutes;
       return diffMinutes >= 10;
     });
 
@@ -1814,17 +1838,30 @@ async function checkAndNotifyDelayedOrders() {
     const configMap = {};
     for (const r of configData) configMap[r.chave] = r.valor;
 
-    const resolveAtrasoTemplate = (evt, defaultT, defaultB, mesaFormatada, pId) => {
+    const resolveAtrasoTemplate = (evt, defaultT, defaultB, mesaFormatada, pId, limiteMinutos = 10) => {
       const altEvt = evt.replace(/-/g, '_');
+      const pIdStr = String(pId || '').trim();
       let t = configMap[`fcm_title_${evt}`] || configMap[`fcm_title_${altEvt}`] || defaultT;
       let b = configMap[`fcm_body_${evt}`] || configMap[`fcm_body_${altEvt}`] || defaultB;
-      const mapVars = (str) => {
+      if (limiteMinutos !== 10 && /há mais de 10 minutos/i.test(b)) {
+        b = b.replace(/há mais de 10 minutos/gi, `há mais de ${limiteMinutos} minutos`);
+      }
+      const mapVars = (str, isBody = false) => {
         if (!str) return '';
-        return str
+        let out = str
           .replace(/{mesa}/g, mesaFormatada)
-          .replace(/{pedido_id}/g, String(pId));
+          .replace(/{pedido_id}/g, pIdStr)
+          .replace(/\bMesa\s+(?=(?:BALC[ÃA]O|DELIVERY|Comanda\b|Mesa\b|Funcion[áa]rio\b))/gi, '');
+        if (isBody && pIdStr && !out.includes('#' + pIdStr)) {
+          if (/\bbalc[aã]o\b/i.test(out)) {
+            out = out.replace(/\b(balc[aã]o)\b/i, `$1 #${pIdStr}`);
+          } else {
+            out = `#${pIdStr} • ${out}`;
+          }
+        }
+        return out;
       };
-      return { title: mapVars(t), body: mapVars(b) };
+      return { title: mapVars(t, false), body: mapVars(b, true) };
     };
 
     // 2. Busca inscrições push de dispositivos
@@ -1832,11 +1869,12 @@ async function checkAndNotifyDelayedOrders() {
     const subs = subsRes.rows;
     let offlineGarcomIds = new Set();
     try {
-      const gRes = await query("SELECT id, usuario, is_online FROM garcons");
+      const gRes = await query("SELECT id, usuario, is_online, ativo FROM garcons");
       if (gRes && gRes.rows) {
         gRes.rows.forEach(g => {
           const isOnline = (g.is_online === true || g.is_online === 1 || g.is_online === '1' || g.is_online === 't' || g.is_online === 'true');
-          if (!isOnline) {
+          const isAtivo = !(g.ativo === false || g.ativo === 0 || g.ativo === '0' || g.ativo === 'f' || g.ativo === 'false');
+          if (!isOnline || !isAtivo) {
             offlineGarcomIds.add(String(g.id));
             if (g.usuario) offlineGarcomIds.add(String(g.usuario));
           }
@@ -2082,38 +2120,23 @@ async function checkAndNotifyDelayedOrders() {
     if (delayedOrders.length === 0) return;
 
     for (const p of delayedOrders) {
+      const diffMinExact = p._diffMinutesExact || 0;
       const isDelivery = p.garcom_id === 'DELIVERY';
-      const mesaName = isDelivery ? 'DELIVERY' : (p.mesa_numero ? (String(p.mesa_numero).toUpperCase().includes('MESA') ? p.mesa_numero : `Mesa ${p.mesa_numero}`) : 'BALCÃO');
-      
-      const targets = [];
-      
-      if (isDelivery) {
-        const pushObj = resolveAtrasoTemplate(
-          'pedido-atrasado-motoboy',
-          '🔥 MOTOBOY: ENTREGA ATRASADA!',
-          'O pedido de entrega #{pedido_id} está parado há mais de 10 minutos!',
-          mesaName,
-          p.id
-        );
-        targets.push({ app: 'motoboy', title: pushObj.title, msg: pushObj.body });
-      } else {
-        if (p.garcom_id !== 'ADMIN') {
-          const pushObj = resolveAtrasoTemplate(
-            'pedido-atrasado-garcom',
-            '🔥 GARÇOM: PEDIDO ATRASADO!',
-            'O pedido da {mesa} (#{pedido_id}) está parado há mais de 10 minutos!',
-            mesaName,
-            p.id
-          );
-          targets.push({ app: 'garcom', title: pushObj.title, msg: pushObj.body });
-        }
-      }
-      
+      const isComanda = Number(p.is_comanda || p.m_is_comanda || 0) === 1;
+      const mesaTipo = String(p.m_mesa_tipo || '').toLowerCase();
+      const mesaName = isDelivery
+        ? 'DELIVERY'
+        : (p.is_funcionario
+          ? `Funcionário: ${p.funcionario_nome || 'Colaborador'}`
+          : (mesaTipo === 'balcao' && !p.mesa_numero
+            ? 'BALCÃO'
+            : formatarNomeMesaOuComanda(p.mesa_numero, isComanda ? 1 : 0)));
+
       // Verifica se o pedido atrasado tem itens para a cozinha ou churrasco
       let enviaCozinha = false;
       let enviaChurrasco = false;
       try {
-        const itens = (await query("SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(status) NOT IN ('entregue', 'servido', 'cancelado')", [p.id])).rows;
+        const itens = (await query("SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(COALESCE(status, 'pendente')) NOT IN ('entregue', 'servido', 'cancelado')", [p.id])).rows;
         if (itens && itens.length > 0) {
           const itensIds = itens.map(i => i.menu_id);
           enviaCozinha = await checkTemItemCozinha(itensIds);
@@ -2123,42 +2146,102 @@ async function checkAndNotifyDelayedOrders() {
         console.error("Erro ao checar itens da cozinha/churrasco no atraso:", e);
       }
 
-      if (enviaCozinha) {
-        const pushObj = resolveAtrasoTemplate(
-          'pedido-atrasado-cozinha',
-          '🔥 COZINHA: PEDIDO ATRASADO!',
-          'O pedido #{pedido_id} ({mesa}) está aguardando há mais de 10 minutos!',
-          mesaName,
-          p.id
-        );
-        targets.push({ app: 'cozinha', title: pushObj.title, msg: pushObj.body });
+      // Tempos alinhados ao Admin: Churrasco = 25 min, Cozinha = 20 min, Bebidas/Padrão = 10 min
+      const limiteCozinha = 20;
+      const limiteChurrasco = 25;
+      const limiteGeral = enviaChurrasco ? limiteChurrasco : (enviaCozinha ? limiteCozinha : 10);
+
+      const atrasoCozinhaPronto = enviaCozinha && diffMinExact >= limiteCozinha && Number(p.notificado_atraso_cozinha || 0) === 0;
+      const atrasoChurrascoPronto = enviaChurrasco && diffMinExact >= limiteChurrasco && Number(p.notificado_atraso_churrasco || 0) === 0;
+      const atrasoGeralPronto = diffMinExact >= limiteGeral && Number(p.notificado_atraso || 0) === 0;
+
+      if (!atrasoCozinhaPronto && !atrasoChurrascoPronto && !atrasoGeralPronto) {
+        continue;
       }
 
-      if (enviaChurrasco) {
-        const pushObj = resolveAtrasoTemplate(
-          'pedido-atrasado-churrasco',
-          '🔥 CHURRASCO: PEDIDO ATRASADO!',
-          'O pedido #{pedido_id} ({mesa}) do churrasco está aguardando há mais de 10 minutos!',
-          mesaName,
-          p.id
+      const targets = [];
+
+      if (atrasoGeralPronto) {
+        const updateGeral = await query(
+          (!enviaCozinha && !enviaChurrasco)
+            ? "UPDATE pedidos SET notificado_atraso = 1, notificado_atraso_cozinha = 1, notificado_atraso_churrasco = 1 WHERE id = ? AND (notificado_atraso = 0 OR notificado_atraso IS NULL)"
+            : "UPDATE pedidos SET notificado_atraso = 1 WHERE id = ? AND (notificado_atraso = 0 OR notificado_atraso IS NULL)",
+          [p.id]
         );
-        targets.push({ app: 'churrasqueiro', title: pushObj.title, msg: pushObj.body });
+        if (updateGeral.changes > 0) {
+          if (isDelivery) {
+            const pushObj = resolveAtrasoTemplate(
+              'pedido-atrasado-motoboy',
+              '🔥 MOTOBOY: ENTREGA ATRASADA!',
+              `O pedido de entrega #{pedido_id} está parado há mais de ${limiteGeral} minutos!`,
+              mesaName,
+              p.id,
+              limiteGeral
+            );
+            targets.push({ app: 'motoboy', title: pushObj.title, msg: pushObj.body });
+          } else if (p.garcom_id !== 'ADMIN') {
+            const pushObj = resolveAtrasoTemplate(
+              'pedido-atrasado-garcom',
+              '🔥 GARÇOM: PEDIDO ATRASADO!',
+              `O pedido da {mesa} (#{pedido_id}) está parado há mais de ${limiteGeral} minutos!`,
+              mesaName,
+              p.id,
+              limiteGeral
+            );
+            targets.push({ app: 'garcom', title: pushObj.title, msg: pushObj.body });
+          }
+
+          let dateStr = p.created_str || '';
+          if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
+          const createdAt = new Date(dateStr);
+          const diffMinutes = Math.round((now - createdAt) / 60000);
+          const wppText = `⚠️ ATRASO: ${mesaName.toUpperCase()} #${p.id}\n\nPEDIDO PENDENTE há ${diffMinutes} minutos!`;
+
+          sendWhatsAppMessage(wppText, null, p.id).catch(err => {
+            console.error("Erro ao enviar WhatsApp de atraso do servidor:", err.message);
+          });
+        }
       }
 
-      // Atualiza de forma atômica para evitar envios duplicados por concorrência
-      const updateRes = await query("UPDATE pedidos SET notificado_atraso = 1 WHERE id = ? AND (notificado_atraso = 0 OR notificado_atraso IS NULL)", [p.id]);
-      if (updateRes.changes === 0) continue; // Já foi notificado por outro processo/requisição
+      if (atrasoCozinhaPronto) {
+        const updateCoz = await query(
+          "UPDATE pedidos SET notificado_atraso_cozinha = 1 WHERE id = ? AND COALESCE(notificado_atraso_cozinha, 0) = 0",
+          [p.id]
+        );
+        if (updateCoz.changes > 0) {
+          const pushObj = resolveAtrasoTemplate(
+            'pedido-atrasado-cozinha',
+            '🔥 COZINHA: PEDIDO ATRASADO!',
+            'O pedido #{pedido_id} ({mesa}) está aguardando há mais de 20 minutos!',
+            mesaName,
+            p.id,
+            limiteCozinha
+          );
+          targets.push({ app: 'cozinha', title: pushObj.title, msg: pushObj.body });
+        }
+      }
 
-      // Dispara o WhatsApp diretamente do servidor (não bloqueia notificações de tela/push em caso de erro/falha no WhatsApp)
-      let dateStr = p.created_str || '';
-      if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
-      const createdAt = new Date(dateStr);
-      const diffMinutes = Math.round((now - createdAt) / 60000);
-      const wppText = `⚠️ ATRASO: ${mesaName.toUpperCase()} #${p.id}\n\nPEDIDO PENDENTE há ${diffMinutes} minutos!`;
-      
-      sendWhatsAppMessage(wppText, null, p.id).catch(err => {
-        console.error("Erro ao enviar WhatsApp de atraso do servidor:", err.message);
-      });
+      if (atrasoChurrascoPronto) {
+        const updateChur = await query(
+          "UPDATE pedidos SET notificado_atraso_churrasco = 1 WHERE id = ? AND COALESCE(notificado_atraso_churrasco, 0) = 0",
+          [p.id]
+        );
+        if (updateChur.changes > 0) {
+          const pushObj = resolveAtrasoTemplate(
+            'pedido-atrasado-churrasco',
+            '🔥 CHURRASCO: PEDIDO ATRASADO!',
+            'O pedido #{pedido_id} ({mesa}) do churrasco está aguardando há mais de 25 minutos!',
+            mesaName,
+            p.id,
+            limiteChurrasco
+          );
+          targets.push({ app: 'churrasqueiro', title: pushObj.title, msg: pushObj.body });
+        }
+      }
+
+      if (targets.length === 0) continue;
+
+      const diffMinInt = Math.round(diffMinExact);
 
       // Envia notificações para todos os dispositivos correspondentes
       const sentEndpoints = new Set();
@@ -2166,15 +2249,34 @@ async function checkAndNotifyDelayedOrders() {
         const targetApp = target.app;
         const pushTitle = target.title;
         const pushMsg = target.msg;
-        
+
+        let activeSound = 'notificacao';
+        let channelName = 'pedidos';
+        if (targetApp === 'garcom') {
+          activeSound = configMap['config_som_garcom'] || 'campainha_classica';
+          channelName = 'garcom_canal_' + activeSound + '';
+        } else if (targetApp === 'cozinha') {
+          activeSound = configMap['config_som_cozinha'] || 'sino_moderno';
+          channelName = 'cozinha_canal_' + activeSound + '';
+        } else if (targetApp === 'motoboy') {
+          activeSound = configMap['config_som_motoboy'] || 'campainha_classica';
+          channelName = 'motoboy_canal_' + activeSound + '';
+        } else if (targetApp === 'churrasqueiro') {
+          activeSound = configMap['config_som_churrasco'] || 'sino_moderno';
+          channelName = 'churrasqueiro_canal_' + activeSound + '';
+        }
+
         if (typeof safePusherTrigger !== 'undefined') {
           const eventName = targetApp === 'churrasqueiro' ? 'pedido-atrasado-churrasco' : `pedido-atrasado-${targetApp}`;
           await safePusherTrigger('garconnexpress', eventName, {
             pedido_id: p.id,
-            mesa_numero: p.mesa_numero,
+            mesa_numero: mesaName,
             mesa_id: p.mesa_id,
             garcom_id: p.garcom_id,
-            mensagem: pushMsg
+            titulo: pushTitle,
+            mensagem: pushMsg,
+            minutos: diffMinInt,
+            channel_id: channelName
           });
         }
         
@@ -2198,22 +2300,6 @@ async function checkAndNotifyDelayedOrders() {
             await webpush.sendNotification(pushSubscription, payload).catch(e => { if (e.statusCode === 410 || e.statusCode === 404 || e.message.includes('unexpected response code') || e.message.includes('unsubscribed')) { console.log('Removendo endpoint inativo (Atraso)'); query('DELETE FROM push_subscriptions WHERE endpoint = ?', [sub.endpoint]).catch(err => console.error(err.message)); } });
           } else {
             if (admin.apps.length > 0) {
-              let activeSound = 'notificacao';
-              let channelName = 'pedidos';
-              if (targetApp === 'garcom') {
-                activeSound = configMap['config_som_garcom'] || 'campainha_classica';
-                channelName = 'garcom_canal_' + activeSound + '';
-              } else if (targetApp === 'cozinha') {
-                activeSound = configMap['config_som_cozinha'] || 'sino_moderno';
-                channelName = 'cozinha_canal_' + activeSound + '';
-              } else if (targetApp === 'motoboy') {
-                activeSound = configMap['config_som_motoboy'] || 'campainha_classica';
-                channelName = 'motoboy_canal_' + activeSound + '';
-              } else if (targetApp === 'churrasqueiro') {
-                activeSound = configMap['config_som_churrasco'] || 'sino_moderno';
-                channelName = 'churrasqueiro_canal_' + activeSound + '';
-              }
-
               let fcmSoundFile = activeSound;
               if (fcmSoundFile === 'original') fcmSoundFile = 'notificacao';
 
@@ -2236,9 +2322,13 @@ async function checkAndNotifyDelayedOrders() {
                 notification: { title: pushTitle, body: pushMsg },
                 data: {
                   event: atrasoEventName,
-                  sound: fcmSoundFile,
+                  sound: activeSound !== 'mudo' ? fcmSoundFile : '',
                   pedido_id: String(p.id),
-                  status: 'atrasado'
+                  status: 'atrasado',
+                  title: String(pushTitle),
+                  body: String(pushMsg),
+                  mesa_numero: String(mesaName),
+                  channel_id: String(channelName)
                 },
                 android: {
                   priority: 'high',
@@ -3511,10 +3601,18 @@ async function initDb() {
     try {
       if (isPostgres) {
         await query("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_atraso INTEGER DEFAULT 0");
+        await query("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_atraso_cozinha INTEGER DEFAULT 0");
+        await query("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_atraso_churrasco INTEGER DEFAULT 0");
       } else {
         const columns = await query("PRAGMA table_info(pedidos)");
         if (!columns.rows.find(c => c.name === 'notificado_atraso')) {
           await query("ALTER TABLE pedidos ADD COLUMN notificado_atraso INTEGER DEFAULT 0");
+        }
+        if (!columns.rows.find(c => c.name === 'notificado_atraso_cozinha')) {
+          await query("ALTER TABLE pedidos ADD COLUMN notificado_atraso_cozinha INTEGER DEFAULT 0");
+        }
+        if (!columns.rows.find(c => c.name === 'notificado_atraso_churrasco')) {
+          await query("ALTER TABLE pedidos ADD COLUMN notificado_atraso_churrasco INTEGER DEFAULT 0");
         }
       }
     } catch (e) {}
@@ -3614,6 +3712,8 @@ async function initDb() {
     await addCol('mesas', 'tipo', "TEXT DEFAULT 'mesa'");
     await addCol('pedidos', 'forma_pagamento', 'TEXT');
     await addCol('pedidos', 'notificado_atraso', 'INTEGER DEFAULT 0');
+    await addCol('pedidos', 'notificado_atraso_cozinha', 'INTEGER DEFAULT 0');
+    await addCol('pedidos', 'notificado_atraso_churrasco', 'INTEGER DEFAULT 0');
     await addCol('pedidos', 'notificado_atraso_fechamento', 'INTEGER DEFAULT 0');
     await addCol('pedidos', 'desconto', 'REAL DEFAULT 0');
     await addCol('pedidos', 'acrescimo', 'REAL DEFAULT 0');
@@ -3756,6 +3856,8 @@ async function lazyInitDb() {
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS abertura_mesa TIMESTAMP;
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS transferencia_origem TEXT;
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_atraso INTEGER DEFAULT 0;
+              ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_atraso_cozinha INTEGER DEFAULT 0;
+              ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_atraso_churrasco INTEGER DEFAULT 0;
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_atraso_fechamento INTEGER DEFAULT 0;
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS solicitou_fechamento BOOLEAN DEFAULT FALSE;
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS fechamento_solicitado_em TIMESTAMP;
@@ -3844,6 +3946,8 @@ async function lazyInitDb() {
             ['mesas', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP'],
             ['pedidos', 'forma_pagamento', 'TEXT'],
             ['pedidos', 'notificado_atraso', 'INTEGER DEFAULT 0'],
+            ['pedidos', 'notificado_atraso_cozinha', 'INTEGER DEFAULT 0'],
+            ['pedidos', 'notificado_atraso_churrasco', 'INTEGER DEFAULT 0'],
             ['pedidos', 'notificado_atraso_fechamento', 'INTEGER DEFAULT 0'],
             ['pedidos', 'desconto', 'REAL DEFAULT 0'],
             ['pedidos', 'acrescimo', 'REAL DEFAULT 0'],
@@ -5623,7 +5727,11 @@ app.get('/api/pedidos/cozinha', ensureDbInitialized, isAuthenticated, async (req
         p.observacao as pedido_observacao,
         p.garcom_id,
         COALESCE(g.nome, p.garcom_id) as garcom_nome,
-        mes.numero as mesa_numero
+        COALESCE(NULLIF(p.mesa_numero, ''), mes.numero) as mesa_numero,
+        p.is_comanda,
+        mes.tipo as mesa_tipo,
+        p.is_funcionario,
+        p.funcionario_nome
         FROM pedido_itens pi
       JOIN menu m ON pi.menu_id = m.id 
       JOIN pedidos p ON pi.pedido_id = p.id 
@@ -5644,6 +5752,9 @@ app.get('/api/pedidos/cozinha', ensureDbInitialized, isAuthenticated, async (req
 });
 
 app.get('/api/pedidos/churrasco', ensureDbInitialized, isAuthenticated, async (req, res) => {
+  if (typeof checkAndNotifyDelayedOrders === 'function') {
+    checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
+  }
   try {
     const filterChurrasco = await getFilterChurrasco();
     let whereClause = `LOWER(pi.status) = 'pendente' AND LOWER(p.status) IN ('recebido', 'aguardando_fechamento', 'pronto')`;
@@ -5662,7 +5773,11 @@ app.get('/api/pedidos/churrasco', ensureDbInitialized, isAuthenticated, async (r
         p.observacao as pedido_observacao,
         p.garcom_id,
         COALESCE(g.nome, p.garcom_id) as garcom_nome,
-        mes.numero as mesa_numero
+        COALESCE(NULLIF(p.mesa_numero, ''), mes.numero) as mesa_numero,
+        p.is_comanda,
+        mes.tipo as mesa_tipo,
+        p.is_funcionario,
+        p.funcionario_nome
         FROM pedido_itens pi
       JOIN menu m ON pi.menu_id = m.id 
       JOIN pedidos p ON pi.pedido_id = p.id 
@@ -6637,16 +6752,16 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       if (deveZerarCronometro) {
         await executarUpdateAberturaMesa(
           query,
-          "UPDATE pedidos SET total = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          "UPDATE pedidos SET total = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
           [total, novoStatusPedido, agora, obsFinalEdicao, id],
           [total, novoStatusPedido, agora, obsFinalEdicao, id]
         );
       } else {
         await executarUpdateAberturaMesa(
           query,
-          "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
           [total, novoStatusPedido, obsFinalEdicao, id],
           [total, novoStatusPedido, obsFinalEdicao, id]
         );
@@ -6844,16 +6959,16 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
     if (!jaTinhaPendenteAntes) {
       await executarUpdateAberturaMesa(
         query,
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
         [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
         [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
       );
     } else {
       await executarUpdateAberturaMesa(
         query,
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
         [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id],
         [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id]
       );
@@ -9176,7 +9291,7 @@ app.post('/api/config/som-global', ensureDbInitialized, isAdmin, async (req, res
 // ─── ROTAS FCM (BLINDADAS PARA VERCEL) ───────────────────────────────────────
 
 const FCM_DEFAULTS = [
-  { evento: 'novo-pedido', tituloPadrao: 'GarçomExpress', corpoPadrao: '{mesa} • {itens}', destinatario: 'garcom, cozinha, churrasqueiro', variaveis: ['mesa', 'itens', 'pedido_id'] },
+  { evento: 'novo-pedido', tituloPadrao: 'GarçomExpress', corpoPadrao: '{mesa} (#{pedido_id}) • {itens}', destinatario: 'garcom, cozinha, churrasqueiro', variaveis: ['mesa', 'itens', 'pedido_id'] },
   { evento: 'item-adicionado', tituloPadrao: 'GarçomExpress', corpoPadrao: '➕ Novos itens adicionados no pedido #{pedido_id} ({mesa})!', destinatario: 'garcom, cozinha, churrasqueiro', variaveis: ['mesa', 'item', 'qtd', 'pedido_id'] },
   { evento: 'pedido-cancelado', tituloPadrao: 'CozinhaExpress', corpoPadrao: '❌ Atenção: O pedido #{pedido_id} ({mesa}) foi cancelado!', destinatario: 'cozinha, churrasqueiro', variaveis: ['mesa', 'item', 'pedido_id'] },
   { evento: 'chamado-garcom', tituloPadrao: 'GarçomExpress', corpoPadrao: '🛎️ Chamado de atendimento na {mesa}! Atenda o cliente.', destinatario: 'garcom', variaveis: ['mesa'] },
@@ -9193,8 +9308,8 @@ const FCM_DEFAULTS = [
   { evento: 'aguardando-cliente-atrasado', tituloPadrao: '⚠️ CAIXA: AGUARDANDO CLIENTE!', corpoPadrao: 'A {mesa} está aguardando o pagamento do cliente há mais de 5 minutos e ainda não foi concluída!', destinatario: 'garcom', variaveis: ['mesa'] },
   { evento: 'aguardando-cliente-registro-atrasado', tituloPadrao: '🛎️ MESA AGUARDANDO CLIENTE', corpoPadrao: 'A {mesa} está com o código de acesso ativo há mais de 5 minutos e nenhum pedido foi enviado ainda.', destinatario: 'garcom', variaveis: ['mesa'] },
   { evento: 'pedido-atrasado-garcom', tituloPadrao: '🔥 GARÇOM: PEDIDO ATRASADO!', corpoPadrao: 'O pedido da {mesa} (#{pedido_id}) está parado há mais de 10 minutos!', destinatario: 'garcom', variaveis: ['mesa', 'pedido_id'] },
-  { evento: 'pedido-atrasado-cozinha', tituloPadrao: '🔥 COZINHA: PEDIDO ATRASADO!', corpoPadrao: 'O pedido #{pedido_id} ({mesa}) está aguardando há mais de 10 minutos!', destinatario: 'cozinha', variaveis: ['mesa', 'pedido_id'] },
-  { evento: 'pedido-atrasado-churrasco', tituloPadrao: '🔥 CHURRASCO: PEDIDO ATRASADO!', corpoPadrao: 'O pedido #{pedido_id} ({mesa}) do churrasco está aguardando há mais de 10 minutos!', destinatario: 'churrasqueiro', variaveis: ['mesa', 'pedido_id'] },
+  { evento: 'pedido-atrasado-cozinha', tituloPadrao: '🔥 COZINHA: PEDIDO ATRASADO!', corpoPadrao: 'O pedido #{pedido_id} ({mesa}) está aguardando há mais de 20 minutos!', destinatario: 'cozinha', variaveis: ['mesa', 'pedido_id'] },
+  { evento: 'pedido-atrasado-churrasco', tituloPadrao: '🔥 CHURRASCO: PEDIDO ATRASADO!', corpoPadrao: 'O pedido #{pedido_id} ({mesa}) do churrasco está aguardando há mais de 25 minutos!', destinatario: 'churrasqueiro', variaveis: ['mesa', 'pedido_id'] },
   { evento: 'pedido-atrasado-motoboy', tituloPadrao: '🔥 MOTOBOY: ENTREGA ATRASADA!', corpoPadrao: 'O pedido de entrega #{pedido_id} está parado há mais de 10 minutos!', destinatario: 'motoboy', variaveis: ['pedido_id'] },
   { evento: 'estoque-baixo', tituloPadrao: '⚠️ ESTOQUE BAIXO', corpoPadrao: 'Alerta de estoque baixo para {item}: restam apenas {qtd} un.!', destinatario: 'garcom, cozinha, churrasqueiro', variaveis: ['item', 'qtd'] }
 ];
@@ -9666,8 +9781,8 @@ const TOAST_DEFAULTS = [
   { evento: 'aguardando-cliente-atrasado', textoPadrao: '⚠️ CAIXA: AGUARDANDO CLIENTE! A {mesa} está aguardando o pagamento do cliente há mais de 5 minutos.', label: 'Caixa: Aguardando Cliente (Atrasado)', tipo: 'erro', variaveis: ['mesa'] },
   { evento: 'aguardando-cliente-registro-atrasado', textoPadrao: '🛎️ MESA AGUARDANDO CLIENTE! A {mesa} está com o código de acesso ativo há mais de 5 minutos e nenhum pedido foi enviado ainda.', label: 'Caixa: Registro Atrasado (Aguardando Cliente)', tipo: 'erro', variaveis: ['mesa'] },
   { evento: 'pedido-atrasado-garcom', textoPadrao: '🔥 GARÇOM: PEDIDO ATRASADO! O pedido da {mesa} (#{pedido_id}) está parado há mais de 10 minutos!', label: 'Pedido Atrasado (Garçom)', tipo: 'erro', variaveis: ['mesa', 'pedido_id'] },
-  { evento: 'pedido-atrasado-cozinha', textoPadrao: '🔥 COZINHA: PEDIDO ATRASADO! O pedido #{pedido_id} ({mesa}) está aguardando há mais de 10 minutos!', label: 'Pedido Atrasado (Cozinha)', tipo: 'erro', variaveis: ['mesa', 'pedido_id'] },
-  { evento: 'pedido-atrasado-churrasco', textoPadrao: '🔥 CHURRASCO: PEDIDO ATRASADO! O pedido #{pedido_id} ({mesa}) está aguardando há mais de 10 minutos!', label: 'Pedido Atrasado (Churrasco)', tipo: 'erro', variaveis: ['mesa', 'pedido_id'] },
+  { evento: 'pedido-atrasado-cozinha', textoPadrao: '🔥 COZINHA: PEDIDO ATRASADO! O pedido #{pedido_id} ({mesa}) está aguardando há mais de 20 minutos!', label: 'Pedido Atrasado (Cozinha)', tipo: 'erro', variaveis: ['mesa', 'pedido_id'] },
+  { evento: 'pedido-atrasado-churrasco', textoPadrao: '🔥 CHURRASCO: PEDIDO ATRASADO! O pedido #{pedido_id} ({mesa}) está aguardando há mais de 25 minutos!', label: 'Pedido Atrasado (Churrasco)', tipo: 'erro', variaveis: ['mesa', 'pedido_id'] },
   { evento: 'pedido-atrasado-motoboy', textoPadrao: '🔥 MOTOBOY: ENTREGA ATRASADA! O pedido #{pedido_id} está parado há mais de 10 minutos!', label: 'Pedido Atrasado (Motoboy)', tipo: 'erro', variaveis: ['pedido_id'] },
   { evento: 'rascunho-recebido', textoPadrao: '📝 Novo rascunho de pedido #{pedido_id} pendente na {mesa}.', label: 'Novo Rascunho', tipo: 'info', variaveis: ['mesa', 'pedido_id'] },
   { evento: 'pedido-servido', textoPadrao: '🍽️ O pedido #{pedido_id} ({mesa}) foi servido/entregue!', label: 'Pedido Servido (Salão)', tipo: 'sucesso', variaveis: ['mesa', 'pedido_id'] }

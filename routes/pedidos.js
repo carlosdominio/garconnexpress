@@ -360,7 +360,11 @@ module.exports = (ctx) => {
           p.observacao as pedido_observacao,
           p.garcom_id,
           COALESCE(g.nome, p.garcom_id) as garcom_nome,
-          mes.numero as mesa_numero
+          COALESCE(NULLIF(p.mesa_numero, ''), mes.numero) as mesa_numero,
+          p.is_comanda,
+          mes.tipo as mesa_tipo,
+          p.is_funcionario,
+          p.funcionario_nome
         FROM pedido_itens pi
         JOIN menu m ON pi.menu_id = m.id 
         JOIN pedidos p ON pi.pedido_id = p.id 
@@ -378,6 +382,9 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos/churrasco
   router.get('/churrasco', ensureDbInitialized, isAuthenticated, async (req, res) => {
+    if (typeof checkAndNotifyDelayedOrders === 'function') {
+      checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
+    }
     try {
       const filterChurrasco = await getFilterChurrasco();
       let whereClause = `LOWER(pi.status) = 'pendente' AND LOWER(p.status) IN ('recebido', 'aguardando_fechamento', 'pronto')`;
@@ -396,7 +403,11 @@ module.exports = (ctx) => {
           p.observacao as pedido_observacao,
           p.garcom_id,
           COALESCE(g.nome, p.garcom_id) as garcom_nome,
-          mes.numero as mesa_numero
+          COALESCE(NULLIF(p.mesa_numero, ''), mes.numero) as mesa_numero,
+          p.is_comanda,
+          mes.tipo as mesa_tipo,
+          p.is_funcionario,
+          p.funcionario_nome
         FROM pedido_itens pi
         JOIN menu m ON pi.menu_id = m.id 
         JOIN pedidos p ON pi.pedido_id = p.id 
@@ -1331,16 +1342,16 @@ module.exports = (ctx) => {
         if (deveZerarCronometro) {
           await executarUpdateAberturaMesa(
             query,
-            "UPDATE pedidos SET total = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-            "UPDATE pedidos SET total = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+            "UPDATE pedidos SET total = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+            "UPDATE pedidos SET total = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
             [total, novoStatusPedido, agora, obsFinalEdicao, id],
             [total, novoStatusPedido, agora, obsFinalEdicao, id]
           );
         } else {
           await executarUpdateAberturaMesa(
             query,
-            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+            "UPDATE pedidos SET total = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
             [total, novoStatusPedido, obsFinalEdicao, id],
             [total, novoStatusPedido, obsFinalEdicao, id]
           );
@@ -1529,16 +1540,16 @@ module.exports = (ctx) => {
       if (!jaTinhaPendenteAntes) {
         await executarUpdateAberturaMesa(
           query,
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
           [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
           [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
         );
       } else {
         await executarUpdateAberturaMesa(
           query,
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
-          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+          "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
           [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id],
           [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id]
         );

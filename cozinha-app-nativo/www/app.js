@@ -320,6 +320,123 @@ function exibirNotificacaoNativa(tit, msg, tagId = 'geral') {
     }
 }
 
+function formatarLabelPedidoSetor(dados = {}, pedidoId = null, incluirIdNoBalcao = true) {
+    const d = dados || {};
+    const pId = String(pedidoId || d.pedido_id || d.id || '').trim();
+    const mesaRaw = String(d.mesa_numero || d.mesa || '').trim();
+    const garcomRaw = String(d.garcom_id || '').trim();
+    const mesaTipo = String(d.mesa_tipo || '').toLowerCase().trim();
+    const isDelivery = garcomRaw === 'DELIVERY' || /^delivery\b/i.test(mesaRaw);
+    const isFunc = Boolean(d.is_funcionario) || mesaTipo === 'funcionario' || /^(funcion[aá]rio|func|staff|f-)\b/i.test(mesaRaw);
+
+    if (isDelivery) {
+        if (pId && !mesaRaw.includes('#' + pId)) return `DELIVERY #${pId}`;
+        return mesaRaw || 'DELIVERY';
+    }
+    if (isFunc) {
+        const nomeLimpo = d.funcionario_nome || mesaRaw.replace(/^((funcion[aá]rio|func|staff|f-)\s*:?\s*)+/gi, '').trim() || 'Colaborador';
+        const base = `Funcionário: ${nomeLimpo}`;
+        return (incluirIdNoBalcao && pId && !base.includes('#' + pId)) ? `${base} (#${pId})` : base;
+    }
+
+    const isBalcao = mesaTipo === 'balcao' || !mesaRaw || /^(comanda\s*)?balc[aã]o\b/i.test(mesaRaw);
+    if (isBalcao) {
+        if (/^comanda\s*balc[aã]o\b/i.test(mesaRaw) || (mesaRaw && !/^balc[aã]o$/i.test(mesaRaw))) {
+            return (incluirIdNoBalcao && pId && !mesaRaw.includes('#' + pId)) ? `${mesaRaw} (#${pId})` : mesaRaw;
+        }
+        return (incluirIdNoBalcao && pId) ? `BALCÃO #${pId}` : 'BALCÃO';
+    }
+
+    if (Number(d.is_comanda) === 1 || /^comanda\b/i.test(mesaRaw)) {
+        return /^comanda\b/i.test(mesaRaw) ? mesaRaw : `Comanda ${mesaRaw}`;
+    }
+    if (/^mesa\b/i.test(mesaRaw)) {
+        return mesaRaw;
+    }
+    return `Mesa ${mesaRaw}`;
+}
+
+async function dispararNotificacaoLocalNativa(titulo, mensagem, opcoes = {}) {
+    const pId = opcoes.pedidoId ? String(opcoes.pedidoId).trim() : '';
+    const tagId = opcoes.tagId || (pId ? `atraso-cozinha-${pId}` : 'atraso-cozinha');
+
+    if (isNativeApp && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.LocalNotifications) {
+        try {
+            const { LocalNotifications } = window.Capacitor.Plugins;
+            if (typeof LocalNotifications.checkPermissions === 'function') {
+                let perm = await LocalNotifications.checkPermissions();
+                if (perm && perm.display !== 'granted' && typeof LocalNotifications.requestPermissions === 'function') {
+                    perm = await LocalNotifications.requestPermissions();
+                }
+                if (perm && perm.display === 'denied') return;
+            }
+            const somGlobal = localStorage.getItem('cozinha_som_global') || 'sino_moderno';
+            const channelId = opcoes.channelId || (somGlobal !== 'mudo' ? `cozinha_canal_${somGlobal}` : 'pedidos');
+            const soundName = opcoes.sound !== undefined ? opcoes.sound : (somGlobal === 'original' ? 'notificacao' : (somGlobal === 'mudo' ? '' : somGlobal));
+            const notifNumId = ((Math.abs(parseInt(pId, 10) || 0) % 90000) + 10000) || (Math.floor(Date.now() % 90000) + 10000);
+            await LocalNotifications.schedule({
+                notifications: [{
+                    id: notifNumId,
+                    title: titulo,
+                    body: mensagem,
+                    channelId,
+                    ...(soundName ? { sound: soundName } : {}),
+                    smallIcon: 'ic_stat_notification',
+                    extra: { event: 'pedido-atrasado-cozinha', pedido_id: pId }
+                }]
+            });
+            return;
+        } catch (errLoc) {
+            console.warn('⚠️ Falha ao agendar LocalNotifications na Cozinha:', errLoc);
+        }
+    }
+
+    if (!isNativeApp && typeof exibirNotificacaoNativa === 'function') {
+        exibirNotificacaoNativa(titulo, mensagem, tagId);
+    }
+}
+
+async function notificarAtrasoForeground(opcoes = {}) {
+    if (cozinhaPausado) return false;
+    const pId = opcoes.pedidoId ? String(opcoes.pedidoId).trim() : '';
+    const dadosBase = Object.assign({}, opcoes.dados || {}, { pedido_id: pId });
+    const labelMesa = opcoes.mesa || formatarLabelPedidoSetor(dadosBase, pId, true);
+    const bodyFallback = opcoes.body || (pId ? `O pedido #${pId} (${labelMesa}) está aguardando há mais de 20 minutos!` : `${labelMesa} está aguardando há mais de 20 minutos!`);
+    const titleFinal = opcoes.title || '⚠️ ATRASO NA COZINHA';
+    const atrasoKey = pId ? `atraso_${pId}` : `atraso_${normalizarTextoToast(bodyFallback)}`;
+
+    if (jaAlertouPedidoRecentemente(atrasoKey, 180000)) {
+        return false;
+    }
+    marcarPedidoAlertado(atrasoKey);
+    if (pId) pedidosAtrasadosNotificados.add(pId);
+
+    const isBalcaoAtraso = !dadosBase.mesa_numero || String(dadosBase.mesa_tipo || '').toLowerCase() === 'balcao' || /\bbalc[aã]o\b/i.test(labelMesa);
+    const toastExibido = dispararToastSistema(
+        'pedido-atrasado-cozinha',
+        { ...dadosBase, mesa: labelMesa, mesa_numero: labelMesa, pedido_id: pId, is_balcao: isBalcaoAtraso, mensagem: bodyFallback },
+        bodyFallback,
+        'error'
+    );
+
+    if (toastExibido && deveTocarSom('pedido-atrasado-cozinha')) {
+        tocarSomNotificacao('campainha');
+    }
+    if (isNativeApp && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Haptics) {
+        try { await window.Capacitor.Plugins.Haptics.vibrate(); } catch (e) {}
+    }
+
+    const msgNativa = pId && !bodyFallback.includes('#' + pId)
+        ? (/\bbalc[aã]o\b/i.test(bodyFallback) ? bodyFallback.replace(/\b(balc[aã]o)\b/i, `$1 #${pId}`) : `#${pId} • ${bodyFallback}`)
+        : bodyFallback;
+    await dispararNotificacaoLocalNativa(titleFinal, msgNativa, {
+        pedidoId: pId,
+        channelId: opcoes.channelId,
+        sound: opcoes.sound
+    });
+    return true;
+}
+
 function tocarSomNotificacao(tipo = 'campainha') {
     // Para simplificar e evitar erros de rede/cache com links externos, 
     // usamos o mesmo som para tudo na cozinha por enquanto
@@ -521,8 +638,11 @@ async function carregarPedidos(opcoes = {}) {
                     idsParaAlertar.forEach(marcarPedidoAlertado);
                     console.log(`🍳 [Cozinha] Novos pedidos detectados pela API: ${idsParaAlertar.join(', ')}`);
                     const primeiroNovo = itensValidos.find(i => idsParaAlertar.includes(String(i.pedido_id)));
-                    const mesa = primeiroNovo?.mesa_numero || 'BALCÃO';
-                    const labelMesa = (String(mesa).includes('DELIVERY') || String(mesa).startsWith('Mesa')) ? mesa : `Mesa ${mesa}`;
+                    const pedidoIdNovo = primeiroNovo?.pedido_id || idsParaAlertar[0];
+                    const isBalcaoNovo = !primeiroNovo?.mesa_numero ||
+                      String(primeiroNovo?.mesa_tipo || '').toLowerCase() === 'balcao' ||
+                      /^(comanda\s*)?balc[aã]o\b/i.test(String(primeiroNovo?.mesa_numero || '').trim());
+                    const labelMesa = formatarLabelPedidoSetor(primeiroNovo, pedidoIdNovo, true);
                     const itensNovosCozinha = itensValidos.filter(i => idsParaAlertar.includes(String(i.pedido_id)));
                     const nomesItens = itensNovosCozinha.slice(0, 3).map(i => `${i.quantidade || 1}x ${i.item_nome || i.nome || 'Item'}`);
                     const restantes = itensNovosCozinha.length - nomesItens.length;
@@ -530,7 +650,7 @@ async function carregarPedidos(opcoes = {}) {
                         ? (restantes > 0 ? `${nomesItens.join(', ')} (+${restantes} ${restantes === 1 ? 'item' : 'itens'})` : nomesItens.join(', '))
                         : '';
                     const fallbackTexto = `🍳 NOVO PEDIDO: ${labelMesa}${resumoItens ? ' • ' + resumoItens : ''}`;
-                    dispararToastSistema('novo-pedido', { mesa: labelMesa, itens: resumoItens, pedido_id: idsParaAlertar[0] }, fallbackTexto, 'success');
+                    dispararToastSistema('novo-pedido', { mesa: labelMesa, itens: resumoItens, pedido_id: pedidoIdNovo, is_balcao: isBalcaoNovo }, fallbackTexto, 'success');
                     if (deveTocarSom('novo-pedido')) tocarSomNotificacao('campainha');
                 }
                 _cozinhaPedidosConhecidos = idsAtuais;
@@ -667,7 +787,9 @@ function renderizarPedidos(itens) {
             
             const isDelivery = item.garcom_id === 'DELIVERY';
             const isCliente = item.garcom_id === 'CLIENTE';
-            const mesaNome = isDelivery ? `DELIVERY #${item.pedido_id}` : (item.mesa_numero ? `Mesa ${item.mesa_numero}` : 'BALCÃO');
+            const mesaNome = typeof formatarLabelPedidoSetor === 'function'
+                ? formatarLabelPedidoSetor(item, item.pedido_id, false)
+                : (isDelivery ? `DELIVERY #${item.pedido_id}` : (item.mesa_numero ? `Mesa ${item.mesa_numero}` : 'BALCÃO'));
             let garcomDisplay = item.garcom_nome || item.garcom_id || 'Garçom';
             if (isDelivery) garcomDisplay = 'Delivery';
             else if (isCliente) garcomDisplay = 'Cardápio Digital';
@@ -793,21 +915,26 @@ function atualizarCronometros() {
         if (createdAt) {
             span.innerText = calcularTempo(createdAt);
 
-            // Adicionar cor de alerta se passar de 10 ou 15 min
+            // Tempo oficial Cozinha: alerta amarelo aos 15 min, atraso crítico aos 20 min
             const diffMin = Math.floor((new Date() - new Date(createdAt)) / 60000);
 
-            if (diffMin >= 15) {
+            if (diffMin >= 20) {
                 span.style.color = '#e74c3c'; // Vermelho
                 span.style.fontWeight = 'bold';
                 if (card) card.classList.add('card-atrasado');
 
-                // NOTIFICAÇÃO DE ATRASO CRÍTICO (15 MIN)
-                if (pedidoId && !pedidosAtrasadosNotificados.has(pedidoId)) {
-                    tocarSomNotificacao();
-                    exibirNotificacaoNativa(`⚠️ ATRASO NA COZINHA`, `Mesa ${mesa} está esperando há ${diffMin} min!`, `atraso-cozinha-${pedidoId}`);
-                    pedidosAtrasadosNotificados.add(pedidoId);
+                // NOTIFICAÇÃO DE ATRASO CRÍTICO (20 MIN)
+                if (pedidoId && !pedidosAtrasadosNotificados.has(String(pedidoId))) {
+                    const mesaAtraso = formatarLabelPedidoSetor({ mesa: mesa }, pedidoId, true);
+                    notificarAtrasoForeground({
+                        pedidoId,
+                        title: '⚠️ ATRASO NA COZINHA',
+                        body: `O pedido #${pedidoId} (${mesaAtraso}) está esperando há ${diffMin} min!`,
+                        mesa: mesaAtraso,
+                        dados: { mesa_numero: mesa }
+                    });
                 }
-            } else if (diffMin >= 10) {
+            } else if (diffMin >= 15) {
                 span.style.color = '#f39c12'; // Laranja
                 span.style.fontWeight = 'bold';
                 if (card) card.classList.remove('card-atrasado');
@@ -815,7 +942,7 @@ function atualizarCronometros() {
                 span.style.color = '#2ecc71'; // Verde (Padrão)
                 span.style.fontWeight = 'bold';
                 if (card) card.classList.remove('card-atrasado');
-                if (pedidoId) pedidosAtrasadosNotificados.delete(pedidoId);
+                if (pedidoId) pedidosAtrasadosNotificados.delete(String(pedidoId));
             }
         }
     });
@@ -1085,17 +1212,15 @@ async function configurarPusher() {
             }
             console.log('📢 Evento: pedido-atrasado-cozinha', data);
             const pId = data && (data.pedido_id || data.id);
-            const atrasoKey = pId ? `atraso_${pId}` : null;
-            const jaNotificadoFCM = (pId && _fcmPedidosJaNotificados.has(String(pId))) || jaAlertouPedidoRecentemente(atrasoKey, 15000);
-            if (atrasoKey) marcarPedidoAlertado(atrasoKey);
-
-            const toastExibido = dispararToastSistema('pedido-atrasado-cozinha', { mesa: data.mesa_numero || 'Mesa', pedido_id: pId }, data.mensagem || 'O pedido da cozinha está atrasado!', 'error');
-            
-            if (!jaNotificadoFCM && toastExibido && deveTocarSom('pedido-atrasado-cozinha')) {
-                tocarSomNotificacao('campainha');
-            } else if (jaNotificadoFCM) {
-                console.log('🔕 Som de atraso do pedido #' + pId + ' suprimido pois já foi notificado.');
-            }
+            const labelMesa = formatarLabelPedidoSetor(data || {}, pId, true);
+            notificarAtrasoForeground({
+                pedidoId: pId,
+                title: (data && data.titulo) || '🔥 COZINHA: PEDIDO ATRASADO!',
+                body: (data && data.mensagem) || `O pedido #${pId || ''} (${labelMesa}) está aguardando há mais de 20 minutos!`,
+                mesa: labelMesa,
+                dados: data || {},
+                channelId: data && data.channel_id
+            });
         });
 
         canal.bind('novo-pedido', (data) => {
@@ -1320,8 +1445,24 @@ async function registerNativePush() {
         }
         const pedidoId = notification.data && (notification.data.pedido_id || notification.data.id);
 
+        if (ev === 'pedido-atrasado' || ev === 'pedido-atrasado-cozinha') {
+          const notifData = notification.data || {};
+          const labelMesaFcm = formatarLabelPedidoSetor(notifData, pedidoId, true);
+          await notificarAtrasoForeground({
+            pedidoId,
+            title: notification.title || notifData.title || '🔥 COZINHA: PEDIDO ATRASADO!',
+            body: notification.body || notifData.body || `O pedido #${pedidoId || ''} (${labelMesaFcm}) está aguardando há mais de 20 minutos!`,
+            mesa: labelMesaFcm,
+            dados: notifData,
+            channelId: notifData.channel_id,
+            sound: notifData.sound
+          });
+          agendarCarregarPedidos(false);
+          return;
+        }
+
         // Eventos em tempo real já gerenciados pelo Pusher no foreground (não duplicam som/banner)
-        const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'status-atualizado', 'estoque-baixo', 'pedido-atrasado', 'pedido-atrasado-cozinha', 'comunicado-geral', 'teste-toast'];
+        const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'status-atualizado', 'estoque-baixo', 'comunicado-geral', 'teste-toast'];
         if (ev && eventosPusher.includes(ev)) {
           console.log("🔕 Ignorando FCM foreground para evento '" + ev + "' (tratado em tempo real via Pusher).");
           if (document.hidden && pedidoId) {
@@ -1972,7 +2113,20 @@ function dispararToastSistema(evento, dados = {}, fallbackText = '', fallbackTip
     .replace(/{itens}/g, itensVal)
     .replace(/{status}/g, statusVal)
     .replace(/{pedido_id}/g, pedidoIdVal)
-    .replace(/{mensagem}/g, msgVal);
+    .replace(/{mensagem}/g, msgVal)
+    .replace(/\bMesa\s+(?=(?:BALC[ÃA]O|DELIVERY|Comanda\b|Mesa\b|Funcion[áa]rio\b))/gi, '');
+
+  if (evento === 'pedido-atrasado-cozinha' && /há mais de 10 minutos/i.test(msgFinal)) {
+    msgFinal = msgFinal.replace(/há mais de 10 minutos/gi, 'há mais de 20 minutos');
+  }
+
+  if (pedidoIdVal && !msgFinal.includes('#' + pedidoIdVal) && (dados.is_balcao || /\bbalc[aã]o\b/i.test(msgFinal) || String(evento).startsWith('pedido-atrasado'))) {
+    if (/\bbalc[aã]o\b/i.test(msgFinal)) {
+      msgFinal = msgFinal.replace(/\b(balc[aã]o)\b/i, `$1 #${pedidoIdVal}`);
+    } else {
+      msgFinal = `#${pedidoIdVal} • ${msgFinal}`;
+    }
+  }
 
   if (itensVal && !template.includes('{itens}') && !msgFinal.includes(itensVal)) {
     msgFinal += ` • ${itensVal}`;
