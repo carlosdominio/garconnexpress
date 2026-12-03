@@ -113,6 +113,8 @@ window.fetch = async (...args) => {
             console.warn("⚠️ Sessão expirada ou acesso negado (401/403).");
             localStorage.removeItem('cozinha_logado');
             localStorage.removeItem('cozinha_token');
+            localStorage.removeItem('cozinha_user_id');
+            localStorage.removeItem('cozinha_user_usuario');
             window.location.reload();
         }
         return response;
@@ -1024,6 +1026,8 @@ async function configurarPusher() {
                 localStorage.removeItem('cozinha_logado');
                 localStorage.removeItem('cozinha_token');
                 localStorage.removeItem('cozinha_user_nome');
+                localStorage.removeItem('cozinha_user_id');
+                localStorage.removeItem('cozinha_user_usuario');
                 if (typeof Swal !== 'undefined') {
                     Swal.fire({
                         title: 'Acesso Bloqueado',
@@ -1037,6 +1041,38 @@ async function configurarPusher() {
                     });
                 } else {
                     alert('Acesso Bloqueado: Seu acesso foi suspenso pela administração.');
+                    location.reload();
+                }
+            }
+        });
+
+        canal.bind('garcom-sessao-encerrada', (data) => {
+            console.log('🔒 Evento garcom-sessao-encerrada recebido:', data);
+            const payload = extrairPayloadToken(localStorage.getItem('cozinha_token'));
+            const meuUsuario = localStorage.getItem('cozinha_user_usuario') || (payload && payload.usuario) || '';
+            const meuId = localStorage.getItem('cozinha_user_id') || (payload && payload.id) || null;
+            const matchesUsuario = meuUsuario && data && data.usuario && String(data.usuario).trim().toLowerCase() === String(meuUsuario).trim().toLowerCase();
+            const matchesId = meuId && data && data.garcom_id && String(data.garcom_id) === String(meuId);
+            if (data && (matchesUsuario || matchesId)) {
+                localStorage.removeItem('cozinha_logado');
+                localStorage.removeItem('cozinha_token');
+                localStorage.removeItem('cozinha_user_nome');
+                localStorage.removeItem('cozinha_user_id');
+                localStorage.removeItem('cozinha_user_usuario');
+                localStorage.removeItem('cozinha_pausado');
+                if (typeof Swal !== 'undefined') {
+                    Swal.fire({
+                        title: '🔒 Sessão Finalizada',
+                        text: 'Sua conta foi conectada em outro aparelho. Esta sessão foi encerrada.',
+                        icon: 'warning',
+                        confirmButtonColor: '#e74c3c',
+                        confirmButtonText: 'OK',
+                        allowOutsideClick: false
+                    }).then(() => {
+                        location.reload();
+                    });
+                } else {
+                    alert('Sua conta foi conectada em outro aparelho. Esta sessão foi encerrada.');
                     location.reload();
                 }
             }
@@ -1439,7 +1475,7 @@ async function iniciarApp() {
     ocultarTelaCarregamentoSistema();
 }
 
-async function realizarLogin() {
+async function realizarLogin(forcarLogin = false) {
     const usuario = document.getElementById('login-usuario').value;
     const senha = document.getElementById('login-senha').value;
     const btn = document.getElementById('btn-login');
@@ -1459,31 +1495,37 @@ async function realizarLogin() {
     exibirTelaCarregamentoSistema('Conectando...', 'Autenticando cozinha e carregando dados...');
     
     try {
-        // Tenta fazer login como Admin primeiro
-        let res = await fetch('/api/admin/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ usuario, senha })
-        });
-        
+        let res;
         let data;
-        if (res.ok) {
-            data = await res.json();
-            const nome = data.admin?.nome || data.admin?.usuario || 'Administrador';
-            localStorage.setItem('cozinha_logado', 'true');
-            localStorage.setItem('cozinha_token', data.token);
-            localStorage.setItem('cozinha_user_nome', nome);
-            atualizarNomeUsuarioCozinha(nome);
-            mostrarToast("Login realizado com sucesso!", "success");
-            setTimeout(() => { location.reload(); }, 1500);
-            return;
+
+        // Tenta fazer login como Admin primeiro (pula se já confirmou forcarLogin)
+        if (!forcarLogin) {
+            res = await fetch('/api/admin/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ usuario, senha })
+            });
+            
+            if (res.ok) {
+                data = await res.json();
+                const nome = data.admin?.nome || data.admin?.usuario || 'Administrador';
+                localStorage.setItem('cozinha_logado', 'true');
+                localStorage.setItem('cozinha_token', data.token);
+                localStorage.setItem('cozinha_user_nome', nome);
+                localStorage.removeItem('cozinha_user_id');
+                localStorage.removeItem('cozinha_user_usuario');
+                atualizarNomeUsuarioCozinha(nome);
+                mostrarToast("Login realizado com sucesso!", "success");
+                setTimeout(() => { location.reload(); }, 1500);
+                return;
+            }
         }
         
         // Se falhar como admin, tenta como equipe (Cozinha)
         res = await fetch('/api/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ usuario, senha, app: 'cozinha' })
+            body: JSON.stringify({ usuario, senha, app: 'cozinha', forcarLogin: !!forcarLogin })
         });
         
         if (res.ok) {
@@ -1492,9 +1534,32 @@ async function realizarLogin() {
             localStorage.setItem('cozinha_logado', 'true');
             localStorage.setItem('cozinha_token', data.token);
             localStorage.setItem('cozinha_user_nome', nome);
+            if (data.garcom?.id !== undefined && data.garcom?.id !== null) {
+                localStorage.setItem('cozinha_user_id', String(data.garcom.id));
+            }
+            if (data.garcom?.usuario || usuario) {
+                localStorage.setItem('cozinha_user_usuario', String(data.garcom?.usuario || usuario));
+            }
             atualizarNomeUsuarioCozinha(nome);
             mostrarToast("Login realizado com sucesso!", "success");
             setTimeout(() => { location.reload(); }, 1500);
+        } else if (res.status === 409) {
+            ocultarTelaCarregamentoSistema();
+            if (btn) btn.disabled = false;
+            if (btnText) btnText.innerText = "Entrar";
+            const usuarioEscapado = String(usuario).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+            const resConfirm = await Swal.fire({
+                title: '🔒 Conta em Uso',
+                html: `O usuário <strong>${usuarioEscapado}</strong> já está conectado em outro aparelho.<br><br>Deseja <strong>desconectar o outro aparelho</strong> e entrar neste?`,
+                icon: 'warning',
+                showCancelButton: true,
+                confirmButtonText: '⚡ Desconectar Outro e Entrar',
+                confirmButtonColor: '#e74c3c',
+                cancelButtonText: 'Cancelar'
+            });
+            if (resConfirm.isConfirmed) {
+                return await realizarLogin(true);
+            }
         } else if (res.status === 429) {
             ocultarTelaCarregamentoSistema();
             Swal.fire({
@@ -1567,6 +1632,8 @@ async function logout() {
     localStorage.removeItem('cozinha_token');
     localStorage.removeItem('cozinha_pausado');
     localStorage.removeItem('cozinha_user_nome');
+    localStorage.removeItem('cozinha_user_id');
+    localStorage.removeItem('cozinha_user_usuario');
     mostrarToast("Sessão encerrada com sucesso!", "info");
     exibirTelaCarregamentoSistema('Desconectando...', 'Limpando dados da sessão...');
     setTimeout(() => {
@@ -1604,7 +1671,7 @@ async function logout() {
     }
 })();
 
-function extrairNomeDoToken(token) {
+function extrairPayloadToken(token) {
     if (!token || typeof token !== 'string') return null;
     try {
         const partes = token.split('.');
@@ -1616,16 +1683,20 @@ function extrairNomeDoToken(token) {
                 .map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
                 .join('')
         );
-        const decoded = JSON.parse(jsonPayload);
-        return decoded.nome || decoded.usuario || (decoded.role === 'admin' ? 'Administrador' : null);
+        return JSON.parse(jsonPayload);
     } catch (e) {
         try {
-            const decoded = JSON.parse(atob(token.split('.')[1]));
-            return decoded.nome || decoded.usuario || (decoded.role === 'admin' ? 'Administrador' : null);
+            return JSON.parse(atob(token.split('.')[1]));
         } catch (err) {
             return null;
         }
     }
+}
+
+function extrairNomeDoToken(token) {
+    const decoded = extrairPayloadToken(token);
+    if (!decoded) return null;
+    return decoded.nome || decoded.usuario || (decoded.role === 'admin' ? 'Administrador' : null);
 }
 
 function atualizarNomeUsuarioCozinha(nomeFornecido) {

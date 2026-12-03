@@ -60,7 +60,7 @@
       "continue": true
     },
     {
-      "src": "^/(?:app-(?:garcom|cozinha|motoboy|churrasqueiro)|garcom|cozinha|motoboy|churrasqueiro)(?:/.*\\.(?:html|js|css)|/?)$",
+      "src": "^/(?:app-(?:garcom|cozinha|motoboy|churrasqueiro)|admin|garcom|cozinha|motoboy|churrasqueiro)(?:/.*\\.(?:html|js|css)|/?)$",
       "headers": {
         "Cache-Control": "no-cache, no-store, must-revalidate"
       },

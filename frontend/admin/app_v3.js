@@ -9841,6 +9841,22 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
   // Filtra itens pendentes que NÃO são da cozinha nem churrasco (bebidas, etc)
   const itensForaCozinhaPend = itensFechamentoAdmin.filter(i => i.status === 'pendente' && !isItemParaCozinha(i) && !isItemParaChurrasco(i));
 
+  const redirecionarBalcaoAberto = async (mensagemToast) => {
+    if (window.isFechamentoImediatoBalcao) {
+      window.isFechamentoImediatoBalcao = false;
+      mostrarToast(mensagemToast);
+    }
+    if (isBalcao && !isFuncionarioPreCheck) {
+      const estavaEmOutraAba = typeof abaAtiva === 'undefined' || abaAtiva !== 'ativos';
+      if (estavaEmOutraAba && typeof switchTab === 'function') {
+        await switchTab('ativos');
+      }
+      if ((estavaEmOutraAba || typeof subAbaAtiva === 'undefined' || subAbaAtiva !== 'balcao') && typeof switchSubTab === 'function') {
+        switchSubTab('balcao');
+      }
+    }
+  };
+
   if (itensCozinhaEmPreparo.length > 0) {
     const temChurrasco = itensCozinhaEmPreparo.some(i => isItemParaChurrasco(i));
     const temCozinha = itensCozinhaEmPreparo.some(i => isItemParaCozinha(i));
@@ -9897,10 +9913,7 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
     );
 
     if (!confirmou) {
-      if (window.isFechamentoImediatoBalcao) {
-        window.isFechamentoImediatoBalcao = false;
-        mostrarToast("⏳ Pedido de Balcão mantido em aberto para preparo!");
-      }
+      await redirecionarBalcaoAberto("⏳ Pedido de Balcão mantido em aberto para preparo!");
       return;
     }
   } else if (!isFuncionarioPreCheck && itensProntosNaoEntregues.length > 0) {
@@ -9917,10 +9930,7 @@ async function aprovarFechamento(idPedido, idMesa, mesaNomeForcado = null, dados
       "✅"
     );
     if (!confirmouProntos) {
-      if (window.isFechamentoImediatoBalcao) {
-        window.isFechamentoImediatoBalcao = false;
-        mostrarToast("⏳ Pedido mantido em aberto para entrega!");
-      }
+      await redirecionarBalcaoAberto("⏳ Pedido mantido em aberto para entrega!");
       return;
     }
   }
