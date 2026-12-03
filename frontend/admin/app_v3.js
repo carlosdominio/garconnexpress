@@ -13942,7 +13942,7 @@ function isPedidoOuMesaComanda(entity) {
 
   // Se tiver mesa vinculada em mesasPainel
   if ((entity.mesa_id !== null && entity.mesa_id !== undefined && entity.mesa_id !== '') && typeof mesasPainel !== 'undefined' && Array.isArray(mesasPainel)) {
-    const m = mesasPainel.find(x => String(x.id) === String(entity.mesa_id) || String(x.numero) === String(entity.mesa_numero));
+    const m = mesasPainel.find(x => String(x.id) === String(entity.mesa_id)) || mesasPainel.find(x => String(x.numero) === String(entity.mesa_numero));
     if (m) {
       if (m.tipo === 'balcao') {
         const limpoM = typeof extrairNomeLimpoComanda === 'function' ? extrairNomeLimpoComanda(m.numero) : String(m.numero || '').trim();
@@ -14464,7 +14464,10 @@ async function abrirModalOpcoes(pedidoId) {
                 opt.value = m.id;
                 opt.dataset.status = 'livre';
                 opt.dataset.numero = m.numero;
-                opt.textContent = `${m.tipo === 'balcao' ? '🏪 Balcão ' : '🍽️ Mesa '}${m.numero} (LIVRE)`;
+                const rawNumL = String(m.numero || '').trim();
+                const isComL = !!(Number(m.is_comanda) === 1 || m.tipo === 'comanda' || /^comanda\b/i.test(rawNumL));
+                const prefL = m.tipo === 'balcao' ? (/^balc[aã]o\b/i.test(rawNumL) ? '🏪 ' : '🏪 Balcão ') : (isComL ? (/^comanda\b/i.test(rawNumL) ? '🧾 ' : '🧾 Comanda ') : (/^mesa\b/i.test(rawNumL) ? '🍽️ ' : '🍽️ Mesa '));
+                opt.textContent = `${prefL}${rawNumL} (LIVRE)`;
                 grpLivre.appendChild(opt);
               });
               selectM.appendChild(grpLivre);
@@ -14478,18 +14481,21 @@ async function abrirModalOpcoes(pedidoId) {
                 opt.value = m.id;
                 opt.dataset.status = 'ocupada';
                 opt.dataset.numero = m.numero;
-                opt.textContent = `${m.tipo === 'balcao' ? '🏪 Balcão ' : '🍽️ Mesa '}${m.numero} (OCUPADA - JUNTAR)`;
+                const rawNumO = String(m.numero || '').trim();
+                const isComO = !!(Number(m.is_comanda) === 1 || m.tipo === 'comanda' || /^comanda\b/i.test(rawNumO));
+                const prefO = m.tipo === 'balcao' ? (/^balc[aã]o\b/i.test(rawNumO) ? '🏪 ' : '🏪 Balcão ') : (isComO ? (/^comanda\b/i.test(rawNumO) ? '🧾 ' : '🧾 Comanda ') : (/^mesa\b/i.test(rawNumO) ? '🍽️ ' : '🍽️ Mesa '));
+                opt.textContent = `${prefO}${rawNumO} (OCUPADA - JUNTAR)`;
                 grpOcupada.appendChild(opt);
               });
               selectM.appendChild(grpOcupada);
             }
 
-            // Opção para criar nova comanda/mesa
+            // Opção para criar nova comanda (Mesa ou Balcão)
             const grpNova = document.createElement('optgroup');
-            grpNova.label = '✨ NOVA COMANDA / BALCÃO';
+            grpNova.label = '✨ CRIAR NOVA COMANDA';
             const optNova = document.createElement('option');
             optNova.value = '__NOVA__';
-            optNova.textContent = '➕ Nova Comanda / Balcão...';
+            optNova.textContent = '➕ Criar Nova Comanda...';
             grpNova.appendChild(optNova);
             selectM.appendChild(grpNova);
           }
@@ -14507,26 +14513,64 @@ async function abrirModalOpcoes(pedidoId) {
 
         let mesaDestinoId = mesaDestinoVal;
         let novoNomeComanda = null;
+        let novoTipoComanda = null;
         let isOcupada = false;
         let nomeExibicaoDestino = '';
 
         if (mesaDestinoVal === '__NOVA__') {
-          const { value: nomeDigitado } = await Swal.fire({
-            title: 'Nova Comanda / Mesa',
-            text: 'Digite o número ou nome da nova comanda/mesa de destino:',
-            input: 'text',
-            inputPlaceholder: 'Ex: 15, Balcão 2, VIP 3',
+          const { value: dadosNovaComanda } = await Swal.fire({
+            title: 'Criar Nova Comanda',
+            html: `
+              <div style="text-align: left;">
+                <p style="font-size: 0.9rem; color: #64748b; margin-bottom: 12px;">
+                  Digite o número ou nome da nova comanda de destino:
+                </p>
+                <label style="display: block; font-weight: 700; color: #334155; font-size: 0.85rem; margin-bottom: 5px;">
+                  Número ou Nome da Nova Comanda:
+                </label>
+                <input type="text" id="swal-admin-nova-comanda-nome" maxlength="12" placeholder="Ex: 15, Balcão 2, VIP 3"
+                       style="width: 100%; padding: 11px 12px; border-radius: 8px; border: 1.5px solid #cbd5e1; font-size: 1rem; font-weight: bold; background: #f8fafc; color: #1e293b; box-sizing: border-box; margin-bottom: 14px;">
+                <label style="display: block; font-weight: 700; color: #334155; font-size: 0.85rem; margin-bottom: 5px;">
+                  Criar Comanda de Balcão ou Mesa:
+                </label>
+                <select id="swal-admin-nova-comanda-tipo"
+                        style="width: 100%; padding: 11px 12px; border-radius: 8px; border: 1.5px solid #cbd5e1; font-size: 1rem; font-weight: bold; background: #f8fafc; color: #1e293b; box-sizing: border-box;">
+                  <option value="comanda">🍽️ Comanda de Mesa</option>
+                  <option value="balcao">🏪 Comanda de Balcão</option>
+                </select>
+              </div>
+            `,
             showCancelButton: true,
             confirmButtonText: 'Criar e Transferir',
             cancelButtonText: 'Cancelar',
             confirmButtonColor: '#3498db',
-            inputValidator: (v) => (!v || !v.trim()) ? 'Informe o nome ou número!' : undefined
+            didOpen: () => {
+              const inp = document.getElementById('swal-admin-nova-comanda-nome');
+              if (inp) setTimeout(() => inp.focus(), 100);
+            },
+            preConfirm: () => {
+              const nome = (document.getElementById('swal-admin-nova-comanda-nome')?.value || '').trim();
+              const tipoSel = document.getElementById('swal-admin-nova-comanda-tipo')?.value || 'comanda';
+              if (!nome) {
+                Swal.showValidationMessage('Informe o nome ou número da nova comanda!');
+                return false;
+              }
+              if (nome.length > 12) {
+                Swal.showValidationMessage('O nome ou número da comanda não pode ter mais de 12 caracteres!');
+                return false;
+              }
+              return { nome, tipo: tipoSel };
+            }
           });
 
-          if (!nomeDigitado) return;
-          novoNomeComanda = nomeDigitado.trim();
+          if (!dadosNovaComanda) return;
+          novoNomeComanda = dadosNovaComanda.nome;
+          novoTipoComanda = dadosNovaComanda.tipo || 'comanda';
           mesaDestinoId = null;
-          nomeExibicaoDestino = novoNomeComanda;
+          const nomeLimpoNova = extrairNomeLimpoComanda(novoNomeComanda) || novoNomeComanda;
+          nomeExibicaoDestino = novoTipoComanda === 'balcao'
+            ? `Comanda Balcão ${nomeLimpoNova}`
+            : `Comanda ${nomeLimpoNova}`;
         } else {
           const selectedOpt = selectM.options[selectM.selectedIndex];
           isOcupada = selectedOpt && selectedOpt.dataset.status === 'ocupada';
@@ -14567,7 +14611,8 @@ async function abrirModalOpcoes(pedidoId) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               mesa_destino_id: mesaDestinoId,
-              novo_nome_comanda: novoNomeComanda
+              novo_nome_comanda: novoNomeComanda,
+              ...(novoTipoComanda ? { tipo: novoTipoComanda } : {})
             })
           });
 

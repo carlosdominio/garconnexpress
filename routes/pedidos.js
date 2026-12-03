@@ -1862,13 +1862,19 @@ module.exports = (ctx) => {
         mesaDestino = destNumRes.rows[0];
       }
 
+      let criouNovaComanda = false;
       if (!mesaDestino && novo_nome_comanda) {
         let nomeTrim = String(novo_nome_comanda).trim();
-        if (nomeTrim.length > 11) {
-          nomeTrim = nomeTrim.slice(0, 11);
+        if (nomeTrim.length > 12) {
+          nomeTrim = nomeTrim.slice(0, 12);
         }
-        const tipoMesa = tipo || (nomeTrim.toLowerCase().includes('balc') ? 'balcao' : (nomeTrim.toLowerCase().includes('comanda') ? 'comanda' : 'mesa'));
-        const isCom = (tipoMesa === 'balcao' || tipoMesa === 'comanda' || nomeTrim.toLowerCase().startsWith('comanda')) ? 1 : 0;
+        const tipoRaw = String(tipo || '').trim().toLowerCase();
+        const tipoMesa = tipoRaw === 'balcao'
+          ? 'balcao'
+          : (tipoRaw === 'comanda'
+              ? 'comanda'
+              : (nomeTrim.toLowerCase().includes('balc') ? 'balcao' : 'comanda'));
+        const isCom = 1;
         
         let ins;
         try {
@@ -1876,35 +1882,40 @@ module.exports = (ctx) => {
         } catch (e) {
           ins = await query("INSERT INTO mesas (numero, tipo, is_comanda, status) VALUES (?, ?, ?, 'livre')", [nomeTrim, tipoMesa, isCom]);
         }
-        const novaId = ins.rows?.[0]?.id || ins.insertId || (await query("SELECT id FROM mesas WHERE numero = ? ORDER BY id DESC LIMIT 1", [nomeTrim])).rows?.[0]?.id;
+        const novaId = ins.rows?.[0]?.id || ins.insertId || (await query("SELECT id FROM mesas WHERE numero = ? AND tipo = ? ORDER BY id DESC LIMIT 1", [nomeTrim, tipoMesa])).rows?.[0]?.id;
         mesaDestino = (await query("SELECT * FROM mesas WHERE CAST(id AS TEXT) = CAST(? AS TEXT)", [novaId])).rows[0];
+        criouNovaComanda = true;
       }
 
       if (!mesaDestino) {
         return res.status(400).json({ error: 'Mesa de destino não informada ou não encontrada.' });
       }
 
-      if (String(mesaDestino.id) === String(mesaOrigemId) || 
-          (mesaOrigemNumero && String(mesaDestino.numero).trim().toLowerCase() === String(mesaOrigemNumero).trim().toLowerCase())) {
-        return res.status(400).json({ error: 'A mesa de destino não pode ser a mesma mesa de origem.' });
-      }
-
-      const pDestinoAtivos = (await query("SELECT * FROM pedidos WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_numero AS TEXT) = CAST(? AS TEXT)) AND status NOT IN ('entregue', 'cancelado', 'rascunho') ORDER BY id DESC", [mesaDestino.id, mesaDestino.numero])).rows;
-      const pedidoDestino = pDestinoAtivos[0];
-
-      let merged = false;
-      let finalPedidoId = pedido.id;
-
       // Identificar o nome formatado da mesa de origem para exibição informativa no modal
       let mesaOrigemObj = null;
       if (mesaOrigemId) {
-        mesaOrigemObj = (await query("SELECT numero, is_comanda, tipo FROM mesas WHERE (id = ? OR CAST(id AS TEXT) = ? OR CAST(numero AS TEXT) = ?) LIMIT 1", [mesaOrigemId, String(mesaOrigemId), String(mesaOrigemId)])).rows?.[0];
+        mesaOrigemObj = (await query("SELECT id, numero, is_comanda, tipo FROM mesas WHERE (id = ? OR CAST(id AS TEXT) = ? OR CAST(numero AS TEXT) = ?) LIMIT 1", [mesaOrigemId, String(mesaOrigemId), String(mesaOrigemId)])).rows?.[0];
       }
       const numOrigem = mesaOrigemObj?.numero || mesaOrigemNumero || pedido.mesa_numero || mesaOrigemId;
       const isComOrigem = (mesaOrigemObj && mesaOrigemObj.is_comanda !== undefined)
         ? Number(mesaOrigemObj.is_comanda)
         : (pedido.is_comanda !== undefined ? Number(pedido.is_comanda) : 0);
       const tipoOrigem = mesaOrigemObj?.tipo || (pedido.mesa_tipo) || '';
+      const isComDestino = (Number(mesaDestino.is_comanda) === 1 || mesaDestino.tipo === 'balcao' || mesaDestino.tipo === 'comanda') ? 1 : 0;
+
+      const mesmoTipoDestino = String(mesaDestino.tipo || 'mesa') === String(tipoOrigem || (isComOrigem ? 'comanda' : 'mesa'));
+      if (String(mesaDestino.id) === String(mesaOrigemId) ||
+          (!criouNovaComanda && mesmoTipoDestino && mesaOrigemNumero && String(mesaDestino.numero).trim().toLowerCase() === String(mesaOrigemNumero).trim().toLowerCase())) {
+        return res.status(400).json({ error: 'A mesa de destino não pode ser a mesma mesa de origem.' });
+      }
+
+      const pDestinoAtivos = criouNovaComanda
+        ? []
+        : (await query("SELECT * FROM pedidos WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_numero AS TEXT) = CAST(? AS TEXT)) AND status NOT IN ('entregue', 'cancelado', 'rascunho') ORDER BY id DESC", [mesaDestino.id, mesaDestino.numero])).rows;
+      const pedidoDestino = pDestinoAtivos[0];
+
+      let merged = false;
+      let finalPedidoId = pedido.id;
 
       const formatarNomeOrigem = (num, isCom, tipo) => {
         if (!num) return 'Balcão';
@@ -1916,6 +1927,7 @@ module.exports = (ctx) => {
       };
 
       const nomeOrigemFmt = formatarNomeOrigem(numOrigem, isComOrigem, tipoOrigem);
+      const nomeDestinoFmt = formatarNomeOrigem(mesaDestino.numero, isComDestino, mesaDestino.tipo);
       let novoTextoTransf = '';
 
       if (pedidoDestino && String(pedidoDestino.id) !== String(pedido.id)) {
@@ -1950,7 +1962,7 @@ module.exports = (ctx) => {
 
         await query("UPDATE pedidos SET total = ?, desconto = ?, acrescimo = ?, pago_parcial = ?, transferencia_origem = ? WHERE (id = ? OR CAST(id AS TEXT) = ?)", [total, novoDesconto, novoAcrescimo, novoPagoParcial, novoTextoTransf, pedidoDestino.id, String(pedidoDestino.id)]);
 
-        const obsTransf = ` [Itens transferidos para Pedido #${pedidoDestino.id} - Mesa ${mesaDestino.numero}]`;
+        const obsTransf = ` [Itens transferidos para Pedido #${pedidoDestino.id} - ${nomeDestinoFmt}]`;
         await query("UPDATE pedidos SET status = 'cancelado', observacao = COALESCE(observacao, '') || ? WHERE (id = ? OR CAST(id AS TEXT) = ?)", [obsTransf, pedido.id, String(pedido.id)]);
 
         await query("UPDATE mesas SET status = 'ocupada' WHERE (id = ? OR CAST(id AS TEXT) = ?)", [mesaDestino.id, String(mesaDestino.id)]);
@@ -2001,6 +2013,8 @@ module.exports = (ctx) => {
         id: finalPedidoId,
         mesa_id: mesaDestino.id,
         mesa_numero: mesaDestino.numero,
+        mesa_tipo: mesaDestino.tipo || 'mesa',
+        is_comanda: isComDestino,
         transferencia_origem: novoTextoTransf
       });
 
@@ -2008,14 +2022,14 @@ module.exports = (ctx) => {
         await safePusherTrigger('garconnexpress', `mesa-transferida-${mesaOrigemId}`, {
           nova_mesa_id: mesaDestino.id,
           novo_numero: mesaDestino.numero,
-          mensagem: `Transferência realizada para a Mesa ${mesaDestino.numero}.`
+          mensagem: `Transferência realizada para ${nomeDestinoFmt}.`
         });
       }
       if (mesaOrigemNumero && mesaOrigemNumero != mesaOrigemId) {
         await safePusherTrigger('garconnexpress', `mesa-transferida-${mesaOrigemNumero}`, {
           nova_mesa_id: mesaDestino.id,
           novo_numero: mesaDestino.numero,
-          mensagem: `Transferência realizada para a Mesa ${mesaDestino.numero}.`
+          mensagem: `Transferência realizada para ${nomeDestinoFmt}.`
         });
       }
 
@@ -2027,10 +2041,12 @@ module.exports = (ctx) => {
         pedido_id: finalPedidoId,
         mesa_origem: mesaOrigemNumero || mesaOrigemId,
         mesa_destino: mesaDestino.numero,
+        tipo_destino: mesaDestino.tipo || 'mesa',
+        is_comanda_destino: isComDestino,
         transferencia_origem: novoTextoTransf,
         mensagem: merged 
-          ? `Itens transferidos e unificados com sucesso na Mesa ${mesaDestino.numero}!` 
-          : `Pedido transferido com sucesso para a Mesa ${mesaDestino.numero}!`
+          ? `Itens transferidos e unificados com sucesso em ${nomeDestinoFmt}!` 
+          : `Pedido transferido com sucesso para ${nomeDestinoFmt}!`
       });
     } catch (error) {
       console.error('❌ ERRO AO TRANSFERIR MESA:', error);
