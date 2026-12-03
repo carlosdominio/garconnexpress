@@ -415,6 +415,11 @@ async function registerNativePush() {
             return;
           }
 
+          if (notification && notification.data && typeof isEventoBalcaoGarcom === 'function' && isEventoBalcaoGarcom(notification.data)) {
+            console.log("🔕 [Garçom FCM Foreground] Notificação de Balcão/Comanda de Balcão ignorada no app do garçom.");
+            return;
+          }
+
           // Se for um evento em tempo real já gerenciado pelo Pusher no foreground, ignore completamente o FCM no foreground
           const eventosPusher = [
             'novo-pedido', 'pedido-cancelado', 'chamado-garcom', 'pedido-pronto',
@@ -1357,6 +1362,38 @@ async function carregarSomGlobalGarcom() {
 }
 
 // Verifica se a mesa pertence a outro garçom ativo (para filtrar notificações com app aberto)
+let balcaoMesaIdsGarcom = new Set();
+
+function isMesaBalcaoGarcom(entity) {
+  if (!entity) return false;
+  const numRaw = String(entity.numero !== undefined ? entity.numero : (entity.mesa_numero || '')).trim();
+  const tipo = String(entity.tipo || entity.mesa_tipo || '').trim().toLowerCase();
+  if (tipo === 'balcao') return true;
+  if (Number(entity.is_balcao) === 1 || entity.is_balcao === true) return true;
+  if (Number(entity.balcao_imediato) === 1 || entity.balcao_imediato === true) return true;
+  if (/^((comanda\s*)?balc[aã]o)\b/i.test(numRaw)) return true;
+  const mId = entity.mesa_id !== undefined && entity.mesa_id !== null ? entity.mesa_id : entity.id;
+  if (mId !== undefined && mId !== null && balcaoMesaIdsGarcom.has(String(mId))) return true;
+  return false;
+}
+
+function isEventoBalcaoGarcom(data) {
+  if (!data) return false;
+  const ped = data.pedido || null;
+  if (data.garcom_id === 'ADMIN' || (ped && ped.garcom_id === 'ADMIN')) return true;
+  if (data.balcao_imediato == 1 || data.balcao_imediato === true) return true;
+  if (ped && (ped.balcao_imediato == 1 || ped.balcao_imediato === true)) return true;
+  const tipoEv = String(data.mesa_tipo || data.tipo || (ped && (ped.mesa_tipo || ped.tipo)) || '').trim().toLowerCase();
+  if (tipoEv === 'balcao') return true;
+  const numEv = String(data.mesa_numero || (ped && ped.mesa_numero) || '').trim();
+  if (/^((comanda\s*)?balc[aã]o)\b/i.test(numEv)) return true;
+  const mId = data.mesa_id !== undefined && data.mesa_id !== null
+    ? data.mesa_id
+    : (ped && ped.mesa_id !== undefined && ped.mesa_id !== null ? ped.mesa_id : null);
+  if (mId !== null && mId !== undefined && balcaoMesaIdsGarcom.has(String(mId))) return true;
+  return false;
+}
+
 function isMesaDeOutroGarcom(mesaIdOuNumero) {
   if (!garcomLogado || !mesaIdOuNumero) return false;
   
@@ -1552,6 +1589,7 @@ async function configurarPusher() {
     });
 
     channel.bind('fechamento-atrasado', (data) => {
+      if (isEventoBalcaoGarcom(data)) return;
       console.log('📢 Evento: fechamento-atrasado', data);
       if (garcomPausado) {
         console.log("Ignorando som/toast de fechamento atrasado pois o garçom está PAUSADO.");
@@ -1562,6 +1600,7 @@ async function configurarPusher() {
     });
 
     channel.bind('aguardando-cliente-registro-atrasado', (data) => {
+      if (isEventoBalcaoGarcom(data)) return;
       console.log('📢 Evento: aguardando-cliente-registro-atrasado', data);
       if (garcomPausado) {
         console.log("Ignorando som/toast de aguardando cliente atrasado pois o garçom está PAUSADO.");
@@ -1573,10 +1612,10 @@ async function configurarPusher() {
 
     channel.bind('pedido-atrasado-garcom', (data) => {
       if (garcomPausado) return;
+      if (isEventoBalcaoGarcom(data)) return;
       console.log('📢 Evento: pedido-atrasado-garcom', data);
       const mesaId = data ? (data.mesa_id || data.mesa_numero) : null;
       const respGarcom = data ? data.garcom_id : null;
-      if (respGarcom && respGarcom === 'ADMIN') return;
       if (isMesaDeOutroGarcom(mesaId) || (respGarcom && String(respGarcom).trim().toLowerCase() !== String(garcomLogado?.usuario).trim().toLowerCase())) return;
 
       if (deveTocarSom('pedido-atrasado-garcom')) tocarCampainha();
@@ -1584,7 +1623,7 @@ async function configurarPusher() {
     });
 
     channel.bind('pedido-pronto', (data) => {
-      if (!data || !data.garcom_id && !(data.pedido && data.pedido.garcom_id) || data.garcom_id === 'DELIVERY' || (data.pedido && data.pedido.garcom_id === 'DELIVERY') || data.garcom_id === 'ADMIN' || (data.pedido && data.pedido.garcom_id === 'ADMIN')) {
+      if (!data || isEventoBalcaoGarcom(data) || (!data.garcom_id && !(data.pedido && data.pedido.garcom_id)) || data.garcom_id === 'DELIVERY' || (data.pedido && data.pedido.garcom_id === 'DELIVERY')) {
         clearTimeout(timeoutPusher);
         timeoutPusher = setTimeout(() => carregarMesas(), 50);
         return;
@@ -1618,7 +1657,7 @@ async function configurarPusher() {
         timeoutPusher = setTimeout(() => carregarMesas(), 50);
         return;
       }
-      if (!data || !data.garcom_id && !(data.pedido && data.pedido.garcom_id) || data.garcom_id === 'DELIVERY' || (data.pedido && data.pedido.garcom_id === 'DELIVERY') || data.garcom_id === 'ADMIN' || (data.pedido && data.pedido.garcom_id === 'ADMIN')) {
+      if (!data || isEventoBalcaoGarcom(data) || (!data.garcom_id && !(data.pedido && data.pedido.garcom_id)) || data.garcom_id === 'DELIVERY' || (data.pedido && data.pedido.garcom_id === 'DELIVERY')) {
         clearTimeout(timeoutPusher);
         timeoutPusher = setTimeout(() => carregarMesas(), 50);
         return;
@@ -1770,8 +1809,8 @@ async function configurarPusher() {
       const mesaId = data ? (data.mesa_id || data.mesa_numero) : null;
       const respGarcom = data ? (data.garcom_id || (data.pedido && data.pedido.garcom_id)) : null;
 
-      // Se a mesa/pedido pertence ao ADMIN, DELIVERY ou a outro garçom, não exibe toast e ignora
-      const eMesaDoAdmin = (!data || respGarcom === 'ADMIN' || respGarcom === 'DELIVERY' || data.garcom_id === 'ADMIN' || data.garcom_id === 'DELIVERY' || (data.pedido && (data.pedido.garcom_id === 'ADMIN' || data.pedido.garcom_id === 'DELIVERY')));
+      // Se a mesa/pedido pertence ao Balcão, ADMIN, DELIVERY ou a outro garçom, não exibe toast e ignora
+      const eMesaDoAdmin = (!data || isEventoBalcaoGarcom(data) || respGarcom === 'ADMIN' || respGarcom === 'DELIVERY' || data.garcom_id === 'ADMIN' || data.garcom_id === 'DELIVERY' || (data.pedido && (data.pedido.garcom_id === 'ADMIN' || data.pedido.garcom_id === 'DELIVERY')));
       let eMesaDeOutroGarcom = isMesaDeOutroGarcom(mesaId) || (respGarcom && !eMesaDoAdmin && String(respGarcom).trim().toLowerCase() !== String(garcomLogado?.usuario).trim().toLowerCase());
 
       // Se a mesa acabou de ser transferida para ESTE garçom, não ignora
@@ -1844,7 +1883,7 @@ async function configurarPusher() {
     });
 
     channel.bind('pedido-cancelado', (data) => {
-      if (!data || !data.garcom_id && !(data.pedido && data.pedido.garcom_id) || data.garcom_id === 'DELIVERY' || (data.pedido && data.pedido.garcom_id === 'DELIVERY') || data.garcom_id === 'ADMIN' || (data.pedido && data.pedido.garcom_id === 'ADMIN')) {
+      if (!data || isEventoBalcaoGarcom(data) || (!data.garcom_id && !(data.pedido && data.pedido.garcom_id)) || data.garcom_id === 'DELIVERY' || (data.pedido && data.pedido.garcom_id === 'DELIVERY')) {
         clearTimeout(timeoutPusher);
         timeoutPusher = setTimeout(() => carregarMesas(), 50);
         return;
@@ -1919,6 +1958,7 @@ async function configurarPusher() {
     });
 
     channel.bind('chamado-garcom', (data) => {
+      if (isEventoBalcaoGarcom(data)) return;
       if (!data || !data.mesa_id || !data.mesa_numero || String(data.mesa_numero) === 'undefined' || String(data.mesa_numero).trim() === '') {
         console.warn('⚠️ [Garçom] Evento chamado-garcom ignorado por dados inválidos ou mesa undefined:', data);
         return;
@@ -1948,6 +1988,7 @@ async function configurarPusher() {
     });
 
     channel.bind('rascunho-recebido', (data) => {
+      if (isEventoBalcaoGarcom(data)) return;
       console.log('📢 Evento recebido: rascunho-recebido', data);
       
       const mesaId = data.mesa_id || (data.pedido && data.pedido.mesa_id) || data.mesa_numero;
@@ -1993,6 +2034,11 @@ async function configurarPusher() {
     });
 
     channel.bind('solicitacao-fechamento-cliente', (data) => {
+      if (isEventoBalcaoGarcom(data)) {
+        clearTimeout(timeoutPusher);
+        timeoutPusher = setTimeout(() => carregarMesas(), 50);
+        return;
+      }
       console.log('📢 Evento recebido: solicitacao-fechamento-cliente', data);
 
       const mesaId = data.mesa_id || (data.pedido && data.pedido.mesa_id) || data.mesa_numero;
@@ -2382,8 +2428,10 @@ async function carregarMesas(forcar = false) {
   try {
     const res = await fetch('/api/mesas?t=' + Date.now(), { cache: 'no-store' });
     if (!res.ok) return; 
-    mesas = await res.json();
-    if (Array.isArray(mesas)) {
+    const rawMesas = await res.json();
+    if (Array.isArray(rawMesas)) {
+      balcaoMesaIdsGarcom = new Set(rawMesas.filter(isMesaBalcaoGarcom).map(m => String(m.id)));
+      mesas = rawMesas.filter(m => !isMesaBalcaoGarcom(m));
       exibirMesas();
       if (mesaAtual) {
         const mesaAtualizada = mesas.find(m => m.id == mesaAtual.id);
@@ -2804,10 +2852,10 @@ function exibirMesas() {
   const grid = document.getElementById('mesas-grid');
   if (!grid) return;
 
-  // Filtra as mesas removendo comandas de consumo interno de funcionários (visíveis exclusivamente no Admin)
+  // Filtra removendo comandas internas de funcionários e itens de Balcão/Comanda de Balcão (exclusivos do Admin/Caixa)
   const mesasClientes = (mesas || []).filter(m => {
     const isFunc = !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '');
-    return !isFunc;
+    return !isFunc && !isMesaBalcaoGarcom(m);
   });
 
   const fechamentosAtivos = mesasClientes.filter(m => m.solicitou_fechamento || m.status === 'fechando');
@@ -2992,7 +3040,7 @@ function exibirMesas() {
     if (filtroMesaAtual === 'todas') {
       btnExtraVazio = `
         <button onclick="abrirModalCriarComandaGarcom()" style="margin-top: 18px; pointer-events: auto; background: #2980b9; color: white; border: none; padding: 10px 18px; border-radius: 20px; font-weight: bold; font-size: 0.88rem; cursor: pointer; display: flex; align-items: center; gap: 8px; box-shadow: 0 4px 10px rgba(41,128,185,0.25);">
-          <span>➕</span> Criar Comanda / Balcão
+          <span>➕</span> Criar Nova Comanda
         </button>
       `;
     } else if (filtroMesaAtual === 'ocupadas') {
@@ -3365,7 +3413,6 @@ async function abrirModalCriarComandaGarcom() {
         </label>
         <select id="swal-select-comanda-tipo" style="width: 100%; padding: 12px 14px; border-radius: 8px; border: 1.5px solid #cbd5e1; font-size: 1rem; font-weight: 600; outline: none; box-sizing: border-box; background: #f8fafc; color: #1e293b;">
           <option value="comanda">🍽️ Comanda de Mesa</option>
-          <option value="balcao">🏪 Comanda de Balcão</option>
         </select>
         <p style="font-size: 0.78rem; color: #64748b; margin: 10px 0 0 0;">
           💡 Disponível imediatamente no app do garçom e no painel admin.
@@ -3502,7 +3549,7 @@ async function abrirModalTransferirMesaGarcom() {
 
     const outrasMesas = (mesas || []).filter(m => {
       const isFunc = !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '');
-      if (isFunc) return false;
+      if (isFunc || isMesaBalcaoGarcom(m)) return false;
       if (String(m.id) === String(mesaOrigemSnapshot.id)) return false;
       if (mesaOrigemSnapshot.numero && String(m.numero).trim().toLowerCase() === String(mesaOrigemSnapshot.numero).trim().toLowerCase()) return false;
       return true;
@@ -3571,7 +3618,6 @@ async function abrirModalTransferirMesaGarcom() {
             </label>
             <select id="swal-select-transf-comanda-tipo" style="width: 100%; padding: 12px; border-radius: 8px; border: 1.5px solid #cbd5e1; font-size: 1rem; font-weight: bold; background: #f8fafc; color: #1e293b; box-sizing: border-box;">
               <option value="comanda">🍽️ Comanda de Mesa</option>
-              <option value="balcao">🏪 Comanda de Balcão</option>
             </select>
           </div>
         `,

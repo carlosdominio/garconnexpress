@@ -1439,8 +1439,28 @@ async function safePusherTrigger(channel, event, data) {
             targets.push({ app: 'motoboy', title: msgMotoboy.title || 'Delivery Express', msg: bodyMotoboy });
           }
         } else {
-          // Se for pedido do Balcão (garcom_id === 'ADMIN'), NÃO envia push para o garçom!
-          const isBalcao = data.garcom_id === 'ADMIN' || (data.pedido && data.pedido.garcom_id === 'ADMIN');
+          // Se for pedido do Balcão (Balcão direto ou Comanda de Balcão), NÃO envia push para o garçom!
+          const tipoPayloadPush = String(data.mesa_tipo || data.tipo || (data.pedido && (data.pedido.mesa_tipo || data.pedido.tipo)) || '').trim().toLowerCase();
+          const mesaNumStrPush = String(data.mesa_numero || (data.pedido && data.pedido.mesa_numero) || '').trim();
+          let isBalcao = (
+            data.garcom_id === 'ADMIN' ||
+            (data.pedido && data.pedido.garcom_id === 'ADMIN') ||
+            data.balcao_imediato == 1 || data.balcao_imediato === true ||
+            (data.pedido && (data.pedido.balcao_imediato == 1 || data.pedido.balcao_imediato === true)) ||
+            tipoPayloadPush === 'balcao' ||
+            /^((comanda\s*)?balc[aã]o)\b/i.test(mesaNumStrPush)
+          );
+          if (!isBalcao) {
+            const mesaIdPush = data.mesa_id || (data.pedido && data.pedido.mesa_id) || null;
+            if (mesaIdPush) {
+              try {
+                const mTipoRes = await query("SELECT tipo FROM mesas WHERE CAST(id AS TEXT) = CAST(? AS TEXT) LIMIT 1", [mesaIdPush]);
+                if (mTipoRes.rows && mTipoRes.rows[0] && String(mTipoRes.rows[0].tipo || '').toLowerCase() === 'balcao') {
+                  isBalcao = true;
+                }
+              } catch (eTipo) {}
+            }
+          }
           if (!isBalcao && msgGarcom.body) {
             targets.push({ app: 'garcom', title: msgGarcom.title, msg: msgGarcom.body });
           }
@@ -1883,7 +1903,7 @@ async function checkAndNotifyDelayedOrders() {
     } catch (eOff) {}
 
     // === NOVAS NOTIFICACOES: FECHAMENTO ATRASADO / AGUARDANDO CLIENTE ===
-    const delayedClosureRes = await query("SELECT p.id, p.garcom_id, (SELECT CAST(id AS TEXT) FROM garcons WHERE usuario = p.garcom_id OR CAST(id AS TEXT) = p.garcom_id LIMIT 1) as garcom_pk, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, p.solicitou_fechamento FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho') AND (p.status = 'aguardando_fechamento' OR p.solicitou_fechamento = TRUE OR p.solicitou_fechamento = 'true') AND p.fechamento_solicitado_em IS NOT NULL AND (p.notificado_atraso_fechamento = 0 OR p.notificado_atraso_fechamento IS NULL)");
+    const delayedClosureRes = await query("SELECT p.id, p.garcom_id, (SELECT CAST(id AS TEXT) FROM garcons WHERE usuario = p.garcom_id OR CAST(id AS TEXT) = p.garcom_id LIMIT 1) as garcom_pk, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, m.tipo as m_mesa_tipo, p.solicitou_fechamento FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho') AND (p.status = 'aguardando_fechamento' OR p.solicitou_fechamento = TRUE OR p.solicitou_fechamento = 'true') AND p.fechamento_solicitado_em IS NOT NULL AND (p.notificado_atraso_fechamento = 0 OR p.notificado_atraso_fechamento IS NULL)");
     const delayedClosures = delayedClosureRes.rows.filter(p => {
       // Força a string a ser tratada como UTC adicionando o Z, assim previne o driver pg de usar o fuso local da máquina na Vercel
       let dateStr = p.fechamento_str || '';
@@ -1894,6 +1914,13 @@ async function checkAndNotifyDelayedOrders() {
 
     for (const p of delayedClosures) {
       const isDeliveryOrder = p.garcom_id === 'DELIVERY';
+      const mesaTipoClosure = String(p.m_mesa_tipo || '').toLowerCase();
+      const isBalcaoClosure = !isDeliveryOrder && (
+        p.garcom_id === 'ADMIN' ||
+        mesaTipoClosure === 'balcao' ||
+        !p.mesa_numero ||
+        /^((comanda\s*)?balc[aã]o)\b/i.test(String(p.mesa_numero || '').trim())
+      );
       const mesaName = isDeliveryOrder ? 'DELIVERY' : (p.mesa_numero ? (String(p.mesa_numero).toUpperCase().includes('MESA') ? p.mesa_numero : 'Mesa ' + p.mesa_numero) : 'BALCAO');
       const updateRes = await query("UPDATE pedidos SET notificado_atraso_fechamento = 1 WHERE id = ? AND (notificado_atraso_fechamento = 0 OR notificado_atraso_fechamento IS NULL)", [p.id]);
       if (updateRes.changes === 0) continue;
@@ -1933,15 +1960,14 @@ async function checkAndNotifyDelayedOrders() {
       const pushTitle = pushObj.title;
       const pushMsg = pushObj.body;
       
-      // Toast pusher para o admin
-      if (typeof safePusherTrigger !== 'undefined') {
-          await safePusherTrigger('garconnexpress', 'fechamento-atrasado', { pedido_id: p.id, mesa_numero: mesaName, mensagem: pushMsg });
+      // Toast pusher e FCM/WebPush para Garçom (nunca envia Balcão ou Comanda de Balcão ao Garçom)
+      if (!isBalcaoClosure && typeof safePusherTrigger !== 'undefined') {
+          await safePusherTrigger('garconnexpress', 'fechamento-atrasado', { pedido_id: p.id, mesa_numero: mesaName, mesa_tipo: mesaTipoClosure || null, mensagem: pushMsg });
       }
 
-      // Notificacoes FCM/WebPush para Admin
       const sentEndpoints = new Set();
       const pushPromises = [];
-      for (const sub of subs) {
+      for (const sub of (isBalcaoClosure ? [] : subs)) {
         const subGarcomIdStr = String(sub.garcom_id || '').trim();
         const matchGarcom = (p.garcom_id && subGarcomIdStr.toLowerCase() === String(p.garcom_id).trim().toLowerCase()) ||
                             (p.garcom_pk && subGarcomIdStr === String(p.garcom_pk).trim());
@@ -2010,6 +2036,9 @@ async function checkAndNotifyDelayedOrders() {
       JOIN mesas m ON CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT)
       WHERE ca.status = 'ativo' 
         AND m.status = 'ocupada'
+        AND COALESCE(m.tipo, 'mesa') != 'balcao'
+        AND LOWER(CAST(m.numero AS TEXT)) NOT LIKE 'balc%'
+        AND LOWER(CAST(m.numero AS TEXT)) NOT LIKE 'comanda balc%'
         AND (ca.notificado_atraso_registro = 0 OR ca.notificado_atraso_registro IS NULL)
         AND NOT EXISTS (
           SELECT 1 FROM pedidos p 
@@ -2169,6 +2198,7 @@ async function checkAndNotifyDelayedOrders() {
           [p.id]
         );
         if (updateGeral.changes > 0) {
+          const isBalcaoPedidoAtraso = p.garcom_id === 'ADMIN' || mesaTipo === 'balcao' || /^((comanda\s*)?balc[aã]o)\b/i.test(String(p.mesa_numero || '').trim());
           if (isDelivery) {
             const pushObj = resolveAtrasoTemplate(
               'pedido-atrasado-motoboy',
@@ -2179,7 +2209,7 @@ async function checkAndNotifyDelayedOrders() {
               limiteGeral
             );
             targets.push({ app: 'motoboy', title: pushObj.title, msg: pushObj.body });
-          } else if (p.garcom_id !== 'ADMIN') {
+          } else if (!isBalcaoPedidoAtraso) {
             const pushObj = resolveAtrasoTemplate(
               'pedido-atrasado-garcom',
               '🔥 GARÇOM: PEDIDO ATRASADO!',
@@ -2272,6 +2302,7 @@ async function checkAndNotifyDelayedOrders() {
             pedido_id: p.id,
             mesa_numero: mesaName,
             mesa_id: p.mesa_id,
+            mesa_tipo: mesaTipo || null,
             garcom_id: p.garcom_id,
             titulo: pushTitle,
             mensagem: pushMsg,
@@ -7097,8 +7128,9 @@ app.post('/api/cliente/solicitar-conta', async (req, res) => {
     await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [mesaId]); 
 
     // 2. Busca número da mesa para a notificação
-    const mesaRes = await query("SELECT numero, is_comanda FROM mesas WHERE id = ?", [mesaId]);
+    const mesaRes = await query("SELECT numero, is_comanda, tipo FROM mesas WHERE id = ?", [mesaId]);
     const isCom = mesaRes.rows[0]?.is_comanda;
+    const mesaTipoConta = mesaRes.rows[0]?.tipo || null;
     const mesaNum = formatarNomeMesaOuComanda(mesaRes.rows[0]?.numero, isCom);
 
     // 3. Notifica Garçom e Admin via Pusher (Som + Modal + Visual Pulsante)
@@ -7107,6 +7139,7 @@ app.post('/api/cliente/solicitar-conta', async (req, res) => {
       pedido_id: pedido.id,
       mesa_id: mesaId,
       mesa_numero: mesaNum,
+      mesa_tipo: mesaTipoConta,
       is_comanda: isCom,
       forma_pagamento: formaPagamento, // Envia para o painel
       mensagem: `🙋‍♂️ ${mesaNum} solicitou o fechamento da conta!${msgExtra}`
@@ -8776,8 +8809,10 @@ app.post('/api/cliente/enviar-rascunho', isAuthenticated, async (req, res) => {
       }
     }
     // BLOQUEIO DEFINITIVO: Verifica status real da mesa
+    let mesaTipoRascunho = null;
     if (mesa_id) {
-      const mesaObj = (await query("SELECT status FROM mesas WHERE id = ?", [mesa_id])).rows[0];
+      const mesaObj = (await query("SELECT status, tipo FROM mesas WHERE id = ?", [mesa_id])).rows[0];
+      mesaTipoRascunho = mesaObj?.tipo || null;
       if (mesaObj && (mesaObj.status === 'fechando' || mesaObj.status === 'aguardando_fechamento')) {
         return res.status(403).json({ 
           error: 'CONTA_SOLICITADA',
@@ -8843,6 +8878,7 @@ app.post('/api/cliente/enviar-rascunho', isAuthenticated, async (req, res) => {
     await safePusherTrigger('garconnexpress', 'rascunho-recebido', {
       mesa_id,
       mesa_numero,
+      mesa_tipo: mesaTipoRascunho,
       itens,
       pedido_id: pedidoRascunhoId,
       mensagem: msg

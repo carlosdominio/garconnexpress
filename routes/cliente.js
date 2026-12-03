@@ -47,8 +47,9 @@ module.exports = (ctx) => {
       await query("UPDATE pedidos SET status = 'aguardando_fechamento', solicitou_fechamento = TRUE, fechamento_solicitado_em = COALESCE(fechamento_solicitado_em, CURRENT_TIMESTAMP), forma_pagamento = ? WHERE id = ?", [formaPagamento || null, pedido.id]);
       await query("UPDATE mesas SET status = 'fechando' WHERE id = ?", [mesaId]); 
 
-      const mesaRes = await query("SELECT numero, is_comanda FROM mesas WHERE id = ?", [mesaId]);
+      const mesaRes = await query("SELECT numero, is_comanda, tipo FROM mesas WHERE id = ?", [mesaId]);
       const isCom = mesaRes.rows[0]?.is_comanda;
+      const mesaTipoConta = mesaRes.rows[0]?.tipo || null;
       const fmtFn = formatarNomeMesaOuComanda || ((n) => n || 'BALCÃO');
       const mesaNum = fmtFn(mesaRes.rows[0]?.numero, isCom);
 
@@ -62,6 +63,7 @@ module.exports = (ctx) => {
         forma_pagamento: formaPagamento,
         mesa_id: mesaId,
         mesa_numero: mesaNum,
+        mesa_tipo: mesaTipoConta,
         is_comanda: isCom,
         mensagem: `🙋‍♂️ ${mesaNum} solicitou o fechamento da conta!${msgExtra}`
       });
@@ -188,7 +190,7 @@ module.exports = (ctx) => {
       }
 
       // 1. Busca e validação estrita no banco de dados (impede disparos fantasmas)
-      const mesaRes = await query("SELECT id, numero, status FROM mesas WHERE id = ?", [mesa_id]);
+      const mesaRes = await query("SELECT id, numero, tipo, status FROM mesas WHERE id = ?", [mesa_id]);
       if (!mesaRes || !mesaRes.rows || mesaRes.rows.length === 0) {
         return res.status(404).json({ error: 'MESA_INEXISTENTE', mensagem: 'Mesa não encontrada no sistema.' });
       }
@@ -219,6 +221,7 @@ module.exports = (ctx) => {
       await safePusherTrigger('garconnexpress', 'chamado-garcom', {
         mesa_id: mesaObj.id,
         mesa_numero: mesa_numero,
+        mesa_tipo: mesaObj.tipo || null,
         mensagem: `🛎️ MESA ${mesa_numero} solicitou atendimento!`
       });
       
@@ -254,8 +257,10 @@ module.exports = (ctx) => {
         }
       }
 
+      let mesaTipoRascunho = null;
       if (mesa_id) {
-        const mesaObj = (await query("SELECT status FROM mesas WHERE id = ?", [mesa_id])).rows[0];
+        const mesaObj = (await query("SELECT status, tipo FROM mesas WHERE id = ?", [mesa_id])).rows[0];
+        mesaTipoRascunho = mesaObj?.tipo || null;
         if (mesaObj && (mesaObj.status === 'fechando' || mesaObj.status === 'aguardando_fechamento')) {
           return res.status(403).json({ 
             error: 'CONTA_SOLICITADA',
@@ -317,6 +322,7 @@ module.exports = (ctx) => {
       await safePusherTrigger('garconnexpress', 'rascunho-recebido', {
         mesa_id,
         mesa_numero,
+        mesa_tipo: mesaTipoRascunho,
         itens,
         pedido_id: pedidoRascunhoId,
         mensagem: msg
