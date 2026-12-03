@@ -1369,6 +1369,9 @@ async function safePusherTrigger(channel, event, data) {
             }
             msgGarcom = resolveTemplate('mesa-liberada', '🔓 MESA LIBERADA', `🔓 MESA LIBERADA: ${mesaFormatada}`);
           } else if (data.status === 'itens_atualizados') {
+            if (data.suprimir_push_garcom) {
+              return true; // Já notificado pelo evento novo-pedido correspondente (is_addition/is_removal/is_substitution)
+            }
             msgGarcom = resolveTemplate('itens-atualizados', '📝 PEDIDO ATUALIZADO', '{mesa}: {detalhes}');
           } else {
             return true; // Ignora outros status
@@ -1510,9 +1513,10 @@ async function safePusherTrigger(channel, event, data) {
             // EXCETO para avisos gerais como abertura/fechamento de caixa e comunicados, que devem alertar toda a equipe!
             const isAvisoGeral = (event === 'status-caixa-atualizado' || event === 'comunicado-geral');
             const subPausadoVal = (sub.pausado === 1 || sub.pausado === true || sub.pausado === '1');
-            const garcomOfflineVal = (sub.app_type === 'garcom' && (sub.garcom_is_online === false || sub.garcom_is_online === 0 || sub.garcom_ativo === false || sub.garcom_ativo === 0));
-            if (!isAvisoGeral && (subPausadoVal || garcomOfflineVal)) {
-              console.log(`⏸️ Pulando push para ${sub.app_type} (Token ID ${sub.id} / Usuário ${sub.garcom_id} está de FOLGA/PAUSADO)`);
+            const usuarioBloqueadoVal = (sub.garcom_ativo === false || sub.garcom_ativo === 0);
+            const garcomOfflineVal = (sub.app_type === 'garcom' && (sub.garcom_is_online === false || sub.garcom_is_online === 0));
+            if (!isAvisoGeral && (subPausadoVal || usuarioBloqueadoVal || garcomOfflineVal)) {
+              console.log(`⏸️ Pulando push para ${sub.app_type} (Token ID ${sub.id} / Usuário ${sub.garcom_id} pausado/offline/bloqueado)`);
               continue;
             }
 
@@ -1548,6 +1552,7 @@ async function safePusherTrigger(channel, event, data) {
                    auth: sub.auth || ''
                  }
                };
+               console.log(`📡 [Push Dispatch][WebPush] event=${event} pId=${pId || '-'} app=${targetApp} subId=${sub.id} garcom_id=${sub.garcom_id} endpoint=${String(sub.endpoint).slice(0, 32)}...`);
                pushPromises.push(
                  webpush.sendNotification(pushSubscription, payload).catch(e => { if (e.statusCode === 410 || e.statusCode === 404 || e.message.includes('unexpected response code') || e.message.includes('unsubscribed')) { console.log('Removendo endpoint inativo (WebPush)'); query('DELETE FROM push_subscriptions WHERE endpoint = ?', [sub.endpoint]).catch(err => console.error(err.message)); } })
                );
@@ -1574,6 +1579,12 @@ async function safePusherTrigger(channel, event, data) {
                   let fcmSoundFile = activeSound;
                   if (fcmSoundFile === 'original') fcmSoundFile = 'notificacao';
 
+                  const isRemovalTag = !!data.is_removal || (data.tipo_edicao === 'remocao');
+                  const isSubstTag = !!data.is_substitution || (data.tipo_edicao === 'substituicao');
+                  const eventTag = event === 'novo-pedido'
+                    ? (isRemovalTag ? 'item-removido' : (isSubstTag ? 'item-substituido' : (data.is_addition ? 'item-adicionado' : 'novo-pedido')))
+                    : event;
+
                   let androidNotification = { 
                     channelId: channelName, 
                     defaultSound: activeSound === 'original',
@@ -1581,7 +1592,8 @@ async function safePusherTrigger(channel, event, data) {
                     icon: 'ic_stat_notification',
                     color: '#e67e22',
                     defaultVibrateTimings: true,
-                    defaultLightSettings: true
+                    defaultLightSettings: true,
+                    ...(pId ? { tag: `${targetApp}_${eventTag}_${pId}` } : {})
                   };
                   if (activeSound !== 'mudo') {
                     androidNotification.sound = fcmSoundFile;
@@ -1642,10 +1654,11 @@ async function safePusherTrigger(channel, event, data) {
                   }
 
                   if (firebaseAppToUse) {
+                    console.log(`📡 [Push Dispatch][FCM] event=${event} tag=${androidNotification.tag || '-'} pId=${pId || '-'} app=${targetApp} subId=${sub.id} garcom_id=${sub.garcom_id} token=${String(sub.endpoint).slice(0, 20)}...`);
                     pushPromises.push(
                       firebaseAppToUse.messaging().send(message)
                         .then((response) => {
-                          console.log(`✅ FCM Nativo (${targetApp}) enviado:`, response);
+                          console.log(`✅ FCM Nativo (${targetApp}) enviado [subId=${sub.id}]:`, response);
                         })
                         .catch(async (error) => {
                           console.error(`❌ Erro enviando FCM Nativo (${targetApp}):`, error);
@@ -1891,11 +1904,15 @@ async function checkAndNotifyDelayedOrders() {
       const sentEndpoints = new Set();
       const pushPromises = [];
       for (const sub of subs) {
-        if (sub.app_type !== 'garcom' || (sub.garcom_id !== p.garcom_id && sub.garcom_id !== String(p.garcom_pk))) continue;
+        const subGarcomIdStr = String(sub.garcom_id || '').trim();
+        const matchGarcom = (p.garcom_id && subGarcomIdStr.toLowerCase() === String(p.garcom_id).trim().toLowerCase()) ||
+                            (p.garcom_pk && subGarcomIdStr === String(p.garcom_pk).trim());
+        if (sub.app_type !== 'garcom' || !matchGarcom) continue;
         if (sub.pausado === 1 || sub.pausado === true || sub.pausado === '1') {
           console.log(`⏸️ Pulando FCM de fechamento atrasado para garçom ${sub.garcom_id} (PAUSADO)`);
           continue;
         }
+        if (sub.garcom_id && offlineGarcomIds.has(subGarcomIdStr)) continue;
         if (sentEndpoints.has(sub.endpoint)) continue;
         sentEndpoints.add(sub.endpoint);
         const isNativeSubAtraso = sub.is_native === 1 || sub.is_native === true || (!sub.endpoint.startsWith('https://') && !sub.endpoint.includes('fcm.googleapis.com'));
@@ -2007,7 +2024,12 @@ async function checkAndNotifyDelayedOrders() {
       const pushPromises = [];
       for (const sub of subs) {
         // Envia para o garçom atribuído à mesa
-        if (sub.app_type !== 'garcom' || (sub.garcom_id !== ca.garcom_id && sub.garcom_id !== String(ca.garcom_pk))) continue;
+        const subGarcomIdStr = String(sub.garcom_id || '').trim();
+        const matchGarcom = (ca.garcom_id && subGarcomIdStr.toLowerCase() === String(ca.garcom_id).trim().toLowerCase()) ||
+                            (ca.garcom_pk && subGarcomIdStr === String(ca.garcom_pk).trim());
+        if (sub.app_type !== 'garcom' || !matchGarcom) continue;
+        if (sub.pausado === 1 || sub.pausado === true || sub.pausado === '1') continue;
+        if (sub.garcom_id && offlineGarcomIds.has(subGarcomIdStr)) continue;
         if (sentEndpoints.has(sub.endpoint)) continue;
         sentEndpoints.add(sub.endpoint);
 
@@ -2202,7 +2224,8 @@ async function checkAndNotifyDelayedOrders() {
                 icon: 'ic_stat_notification',
                 color: '#e74c3c',
                 defaultVibrateTimings: true,
-                defaultLightSettings: true
+                defaultLightSettings: true,
+                tag: `${targetApp}_atraso_${p.id}`
               };
               if (activeSound !== 'mudo') {
                 androidNotification.sound = fcmSoundFile;
@@ -2232,6 +2255,7 @@ async function checkAndNotifyDelayedOrders() {
                 firebaseAppToUse = admin.app('churrasqueiro');
               }
               
+              console.log(`📡 [Push Dispatch][FCM-Atraso] pId=${p.id} app=${targetApp} subId=${sub.id} garcom_id=${sub.garcom_id} tag=${androidNotification.tag}`);
               await firebaseAppToUse.messaging().send(message).catch(e => console.error('Erro FCM Atraso:', e.message));
             }
           }
@@ -2443,11 +2467,37 @@ async function checkAndSendScheduledFCM() {
   }
 }
 
-// --- ROTA DEBUG TEMPORÁRIA: INSPECIONA TOKENS NO BANCO ---
+// --- ROTA DEBUG / ADMIN: INSPECIONA E REMOVE TOKENS NO BANCO ---
 app.get('/api/debug/push-subs', isAdmin, ensureDbInitialized, async (req, res) => {
   try {
-    const subs = (await query("SELECT id, garcom_id, app_type, is_native, LENGTH(endpoint) as endpoint_len, LEFT(endpoint, 30) as endpoint_preview, created_at FROM push_subscriptions ORDER BY created_at DESC")).rows;
-    res.json({ total: subs.length, subs });
+    const subs = (await query(
+      "SELECT id, garcom_id, app_type, is_native, COALESCE(pausado, 0) as pausado, LENGTH(endpoint) as endpoint_len, SUBSTR(endpoint, 1, 30) as endpoint_preview, created_at FROM push_subscriptions ORDER BY created_at DESC"
+    )).rows;
+    const resumoMap = {};
+    for (const s of subs) {
+      const appType = s.app_type || 'desconhecido';
+      const isNative = (s.is_native === 1 || s.is_native === true) ? 1 : 0;
+      const pausado = (s.pausado === 1 || s.pausado === true || s.pausado === '1') ? 1 : 0;
+      const key = `${appType}|${isNative}|${pausado}`;
+      if (!resumoMap[key]) {
+        resumoMap[key] = { app_type: appType, is_native: isNative, pausado, total: 0 };
+      }
+      resumoMap[key].total += 1;
+    }
+    res.json({ total: subs.length, resumo: Object.values(resumoMap), subs });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.delete('/api/debug/push-subs/:id', isAdmin, ensureDbInitialized, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'ID de inscrição inválido.' });
+    }
+    const delRes = await query("DELETE FROM push_subscriptions WHERE id = ?", [id]);
+    res.json({ success: true, id, deleted: delRes.changes || 0 });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -4059,17 +4109,24 @@ app.post('/api/logout', async (req, res) => {
         await query("UPDATE garcons SET is_online = ?, session_id = NULL WHERE id = ?", [isPostgres ? false : 0, decoded.id]).catch(async () => {
           await query("UPDATE garcons SET is_online = ? WHERE id = ?", [isPostgres ? false : 0, decoded.id]).catch(() => {});
         });
+        const cargo = (decoded.cargo || 'garcom').toLowerCase().trim();
+        const logoutEndpoint = req.body && req.body.endpoint ? String(req.body.endpoint).trim() : null;
+        if (logoutEndpoint) {
+          await query("UPDATE push_subscriptions SET pausado = 1 WHERE endpoint = ?", [logoutEndpoint]).catch(() => {});
+        }
+        if (cargo === 'garcom' || cargo === 'motoboy') {
+          await query("UPDATE push_subscriptions SET pausado = 1 WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = ?", [String(decoded.id), String(decoded.usuario || ''), cargo]).catch(() => {});
+        }
         console.log(`👋 Colaborador ${decoded.usuario} offline (deslogado, pausado=${estadoPausaReal}).`);
         await safePusherTrigger('garconnexpress', 'garcom-status-alterado', {
           garcom_id: decoded.id,
           usuario: decoded.usuario,
-          cargo: decoded.cargo || 'garcom',
+          cargo: cargo,
           pausado: estadoPausaReal,
           is_online: false,
           tipo_acao: 'logout'
         });
 
-        const cargo = (decoded.cargo || 'garcom').toLowerCase().trim();
         if (cargo === 'motoboy' || cargo === 'cozinha' || cargo === 'churrasqueiro') {
           await safePusherTrigger('garconnexpress', 'setor-fila-alterada', {
             app_type: cargo,
@@ -5997,7 +6054,7 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
         const itensRestServ = await buscarItensPedidoParaNotificacao(item.pedido_id);
         await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensRestServ });
       }
-      else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, temCozinha, temChurrasco, { itens_removidos: itensCanceladosUnico });
+      else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, temCozinha, temChurrasco, { itens_removidos: itensCanceladosUnico, suprimir_push_garcom: true });
     }
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
@@ -6613,7 +6670,7 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
 
       const promisesPendente = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
       if (detalhesEdicao) {
-        promisesPendente.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco));
+        promisesPendente.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco, totalAlteracoesItens.length > 0 ? { suprimir_push_garcom: true } : null));
       }
       if (totalAlteracoesItens.length > 0) {
         promisesPendente.push(
@@ -6660,7 +6717,7 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
 
       const promises = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
       if (detalhesEdicao) {
-        promises.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false));
+        promises.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false, totalAlteracoesItens.length > 0 ? { suprimir_push_garcom: true } : null));
       }
       if (totalAlteracoesItens.length > 0) {
         promises.push(
@@ -6842,7 +6899,7 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
 
     // Notifica em paralelo
     await Promise.all([
-      notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco),
+      notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco, { suprimir_push_garcom: true }),
       safePusherTrigger('garconnexpress', 'menu-atualizado', {}),
       safePusherTrigger('garconnexpress', 'novo-pedido', { 
         para_cozinha: temItemCozinha,

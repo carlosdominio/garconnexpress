@@ -774,7 +774,7 @@ module.exports = (ctx) => {
           const itensRestServ = await buscarItensPedidoParaNotificacao(item.pedido_id);
           await notifyStatus(item.pedido_id, null, 'servido', null, null, null, null, { itens: itensRestServ });
         }
-        else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, temCozinha, temChurrasco, { itens_removidos: itensCanceladosUnico });
+        else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, temCozinha, temChurrasco, { itens_removidos: itensCanceladosUnico, suprimir_push_garcom: true });
       }
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
@@ -1362,7 +1362,7 @@ module.exports = (ctx) => {
 
         const promisesPend = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
         if (detalhesEdicao) {
-          promisesPend.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco));
+          promisesPend.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco, totalAlteracoesItens.length > 0 ? { suprimir_push_garcom: true } : null));
         }
         if (totalAlteracoesItens.length > 0) {
           promisesPend.push(
@@ -1409,7 +1409,7 @@ module.exports = (ctx) => {
 
         const promises = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
         if (detalhesEdicao) {
-          promises.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false));
+          promises.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false, totalAlteracoesItens.length > 0 ? { suprimir_push_garcom: true } : null));
         }
         if (totalAlteracoesItens.length > 0) {
           promises.push(
@@ -1579,7 +1579,7 @@ module.exports = (ctx) => {
       const garcomAdd = metaAdd.garcom_id || 'ADMIN';
 
       await Promise.all([
-        notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco),
+        notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco, { suprimir_push_garcom: true }),
         safePusherTrigger('garconnexpress', 'menu-atualizado', {}),
         safePusherTrigger('garconnexpress', 'novo-pedido', { 
           para_cozinha: temItemCozinha,

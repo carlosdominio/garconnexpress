@@ -39,10 +39,17 @@ module.exports = (ctx) => {
           await query("UPDATE garcons SET is_online = ?, session_id = NULL WHERE id = ?", [isPostgres ? false : 0, decoded.id]).catch(async () => {
             await query("UPDATE garcons SET is_online = ? WHERE id = ?", [isPostgres ? false : 0, decoded.id]).catch(() => {});
           });
+          const cargoFinal = (garcomInfo.cargo || decoded.cargo || 'garcom').toLowerCase().trim();
+          const logoutEndpoint = req.body && req.body.endpoint ? String(req.body.endpoint).trim() : null;
+          if (logoutEndpoint) {
+            await query("UPDATE push_subscriptions SET pausado = 1 WHERE endpoint = ?", [logoutEndpoint]).catch(() => {});
+          }
+          if (cargoFinal === 'garcom' || cargoFinal === 'motoboy') {
+            await query("UPDATE push_subscriptions SET pausado = 1 WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = ?", [String(decoded.id), String(garcomInfo.usuario || decoded.usuario || ''), cargoFinal]).catch(() => {});
+          }
           console.log(`👋 Colaborador ${garcomInfo.usuario || decoded.usuario} offline (logout, pausado=${estadoPausaReal}).`);
 
           if (typeof safePusherTrigger === 'function') {
-            const cargoFinal = (garcomInfo.cargo || decoded.cargo || 'garcom').toLowerCase().trim();
             await safePusherTrigger('garconnexpress', 'garcom-status-alterado', {
               garcom_id: decoded.id,
               usuario: garcomInfo.usuario || decoded.usuario,

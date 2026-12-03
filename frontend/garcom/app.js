@@ -275,139 +275,225 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-async function registerNativePush() {
-  try {
-    const { PushNotifications } = window.Capacitor.Plugins;
-    if (!PushNotifications) return;
+let _nativePushGarcomCanaisCriados = false;
+let _nativePushGarcomListenersRegistrados = false;
+let _nativePushGarcomRegistrado = false;
+let _nativePushGarcomInFlight = null;
+let _ultimoTokenFcmGarcomSynced = null;
+let _ultimoTokenFcmGarcomSyncAt = 0;
+let _ultimoPausadoFcmGarcomSynced = null;
+const _fcmAlertasRecentesGarcom = new Map();
 
-    // Cria o canal de notificação com o som personalizado no Android
-    if (window.Capacitor.getPlatform() === 'android') {
-      const somTipo = localStorage.getItem('garcom_som_global') || 'campainha_classica';
-      const somRec = somTipo === 'original' ? 'notificacao' : somTipo;
-      const canalId = 'garcom_canal_' + somTipo;
+function jaAlertouFcmGarcomRecentemente(chave, janelaMs = 8000) {
+  if (!chave) return false;
+  const ts = _fcmAlertasRecentesGarcom.get(String(chave));
+  return Boolean(ts && (Date.now() - ts) < janelaMs);
+}
 
-      try { await PushNotifications.deleteChannel({ id: 'pedidos' }); } catch(e) {}
-      try { await PushNotifications.deleteChannel({ id: 'pedidos_v4' }); } catch(e) {}
-
-      // Cria o canal padrão com alta importância para evitar fallback (Miscellaneous)
-      await PushNotifications.createChannel({
-        id: 'garcom_v1',
-        name: 'Alertas de Pedidos (Padrão)',
-        description: 'Canal padrão para notificações urgentes',
-        sound: 'notificacao',
-        importance: 5,
-        visibility: 1,
-        vibration: true
-      });
-
-      // Cria o canal com o som personalizado
-      await PushNotifications.createChannel({
-        id: canalId,
-        name: 'Alertas de Pedidos (' + somTipo + ')',
-        description: 'Notificações de novos pedidos e chamados',
-        sound: somRec,
-        importance: 5,
-        visibility: 1,
-        vibration: true
-      });
+function marcarFcmGarcomAlertado(chave) {
+  if (!chave) return;
+  const agora = Date.now();
+  _fcmAlertasRecentesGarcom.set(String(chave), agora);
+  if (_fcmAlertasRecentesGarcom.size > 100) {
+    for (const [k, t] of _fcmAlertasRecentesGarcom.entries()) {
+      if (agora - t > 60000) _fcmAlertasRecentesGarcom.delete(k);
     }
-
-    let permStatus = await PushNotifications.checkPermissions();
-    if (permStatus.receive !== 'granted') {
-      permStatus = await PushNotifications.requestPermissions();
-    }
-
-    if (permStatus.receive !== 'granted') {
-      console.warn('❌ Permissão de notificação negada no Android.');
-      return;
-    }
-
-    await PushNotifications.register();
-
-    PushNotifications.addListener('registration', async (token) => {
-      console.log('🔥 Token FCM recebido:', token.value);
-      window._ultimoTokenFcm = token.value;
-      const tokenGarcom = localStorage.getItem('garcom_token');
-      if (tokenGarcom) {
-        await fetch('/api/subscribe', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + tokenGarcom
-          },
-          body: JSON.stringify({
-            endpoint: token.value,
-            keys: { p256dh: '', auth: '' },
-            isNative: true,
-            pausado: !!garcomPausado
-          })
-        }).catch(e => console.error("Erro ao sincronizar token FCM:", e));
-      }
-    });
-
-    PushNotifications.addListener('pushNotificationReceived', async (notification) => {
-      console.log('📩 Notificação recebida:', notification);
-      
-      // Se o garçom estiver em MODO PAUSA, silencia e ignora qualquer notificação push recebida em primeiro plano
-      if (garcomPausado) {
-        console.log("⏸️ [Garçom FCM Foreground] Notificação ignorada: Garçom em MODO PAUSA.");
-        return;
-      }
-      
-      // Se for um evento em tempo real já gerenciado pelo Pusher no foreground, ignore completamente o FCM no foreground
-      const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'chamado-garcom', 'pedido-pronto', 'rascunho-recebido', 'solicitacao-fechamento-cliente', 'status-atualizado', 'status-caixa-atualizado', 'garcom-status-alterado'];
-      if (notification.data && eventosPusher.includes(notification.data.event)) {
-        console.log("Ignorando FCM foreground para evento '" + notification.data.event + "' (já tratado pelo Pusher).");
-        if (typeof carregarMesas === 'function') carregarMesas();
-        return;
-      }
-      
-      // Tenta tocar o som manualmente se estiver em primeiro plano
-      try {
-        if (Date.now() - ultimoSomTocado > 2000) {
-          ultimoSomTocado = Date.now();
-          const audio = new Audio('notificacao.mp3');
-          await audio.play();
-        }
-      } catch (e) { console.error("Erro ao tocar áudio foreground:", e); }
-
-      // Vibração Nativa (Haptics)
-      if (window.Capacitor && window.Capacitor.Plugins.Haptics) {
-        try {
-          await window.Capacitor.Plugins.Haptics.vibrate();
-        } catch (e) { console.error("Erro vibração:", e); }
-      }
-
-      if (typeof carregarMesas === 'function') carregarMesas();
-
-      
-
-      // Mostra Toast interno com as informações da notificação recebida no foreground
-      try {
-        if (notification && (notification.title || notification.body)) {
-          const title = notification.title || 'Alerta';
-          const body = notification.body || '';
-          const tipo = title.includes('ATRASO') || title.includes('atraso') ? 'warning' : 'info';
-          if (typeof mostrarToast === 'function') {
-            mostrarToast(body, tipo, title);
-          }
-        }
-      } catch (err) {
-        console.error("Erro ao exibir toast de notificação foreground:", err);
-      }
-    });
-
-    // --- NOVO: TRATAMENTO DE CLIQUE NA NOTIFICAÇÃO ---
-    PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
-      console.log('🖱️ Clique na notificação detectado:', notification);
-      // Ao clicar, garante que os dados estão atualizados
-      if (typeof carregarMesas === 'function') carregarMesas();
-      // Tenta focar na janela do app (nativo já faz isso, mas aqui reforçamos)
-    });
-
-  } catch (error) {
-    console.error('❌ Erro Push Nativo:', error);
   }
+}
+
+async function garantirCanaisSomNativoGarcom(forcarAtualizacao = false) {
+  try {
+    if (!window.Capacitor || !window.Capacitor.Plugins) return;
+    const { PushNotifications } = window.Capacitor.Plugins;
+    if (!PushNotifications || window.Capacitor.getPlatform() !== 'android') return;
+    if (_nativePushGarcomCanaisCriados && !forcarAtualizacao) return;
+
+    const somTipo = localStorage.getItem('garcom_som_global') || 'campainha_classica';
+    const somRec = somTipo === 'original' ? 'notificacao' : somTipo;
+    const canalId = 'garcom_canal_' + somTipo;
+
+    try { await PushNotifications.deleteChannel({ id: 'pedidos' }); } catch(e) {}
+    try { await PushNotifications.deleteChannel({ id: 'pedidos_v4' }); } catch(e) {}
+
+    // Cria o canal padrão com alta importância para evitar fallback (Miscellaneous)
+    await PushNotifications.createChannel({
+      id: 'garcom_v1',
+      name: 'Alertas de Pedidos (Padrão)',
+      description: 'Canal padrão para notificações urgentes',
+      sound: 'notificacao',
+      importance: 5,
+      visibility: 1,
+      vibration: true
+    });
+
+    // Cria o canal com o som personalizado
+    await PushNotifications.createChannel({
+      id: canalId,
+      name: 'Alertas de Pedidos (' + somTipo + ')',
+      description: 'Notificações de novos pedidos e chamados',
+      sound: somRec,
+      importance: 5,
+      visibility: 1,
+      vibration: true
+    });
+
+    _nativePushGarcomCanaisCriados = true;
+  } catch (e) {
+    console.warn('Erro ao criar canais de som nativo (Garçom):', e);
+  }
+}
+
+async function registerNativePush() {
+  if (_nativePushGarcomInFlight) return _nativePushGarcomInFlight;
+  _nativePushGarcomInFlight = (async () => {
+    try {
+      const { PushNotifications } = window.Capacitor.Plugins;
+      if (!PushNotifications) return;
+
+      // Cria o canal de notificação com o som personalizado no Android (apenas 1x ou via som-global-atualizado)
+      await garantirCanaisSomNativoGarcom(false);
+
+      let permStatus = await PushNotifications.checkPermissions();
+      if (permStatus.receive !== 'granted') {
+        permStatus = await PushNotifications.requestPermissions();
+      }
+
+      if (permStatus.receive !== 'granted') {
+        console.warn('❌ Permissão de notificação negada no Android.');
+        return;
+      }
+
+      if (!_nativePushGarcomListenersRegistrados) {
+        if (typeof PushNotifications.removeAllListeners === 'function') {
+          try { await PushNotifications.removeAllListeners(); } catch(e) {}
+        }
+
+        PushNotifications.addListener('registration', async (token) => {
+          console.log('🔥 Token FCM recebido:', token.value);
+          window._ultimoTokenFcm = token.value;
+          const tokenGarcom = localStorage.getItem('garcom_token');
+          if (!tokenGarcom) return;
+
+          const agora = Date.now();
+          if (
+            _ultimoTokenFcmGarcomSynced === token.value &&
+            _ultimoPausadoFcmGarcomSynced === !!garcomPausado &&
+            (agora - _ultimoTokenFcmGarcomSyncAt) < 10000
+          ) {
+            return;
+          }
+          _ultimoTokenFcmGarcomSynced = token.value;
+          _ultimoPausadoFcmGarcomSynced = !!garcomPausado;
+          _ultimoTokenFcmGarcomSyncAt = agora;
+
+          await fetch('/api/subscribe', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + tokenGarcom
+            },
+            body: JSON.stringify({
+              endpoint: token.value,
+              keys: { p256dh: '', auth: '' },
+              isNative: true,
+              pausado: !!garcomPausado
+            })
+          }).then(res => {
+            if (!res.ok) _ultimoTokenFcmGarcomSyncAt = 0;
+          }).catch(e => {
+            _ultimoTokenFcmGarcomSyncAt = 0;
+            console.error("Erro ao sincronizar token FCM:", e);
+          });
+        });
+
+        PushNotifications.addListener('pushNotificationReceived', async (notification) => {
+          console.log('📩 Notificação recebida:', notification);
+
+          // Se o garçom estiver em MODO PAUSA, silencia e ignora qualquer notificação push recebida em primeiro plano
+          if (garcomPausado) {
+            console.log("⏸️ [Garçom FCM Foreground] Notificação ignorada: Garçom em MODO PAUSA.");
+            return;
+          }
+
+          // Se for um evento em tempo real já gerenciado pelo Pusher no foreground, ignore completamente o FCM no foreground
+          const eventosPusher = [
+            'novo-pedido', 'pedido-cancelado', 'chamado-garcom', 'pedido-pronto',
+            'rascunho-recebido', 'solicitacao-fechamento-cliente', 'status-atualizado',
+            'status-caixa-atualizado', 'garcom-status-alterado', 'status-fila-alterado',
+            'pedido-atrasado-garcom', 'pedido-atrasado', 'fechamento-atrasado',
+            'aguardando-cliente-atrasado', 'aguardando-cliente-registro-atrasado',
+            'comunicado-geral', 'estoque-baixo', 'teste-toast'
+          ];
+          const eventoNotif = notification.data ? String(notification.data.event || '').trim() : '';
+          if (!document.hidden && eventoNotif && eventosPusher.includes(eventoNotif)) {
+            console.log("Ignorando FCM foreground para evento '" + eventoNotif + "' (já tratado pelo Pusher).");
+            if (typeof carregarMesas === 'function') carregarMesas();
+            return;
+          }
+
+          const pIdNotif = notification.data ? String(notification.data.pedido_id || notification.data.id || '') : '';
+          const dedupeFcmKey = (eventoNotif || pIdNotif) ? `${eventoNotif || 'fcm'}:${pIdNotif || (notification.title || '')}` : null;
+          if (dedupeFcmKey && jaAlertouFcmGarcomRecentemente(dedupeFcmKey)) {
+            return;
+          }
+          if (dedupeFcmKey) marcarFcmGarcomAlertado(dedupeFcmKey);
+
+          // Tenta tocar o som manualmente se estiver em primeiro plano
+          try {
+            if (!document.hidden && Date.now() - ultimoSomTocado > 2000) {
+              ultimoSomTocado = Date.now();
+              const audio = new Audio('notificacao.mp3');
+              await audio.play();
+            }
+          } catch (e) { console.error("Erro ao tocar áudio foreground:", e); }
+
+          // Vibração Nativa (Haptics)
+          if (!document.hidden && window.Capacitor && window.Capacitor.Plugins.Haptics) {
+            try {
+              await window.Capacitor.Plugins.Haptics.vibrate();
+            } catch (e) { console.error("Erro vibração:", e); }
+          }
+
+          if (typeof carregarMesas === 'function') carregarMesas();
+
+          // Mostra Toast interno com as informações da notificação recebida no foreground
+          try {
+            if (notification && (notification.title || notification.body)) {
+              const title = notification.title || 'Alerta';
+              const body = notification.body || '';
+              const tipo = title.includes('ATRASO') || title.includes('atraso') ? 'warning' : 'info';
+              if (typeof mostrarToast === 'function') {
+                mostrarToast(body, tipo, title);
+              }
+            }
+          } catch (err) {
+            console.error("Erro ao exibir toast de notificação foreground:", err);
+          }
+        });
+
+        // --- NOVO: TRATAMENTO DE CLIQUE NA NOTIFICAÇÃO ---
+        PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
+          console.log('🖱️ Clique na notificação detectado:', notification);
+          // Ao clicar, garante que os dados estão atualizados
+          if (typeof carregarMesas === 'function') carregarMesas();
+          // Tenta focar na janela do app (nativo já faz isso, mas aqui reforçamos)
+        });
+
+        _nativePushGarcomListenersRegistrados = true;
+      }
+
+      if (!_nativePushGarcomRegistrado) {
+        _nativePushGarcomRegistrado = true;
+        await PushNotifications.register();
+      }
+    } catch (error) {
+      _nativePushGarcomRegistrado = false;
+      console.error('❌ Erro Push Nativo:', error);
+    } finally {
+      _nativePushGarcomInFlight = null;
+    }
+  })();
+  return _nativePushGarcomInFlight;
 }
 
 function urlBase64ToUint8Array(base64String) {
@@ -1000,7 +1086,11 @@ async function logout() {
   try {
     await fetch('/api/logout', {
       method: 'POST',
-      headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+      },
+      body: JSON.stringify({ endpoint: window._ultimoTokenFcm || null })
     }).catch(() => {});
   } finally {
     localStorage.removeItem('garcom_logado');
@@ -1280,6 +1370,23 @@ function isMesaDeOutroGarcom(mesaIdOuNumero) {
   return false; // Pertence a mim ou está livre
 }
 
+const _garcomAlertasEdicaoRecentes = new Map();
+function marcarAlertaEdicaoGarcom(pedidoId) {
+  if (!pedidoId) return;
+  const agora = Date.now();
+  _garcomAlertasEdicaoRecentes.set(String(pedidoId), agora);
+  if (_garcomAlertasEdicaoRecentes.size > 100) {
+    for (const [k, t] of _garcomAlertasEdicaoRecentes.entries()) {
+      if (agora - t > 60000) _garcomAlertasEdicaoRecentes.delete(k);
+    }
+  }
+}
+function jaAlertouEdicaoGarcom(pedidoId, janelaMs = 6000) {
+  if (!pedidoId) return false;
+  const ts = _garcomAlertasEdicaoRecentes.get(String(pedidoId));
+  return Boolean(ts && (Date.now() - ts) < janelaMs);
+}
+
 const realtimeEventDeduplicationMap = new Map();
 function isDuplicateRealtimeEvent(event, data) {
   const dataKey = data ? (data.pedido_id || (data.pedido && data.pedido.id) || data.id || data.mesa_id || data.mesa_numero || JSON.stringify(data)) : '';
@@ -1375,8 +1482,8 @@ async function configurarPusher() {
     channel.bind('som-global-atualizado', (data) => {
       console.log('🔔 Som global atualizado:', data);
       localStorage.setItem('garcom_som_global', data.somGarcom || 'campainha_classica');
-      if (isNativeApp && typeof registerNativePush === 'function') {
-        registerNativePush();
+      if (isNativeApp && typeof garantirCanaisSomNativoGarcom === 'function') {
+        garantirCanaisSomNativoGarcom(true);
       }
     });
 
@@ -1558,6 +1665,11 @@ async function configurarPusher() {
       // Garçom toca som suave para novos pedidos / adições / remoções
       if (deveTocarSom(evKey) || (isRemoval && deveTocarSom('item-adicionado')) || deveTocarSom('novo-pedido')) tocarCampainha(true);
 
+      const pIdEv = (data.pedido && data.pedido.id) || data.pedido_id || '';
+      if (pIdEv && (isRemoval || isSubstitution || isRealAddition)) {
+        marcarAlertaEdicaoGarcom(pIdEv);
+      }
+
       // Extrai número da mesa/balcão se disponível
       let mesaRaw = data.mesa_numero || (data.pedido ? data.pedido.mesa_numero : null) || data.mesa_id || (data.pedido ? data.pedido.mesa_id : null) || 'X';
       let mesaStr = formatarNomeMesaGarcom(mesaRaw, false);
@@ -1700,7 +1812,8 @@ async function configurarPusher() {
             const isPropriaEdicaoGarcom = (ultimoPedidoEditadoPeloGarcom !== null) && (
               String(data.pedido_id) === String(ultimoPedidoEditadoPeloGarcom)
             );
-            if (!isPropriaEdicaoGarcom) {
+            const jaNotificadoViaNovoPedido = jaAlertouEdicaoGarcom(data.pedido_id);
+            if (!isPropriaEdicaoGarcom && !jaNotificadoViaNovoPedido) {
               if (deveTocarSom('item-adicionado')) tocarCampainha(true);
               if (data.detalhes_edicao && data.detalhes_edicao.includes('🔄')) {
                 mostrarToast(data.detalhes_edicao.replace('🔄', '🔄 ' + strMesa + ':'), 'success');
@@ -2178,7 +2291,7 @@ function mostrarToast(msg, tipo = 'success', titulo = '', duracao = 5000) {
   _ultimosToastsExibidos.set(msg, agora);
 
   if (typeof adicionarNotificacaoPainel === 'function') adicionarNotificacaoPainel(msg, titulo, tipo);
-  if (typeof exibirNotificacaoNativa === 'function') {
+  if (!isNativeApp && document.hidden && typeof exibirNotificacaoNativa === 'function') {
       exibirNotificacaoNativa(titulo || (tipo === 'success' ? 'SUCESSO' : tipo.toUpperCase()), msg, 'toast-' + Date.now());
   }
   let container = document.getElementById('toast-container');

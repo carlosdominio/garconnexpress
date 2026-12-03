@@ -59,6 +59,13 @@
       },
       "continue": true
     },
+    {
+      "src": "^/(?:app-(?:garcom|cozinha|motoboy|churrasqueiro)|garcom|cozinha|motoboy|churrasqueiro)(?:/.*\\.(?:html|js|css)|/?)$",
+      "headers": {
+        "Cache-Control": "no-cache, no-store, must-revalidate"
+      },
+      "continue": true
+    },
     { "handle": "filesystem" },
     { "src": "/(garcom-v1.1.0-portrait.apk|cozinha-v1.1.0-portrait.apk|motoboy-v2.0.0-portrait.apk|churrasqueiro-final.apk)", "dest": "/apks/latest/$1" },
     { "src": "^/$", "status": 302, "headers": { "Location": "/garcom" } },

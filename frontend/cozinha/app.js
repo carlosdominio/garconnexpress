@@ -1288,6 +1288,9 @@ async function registerNativePush() {
         const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'status-atualizado', 'estoque-baixo', 'pedido-atrasado', 'pedido-atrasado-cozinha', 'comunicado-geral', 'teste-toast'];
         if (ev && eventosPusher.includes(ev)) {
           console.log("🔕 Ignorando FCM foreground para evento '" + ev + "' (tratado em tempo real via Pusher).");
+          if (document.hidden && pedidoId) {
+            _fcmPedidosJaNotificados.add(String(pedidoId));
+          }
           if (ev === 'novo-pedido' || ev === 'pedido-cancelado' || ev === 'status-atualizado') {
             agendarCarregarPedidos(ev === 'novo-pedido');
           }

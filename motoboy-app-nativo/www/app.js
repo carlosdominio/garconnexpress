@@ -140,7 +140,9 @@ const NOTIFICATION_CHANNEL_ID = 'pedidos';
 const isNativeApp = (window.Capacitor && window.Capacitor.isNativePlatform()) || 
                     navigator.userAgent.includes('Capacitor') || 
                     navigator.userAgent.includes('GarconnExpress') || 
-                    window.location.protocol === 'file:';
+                    window.location.protocol === 'file:' || 
+                    window.location.protocol === 'capacitor:' || 
+                    (window.location.hostname === 'localhost' && (window.location.protocol === 'http:' || window.location.protocol === 'https:') && !window.location.port);
 
 if (isNativeApp && 'serviceWorker' in navigator) {
   navigator.serviceWorker.getRegistrations().then(registrations => {
@@ -593,7 +595,7 @@ const App = {
         }
     },
 
-    async checkCaixaStatus() {
+    async checkCaixaStatus(silencioso = false) {
         try {
             const res = await fetch(`${API_BASE_URL}/api/caixa/status?_t=${new Date().getTime()}`);
             const status = res.ok ? await res.json() : null;
@@ -615,7 +617,7 @@ const App = {
                     document.body.style.overflow = isOpenNow ? '' : 'hidden';
                 }
                 
-                if (wasOpen !== null && wasOpen !== isOpenNow) {
+                if (!silencioso && wasOpen !== null && wasOpen !== isOpenNow) {
                     App.notifications.playAlert(); // Toca o som configurado!
                     if (!isOpenNow) {
                         App.ui.showToast("O caixa foi fechado! Bom descanso.", "error", "🔒 CAIXA FECHADO");
@@ -828,6 +830,15 @@ const App = {
     notifications: {
         somTiposDisponiveis: ['original', 'campainha_classica', 'sino_moderno', 'alerta_digital', 'alerta_urgente', 'suave', 'sino_cristal', 'alerta_moderno'],
         audiosNotificacao: {},
+        _initPromise: null,
+        _canaisCriados: false,
+        _listenersRegistrados: false,
+        _appListenersRegistrados: false,
+        _pushRegistrado: false,
+        _ultimoTokenSynced: null,
+        _ultimoTokenSyncAt: 0,
+        _ultimoPausadoSynced: null,
+        _ultimoSomTocadoAt: 0,
         inicializarAudios() {
             for (const som of this.somTiposDisponiveis) {
                 const audio = new Audio(getSoundPath(som));
@@ -853,174 +864,238 @@ const App = {
 
         async init() {
             if (!window.Capacitor || !window.Capacitor.isNativePlatform()) return;
+            if (this._initPromise) return this._initPromise;
 
-            const { PushNotifications } = Capacitor.Plugins;
-
-            // Limpa ao abrir
-            await this.clearNotifications();
-
-            // Sincroniza status e limpa notificações ao mudar visibilidade do app (primeiro/segundo plano)
-            const handleAppStateResume = async () => {
-                exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
+            this._initPromise = (async () => {
                 try {
+                    const { PushNotifications } = Capacitor.Plugins;
+                    if (!PushNotifications) return;
+
+                    // Limpa ao abrir
                     await this.clearNotifications();
-                    await App.checkCaixaStatus();
-                    const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-                    if (App.state.caixaAberto && !isPausadoAtual) {
-                        await App.loadPedidos();
+
+                    if (!this._appListenersRegistrados) {
+                        this._appListenersRegistrados = true;
+                        // Sincroniza status e limpa notificações ao mudar visibilidade do app (primeiro/segundo plano)
+                        const handleAppStateResume = async () => {
+                            exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
+                            try {
+                                await this.clearNotifications();
+                                await App.checkCaixaStatus();
+                                const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                                if (App.state.caixaAberto && !isPausadoAtual) {
+                                    await App.loadPedidos();
+                                }
+                            } catch (err) {
+                                console.warn('⚠️ Falha ao sincronizar Motoboy ao retomar tela:', err);
+                            } finally {
+                                setTimeout(() => ocultarTelaCarregamentoSistema(), 300);
+                            }
+                        };
+
+                        document.addEventListener('visibilitychange', async () => {
+                            if (document.visibilityState === 'visible') {
+                                await handleAppStateResume();
+                            } else if (document.visibilityState === 'hidden') {
+                                exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
+                                await this.clearNotifications();
+                            }
+                        });
+
+                        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
+                            window.Capacitor.Plugins.App.addListener('appStateChange', async ({ isActive }) => {
+                                if (isActive) {
+                                    await handleAppStateResume();
+                                } else {
+                                    exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
+                                }
+                            });
+                        }
                     }
-                } catch (err) {
-                    console.warn('⚠️ Falha ao sincronizar Motoboy ao retomar tela:', err);
-                } finally {
-                    setTimeout(() => ocultarTelaCarregamentoSistema(), 300);
-                }
-            };
 
-            document.addEventListener('visibilitychange', async () => {
-                if (document.visibilityState === 'visible') {
-                    await handleAppStateResume();
-                } else if (document.visibilityState === 'hidden') {
-                    exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
-                    await this.clearNotifications();
-                }
-            });
-
-            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
-                window.Capacitor.Plugins.App.addListener('appStateChange', async ({ isActive }) => {
-                    if (isActive) {
-                        await handleAppStateResume();
-                    } else {
-                        exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
+                    let perm = await PushNotifications.checkPermissions();
+                    if (perm.receive !== 'granted') {
+                        perm = await PushNotifications.requestPermissions();
                     }
-                });
-            }
 
-            let perm = await PushNotifications.checkPermissions();
-            if (perm.receive !== 'granted') {
-                perm = await PushNotifications.requestPermissions();
-            }
+                    if (perm.receive !== 'granted') return;
 
-            if (perm.receive === 'granted') {
-                // Pré-registra o canal padrão de fallback
-                await PushNotifications.createChannel({
-                    id: 'pedidos',
-                    name: 'Pedidos Motoboy (Padrão)',
-                    description: 'Canal padrão para notificações urgentes',
-                    sound: 'notificacao',
-                    importance: 5,
-                    visibility: 1,
-                    vibration: true
-                }).catch(e => console.warn('Erro ao criar canal pedidos:', e));
-
-                // Pré-registra TODOS os canais de som disponíveis no Android (sem extensão .wav/.mp3)
-                const todosOsSons = ['sino_moderno', 'campainha_classica', 'alerta_digital', 'alerta_urgente', 'suave', 'sino_cristal', 'alerta_moderno', 'notificacao'];
-                for (const som of todosOsSons) {
-                    try {
+                    if (!this._canaisCriados) {
+                        // Pré-registra o canal padrão de fallback
                         await PushNotifications.createChannel({
-                            id: 'motoboy_canal_' + som,
-                            name: 'Motoboy - ' + som.replace(/_/g, ' '),
-                            description: 'Canal de notificação com som: ' + som,
-                            sound: som,
+                            id: 'pedidos',
+                            name: 'Pedidos Motoboy (Padrão)',
+                            description: 'Canal padrão para notificações urgentes',
+                            sound: 'notificacao',
                             importance: 5,
                             visibility: 1,
                             vibration: true
+                        }).catch(e => console.warn('Erro ao criar canal pedidos:', e));
+
+                        // Pré-registra TODOS os canais de som disponíveis no Android (sem extensão .wav/.mp3)
+                        const todosOsSons = ['sino_moderno', 'campainha_classica', 'alerta_digital', 'alerta_urgente', 'suave', 'sino_cristal', 'alerta_moderno', 'notificacao'];
+                        for (const som of todosOsSons) {
+                            try {
+                                await PushNotifications.createChannel({
+                                    id: 'motoboy_canal_' + som,
+                                    name: 'Motoboy - ' + som.replace(/_/g, ' '),
+                                    description: 'Canal de notificação com som: ' + som,
+                                    sound: som,
+                                    importance: 5,
+                                    visibility: 1,
+                                    vibration: true
+                                });
+                            } catch(e) { console.warn('Canal Motoboy já existe ou erro:', som, e); }
+                        }
+                        this._canaisCriados = true;
+                        console.log('✅ Todos os canais FCM do Motoboy registrados no Android.');
+                    }
+
+                    const resolverChaveEventoFcm = (data) => {
+                        const pId = String(data?.pedido_id || data?.id || '');
+                        if (!pId) return '';
+                        const event = String(data?.event || '');
+                        const status = String(data?.status || '');
+                        if (event === 'novo-pedido') return `novo-pedido_${pId}`;
+                        if (event === 'pedido-cancelado') return `cancelado_${pId}`;
+                        if (event === 'pedido-pronto') return `pedido-pronto_${pId}`;
+                        if (event === 'pedido-atrasado-motoboy' || event === 'pedido-atrasado') return `pedido-atrasado-motoboy_${pId}`;
+                        if (event === 'status-atualizado') {
+                            if (status === 'entregue' || status === 'concluido') return `pedido-entregue_${pId}`;
+                            if (status === 'saiu_entrega' || status === 'servido') return `saiu-entrega_${pId}`;
+                            if (status === 'pronto') return `pedido-pronto_${pId}`;
+                        }
+                        return `push_${pId}`;
+                    };
+
+                    if (!this._listenersRegistrados) {
+                        if (typeof PushNotifications.removeAllListeners === 'function') {
+                            try { await PushNotifications.removeAllListeners(); } catch(e) {}
+                        }
+
+                        PushNotifications.addListener('registration', (token) => {
+                            App.state.lastPushToken = token.value;
+                            this.syncToken(token.value);
                         });
-                    } catch(e) { console.warn('Canal Motoboy já existe ou erro:', som, e); }
-                }
-                console.log('✅ Todos os canais FCM do Motoboy registrados no Android.');
-                await PushNotifications.register();
-            }
 
-            PushNotifications.addListener('registration', (token) => {
-                App.state.lastPushToken = token.value;
-                this.syncToken(token.value);
-            });
+                        PushNotifications.addListener('pushNotificationReceived', (notification) => {
+                            const data = notification && notification.data ? notification.data : {};
+                            // Se for evento de mudança de fila / pausa pelo admin
+                            if (data && (data.event === 'status-fila-alterado' || data.event === 'garcom-status-alterado')) {
+                                console.log('📲 [FCM Foreground] Status de fila recebido (Motoboy):', data);
+                                const isPausado = data.pausado === 'true' || data.pausado === true || data.pausado === 1 || data.pausado === '1';
+                                App.notificarMudancaStatusAdmin(isPausado);
+                                return;
+                            }
 
-            PushNotifications.addListener('pushNotificationReceived', (notification) => {
-                // Se for evento de mudança de fila / pausa pelo admin
-                if (notification.data && (notification.data.event === 'status-fila-alterado' || notification.data.event === 'garcom-status-alterado')) {
-                    console.log('📲 [FCM Foreground] Status de fila recebido (Motoboy):', notification.data);
-                    const isPausado = notification.data.pausado === 'true' || notification.data.pausado === true || notification.data.pausado === 1 || notification.data.pausado === '1';
-                    App.notificarMudancaStatusAdmin(isPausado);
-                    return;
-                }
+                            // Se o motoboy estiver em pausa, ignora notificações FCM recebidas em primeiro plano
+                            const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                            if (isPausadoAtual) {
+                                console.log('⏸️ [Motoboy FCM Foreground] Notificação ignorada: Motoboy em PAUSA.');
+                                return;
+                            }
 
-                // Se o motoboy estiver em pausa, ignora notificações FCM recebidas em primeiro plano
-                const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-                if (isPausadoAtual) {
-                    console.log('⏸️ [Motoboy FCM Foreground] Notificação ignorada: Motoboy em PAUSA.');
-                    return;
-                }
+                            // Se for um evento de caixa, atualiza o status imediatamente
+                            if (data && data.event === 'status-caixa-atualizado') {
+                                console.log('📲 [FCM Background] Caixa atualizado (Motoboy):', data);
+                                App.checkCaixaStatus();
+                                return;
+                            }
 
-                // Se for um evento de caixa, atualiza o status imediatamente
-                if (notification.data && notification.data.event === 'status-caixa-atualizado') {
-                    console.log('📲 [FCM Background] Caixa atualizado (Motoboy):', notification.data);
-                    App.checkCaixaStatus();
-                    return;
-                }
+                            const pId = String(data?.pedido_id || data?.id || '');
+                            if (pId) {
+                                App.state.notifiedEvents.add(`fcm_${pId}`);
+                                console.log('🔕 [Motoboy] Pedido', pId, 'marcado via FCM foreground/bg');
+                            }
 
-                const pId = String(notification.data?.pedido_id || notification.data?.id || '');
-                if (pId) {
-                    App.state.notifiedEvents.add(`fcm_${pId}`);
-                    console.log('🔕 [Motoboy] Pedido', pId, 'marcado via FCM foreground/bg para evitar dupla notificação');
-                }
+                            App.loadPedidos();
 
-                App.loadPedidos();
-                const status = String(notification.data?.status || '');
-                const event = String(notification.data?.event || '');
-                
-                let eventKey = '';
-                if (pId) {
-                    if (event === 'novo-pedido') eventKey = `novo_${pId}`;
-                    else if (event === 'pedido-cancelado') eventKey = `cancelado_${pId}`;
-                    else if (event === 'status-atualizado' && status) eventKey = `${status}_${pId}`;
-                    else eventKey = `push_${pId}`;
-                } else {
-                    eventKey = `push_${notification.id}`;
-                }
-                
-                if (eventKey && !App.state.notifiedEvents.has(eventKey)) {
-                    App.state.notifiedEvents.add(eventKey);
-                    setTimeout(() => App.state.notifiedEvents.delete(eventKey), 15000);
-                }
-            });
+                            // Só bloqueia toast do showLocal se o app estava oculto (background) para não suprimir Pusher em foreground
+                            if (document.hidden) {
+                                const eventKey = resolverChaveEventoFcm(data) || `push_${notification.id}`;
+                                if (eventKey && !App.state.notifiedEvents.has(eventKey)) {
+                                    App.state.notifiedEvents.add(eventKey);
+                                    setTimeout(() => App.state.notifiedEvents.delete(eventKey), 15000);
+                                }
+                            }
+                        });
 
-            PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
-                console.log('Push action performed:', notification);
-                const data = notification.notification && notification.notification.data;
-                if (data && (data.event === 'status-fila-alterado' || data.event === 'garcom-status-alterado')) {
-                    const isPausado = data.pausado === 'true' || data.pausado === true || data.pausado === 1 || data.pausado === '1';
-                    App.notificarMudancaStatusAdmin(isPausado);
-                    return;
+                        PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
+                            console.log('Push action performed:', notification);
+                            const data = notification.notification && notification.notification.data;
+                            if (data && (data.event === 'status-fila-alterado' || data.event === 'garcom-status-alterado')) {
+                                const isPausado = data.pausado === 'true' || data.pausado === true || data.pausado === 1 || data.pausado === '1';
+                                App.notificarMudancaStatusAdmin(isPausado);
+                                return;
+                            }
+                            const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                            if (isPausadoAtual) return;
+                            const pId = String(data?.pedido_id || data?.id || '');
+                            if (pId) {
+                                App.state.notifiedEvents.add(`fcm_${pId}`);
+                                const eventKey = resolverChaveEventoFcm(data);
+                                if (eventKey) {
+                                    App.state.notifiedEvents.add(eventKey);
+                                    setTimeout(() => App.state.notifiedEvents.delete(eventKey), 15000);
+                                }
+                                console.log('🔕 [Motoboy] Pedido', pId, 'marcado via clique FCM para evitar dupla notificação');
+                            }
+                            // Se clicou em notificação de caixa, sincroniza
+                            if (data && data.event === 'status-caixa-atualizado') {
+                                App.checkCaixaStatus();
+                                return;
+                            }
+                            App.loadPedidos();
+                        });
+
+                        this._listenersRegistrados = true;
+                    }
+
+                    if (!this._pushRegistrado) {
+                        this._pushRegistrado = true;
+                        await PushNotifications.register();
+                    }
+                } catch (err) {
+                    this._pushRegistrado = false;
+                    console.error('Erro ao inicializar notificações Motoboy:', err);
+                } finally {
+                    this._initPromise = null;
                 }
-                const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-                if (isPausadoAtual) return;
-                const pId = String(data?.pedido_id || data?.id || '');
-                if (pId) {
-                    App.state.notifiedEvents.add(`fcm_${pId}`);
-                    console.log('🔕 [Motoboy] Pedido', pId, 'marcado via clique FCM para evitar dupla notificação');
-                }
-                // Se clicou em notificação de caixa, sincroniza
-                if (data && data.event === 'status-caixa-atualizado') {
-                    App.checkCaixaStatus();
-                    return;
-                }
-                App.loadPedidos();
-            });
+            })();
+
+            return this._initPromise;
         },
 
         async syncToken(token) {
             window._ultimoTokenFcm = token;
+            if (!token || !App.state.token) return;
+
+            const agora = Date.now();
+            const isPausadoAtual = !!(App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1'));
+            if (
+                this._ultimoTokenSynced === token &&
+                this._ultimoPausadoSynced === isPausadoAtual &&
+                (agora - this._ultimoTokenSyncAt) < 10000
+            ) {
+                return;
+            }
+            this._ultimoTokenSynced = token;
+            this._ultimoPausadoSynced = isPausadoAtual;
+            this._ultimoTokenSyncAt = agora;
+
             try {
                 const res = await fetch(`${API_BASE_URL}/api/subscribe-motoboy`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${App.state.token}` },
-                    body: JSON.stringify({ endpoint: token, pausado: App.state.pausado })
+                    body: JSON.stringify({ endpoint: token, isNative: true, pausado: App.state.pausado })
                 });
+                if (!res.ok) this._ultimoTokenSyncAt = 0;
                 if (res.status === 401 || res.status === 403) {
                     App.encerrarSessaoExpirada();
                 }
-            } catch (e) {}
+            } catch (e) {
+                this._ultimoTokenSyncAt = 0;
+            }
         },
 
         async showLocal(title, body, eventKey = '') {
@@ -1045,6 +1120,10 @@ const App = {
             if (!App.state.soundEnabled) return;
             const resolvedSom = somTipo || localStorage.getItem('motoboy_som_global') || 'campainha_classica';
             if (resolvedSom === 'mudo') return;
+
+            const agora = Date.now();
+            if (!forcePlay && (agora - (this._ultimoSomTocadoAt || 0) < 2000)) return;
+            this._ultimoSomTocadoAt = agora;
 
             const audioObj = this.audiosNotificacao[resolvedSom] || this.audiosNotificacao['campainha_classica'];
             if (audioObj) {
@@ -1168,9 +1247,8 @@ const App = {
                 this.channel.bind('teste-toast', (data) => {
                     console.log('📢 Evento recebido: teste-toast', data);
                     if (App.audio && typeof App.audio.playBell === 'function') App.audio.playBell(data.som_tipo);
-                    App.notifications.showLocal(data.titulo || 'TESTE DE ALERTA', data.mensagem || '', 'teste-toast');
                     const tipo = data.tipo === 'erro' ? 'error' : (data.tipo === 'sucesso' ? 'success' : 'info');
-                    App.ui.showToast(data.mensagem || '', tipo);
+                    App.ui.showToast(data.mensagem || '', tipo, data.titulo || 'TESTE DE ALERTA');
                 });
 
                 this.channel.bind('versao-app-atualizada', (data) => {
@@ -1237,7 +1315,7 @@ const App = {
                 });
 
                 this.channel.bind('status-caixa-atualizado', (data) => {
-                    App.checkCaixaStatus().then(() => {
+                    App.checkCaixaStatus(true).then(() => {
                         const isPausado = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
                         if (data && data.status === 'aberto' && !isPausado) {
                             App.loadPedidos();
@@ -1320,7 +1398,6 @@ const App = {
                         if (modal && modalMsg) {
                             modalMsg.innerHTML = `O Delivery <strong>#${pId}</strong> foi cancelado!<br><br><span style="font-size: 1rem; color: #7f8c8d;">Detalhe: ${data.mensagem || 'Cancelado pelo administrador.'}</span>`;
                             modal.classList.add('active');
-                            App.audio.playBell(); // Toca o som para alertar o motoboy
                         }
                     }
                 });
@@ -1689,9 +1766,29 @@ const App = {
             }
         },
 
+        _ultimosToastsExibidos: new Map(),
+        _normalizarTextoToast(str) {
+            if (!str) return '';
+            return String(str).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zA-Z0-9]/g, '').trim();
+        },
         showToast(msg, tipo = 'success', titulo = '', duracao = 5000) {
+            const msgNorm = this._normalizarTextoToast(msg);
+            const agora = Date.now();
+            for (const [k, v] of this._ultimosToastsExibidos.entries()) {
+                if (agora - v > 4000) {
+                    this._ultimosToastsExibidos.delete(k);
+                    continue;
+                }
+                const kNorm = this._normalizarTextoToast(k);
+                if (msgNorm === kNorm || (msgNorm.length >= 10 && kNorm.includes(msgNorm)) || (kNorm.length >= 10 && msgNorm.includes(kNorm))) {
+                    console.log('⚠️ [Motoboy] Ignorando toast duplicado:', msg);
+                    return;
+                }
+            }
+            this._ultimosToastsExibidos.set(msg, agora);
+
             if (typeof this.adicionarNotificacaoPainel === 'function') this.adicionarNotificacaoPainel(msg, titulo, tipo);
-            if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+            if (!isNativeApp && "Notification" in window && Notification.permission === "granted" && document.hidden) {
                 try {
                     new Notification(titulo || (tipo === 'success' ? 'SUCESSO' : tipo.toUpperCase()), { body: msg, tag: 'toast-' + Date.now(), renotify: false });
                 } catch(e) {}
