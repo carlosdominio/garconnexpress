@@ -1081,10 +1081,11 @@ function obterTituloNotificacaoAdmin(naoLidas = 0) {
   if (naoLidas > 0) {
     return `(${naoLidas}) Notificação Painel${versaoTxt}`;
   }
-  return NOME_APP_ADMIN;
+  return `${NOME_APP_ADMIN}${versaoTxt}`;
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  atualizarBadgeNotificacoes();
   // Injeta estilos da aba piscante de alerta de atrasos
   const style = document.createElement('style');
   style.innerHTML = `
@@ -15371,10 +15372,13 @@ function renderizarNotificacoes() {
 }
 
 function atualizarBadgeNotificacoes() {
+  const naoLidas = Array.isArray(notificacoesGerais) ? notificacoesGerais.filter(n => !n.lida).length : 0;
+  if (!intervalPiscaTitulo) {
+    document.title = obterTituloNotificacaoAdmin(naoLidas);
+  }
+
   const badge = document.getElementById('notificacoes-badge');
   if (!badge) return;
-
-  const naoLidas = notificacoesGerais.filter(n => !n.lida).length;
 
   const changeFavicon = (src) => {
     let link = document.getElementById('dynamic-favicon');
@@ -15390,7 +15394,6 @@ function atualizarBadgeNotificacoes() {
   if (naoLidas > 0) {
     badge.innerText = naoLidas > 99 ? '99+' : naoLidas;
     badge.classList.remove('hidden');
-    document.title = obterTituloNotificacaoAdmin(naoLidas);
     
     const numTxt = naoLidas > 9 ? '9+' : naoLidas;
     // Bolinha vermelha centralizada no ícone
@@ -15398,7 +15401,6 @@ function atualizarBadgeNotificacoes() {
     changeFavicon("data:image/svg+xml;base64," + btoa(unescape(encodeURIComponent(svgAlert))));
   } else {
     badge.classList.add('hidden');
-    document.title = NOME_APP_ADMIN;
     changeFavicon("favicon.svg");
   }
 }
