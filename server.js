@@ -4156,8 +4156,11 @@ app.get('/*.apk', (req, res) => {
 
 app.use(express.static(path.join(__dirname, 'frontend'), {
 
-  setHeaders: (res, path) => {
-    if (path.endsWith('.html') || path.endsWith('.js')) {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('sino_cristal.wav') || filePath.endsWith('alerta_moderno.wav')) {
+      res.setHeader('Content-Type', 'audio/mpeg');
+    }
+    if (filePath.endsWith('.html') || filePath.endsWith('.js')) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
@@ -4166,8 +4169,11 @@ app.use(express.static(path.join(__dirname, 'frontend'), {
 }));
 
 const noCacheHeaders = {
-  setHeaders: (res, path) => {
-    if (path.endsWith('.html') || path.endsWith('.js') || path.endsWith('.css')) {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('sino_cristal.wav') || filePath.endsWith('alerta_moderno.wav')) {
+      res.setHeader('Content-Type', 'audio/mpeg');
+    }
+    if (filePath.endsWith('.html') || filePath.endsWith('.js') || filePath.endsWith('.css')) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');

@@ -2074,6 +2074,7 @@ async function iniciarPainelAdmin() {
   inicializarConfiguracaoImpressao();
   inicializarConfiguracaoElgin();
   inicializarConfiguracaoSom(); 
+  carregarSonsApps();
   solicitarPermissaoNotificacao();
   carregarNotificacoes();
   
@@ -12707,6 +12708,19 @@ async function configurarPusher() {
     // EVENTO: STATUS DO DELIVERY
     channel.bind('cardapio-status-atualizado', (data) => { const check = document.getElementById('check-cardapio'); if (check) check.checked = data.cardapio_aberto; });
     channel.bind('config-mesas-compartilhadas-atualizada', (data) => { const check = document.getElementById('check-mesas-compartilhadas'); if (check) check.checked = !!data.mesas_compartilhadas; });
+    channel.bind('som-global-atualizado', (data) => {
+      if (!data) return;
+      if (data.somAdmin) {
+        localStorage.setItem('admin_som_global', data.somAdmin);
+        const selAdm = document.getElementById('config-som-admin');
+        if (selAdm) selAdm.value = data.somAdmin;
+      }
+      if (data.somWhatsapp) {
+        localStorage.setItem('admin_som_whatsapp_tipo', data.somWhatsapp);
+        const selZap = document.getElementById('config-som-whatsapp');
+        if (selZap) selZap.value = data.somWhatsapp;
+      }
+    });
     channel.bind('delivery-status-atualizado', (data) => {
       console.log('📢 Status do Delivery atualizado:', data);
       const check = document.getElementById('check-delivery');
@@ -12762,7 +12776,7 @@ async function configurarPusher() {
     // EVENTOS DE RASCUNHO (CARDÁPIO DIGITAL)
     channel.bind('rascunho-recebido', (data) => {
       console.log('📢 Admin: Rascunho recebido!', data);
-      tocarNotificacao('campainha_classica');
+      tocarNotificacao('campainha');
       mostrarRascunhoAdmin(data);
     });
 
@@ -12807,37 +12821,70 @@ async function configurarPusher() {
     } catch (e) {
     console.warn('❌ Erro na inicialização do Pusher:', e);
     }
-    }function tocarNotificacao(tipo = 'ambos') {
+    }
+function tocarBeepWebAudioAdmin() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return false;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.setValueAtTime(1174.66, ctx.currentTime + 0.11);
+    gain.gain.setValueAtTime(0.22, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.36);
+    osc.onended = () => { try { ctx.close(); } catch (_) {} };
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function reproduzirAudioComFallbackAdmin(somUrl) {
+  if (!somUrl) return;
+  audioNotificacao.src = somUrl;
+  audioNotificacao.muted = false;
+  audioNotificacao.volume = 1.0;
+  audioNotificacao.currentTime = 0;
+  audioNotificacao.play().then(() => {
+    audioDesbloqueado = true;
+  }).catch(e => {
+    if (e && e.name === 'NotAllowedError') {
+      console.warn('🔇 Áudio aguardando interação: clique em qualquer lugar da tela para ativar o som de pedidos.');
+      return;
+    }
+    const fallbackUrl = String(somUrl).includes('notificacao.mp3')
+      ? getSoundPath('campainha_classica')
+      : (window.cordova || window.Capacitor || window.location.protocol === 'file:' ? 'notificacao.mp3' : '/notificacao.mp3');
+    console.warn(`⚠️ Falha ao reproduzir "${somUrl}" (${e?.name || 'erro'}), tentando fallback "${fallbackUrl}"...`);
+    const fallbackAudio = new Audio(fallbackUrl);
+    fallbackAudio.muted = false;
+    fallbackAudio.volume = 1.0;
+    fallbackAudio.play().then(() => {
+      audioDesbloqueado = true;
+    }).catch(err => {
+      if (err && err.name !== 'NotAllowedError') {
+        if (!tocarBeepWebAudioAdmin()) {
+          console.warn('⚠️ Áudio fallback indisponível no navegador:', err?.message || err);
+        }
+      }
+    });
+  });
+}
+
+function tocarNotificacao(tipo = 'ambos') {
   const somMP3 = localStorage.getItem('admin_som_mp3_ativo') !== 'false';
   const somWin = localStorage.getItem('admin_som_windows') === 'true';
 
   if (somMP3 && (tipo === 'ambos' || tipo === 'campainha')) {
     const somTipo = localStorage.getItem('admin_som_global') || 'alerta_digital';
-    if (somTipo === 'mudo') return;
-
-    audioNotificacao.src = getSoundPath(somTipo);
-    audioNotificacao.muted = false;
-    audioNotificacao.volume = 1.0;
-    audioNotificacao.currentTime = 0;
-    audioNotificacao.play().then(() => {
-        audioDesbloqueado = true;
-    }).catch(e => {
-        if (e && e.name === 'NotAllowedError') {
-            console.warn('🔇 Áudio aguardando interação: clique em qualquer lugar da tela para ativar o som de pedidos.');
-            return;
-        }
-        console.warn('Erro ao tocar som MP3 (tentando nova instância):', e);
-        const fallbackAudio = new Audio(getSoundPath(somTipo));
-        fallbackAudio.muted = false;
-        fallbackAudio.volume = 1.0;
-        fallbackAudio.play().then(() => {
-            audioDesbloqueado = true;
-        }).catch(err => {
-            if (err && err.name !== 'NotAllowedError') {
-                console.error('Falha crítica de áudio:', err);
-            }
-        });
-    });
+    if (String(somTipo).trim().toLowerCase() === 'mudo') return;
+    reproduzirAudioComFallbackAdmin(getSoundPath(somTipo));
   }
 
   if (somWin && (tipo === 'ambos' || tipo === 'windows')) {
@@ -16590,28 +16637,40 @@ async function salvarSonsApps() {
   }
 }
 
+const ADMIN_SONS_VALIDOS = new Set([
+  'original', 'mudo', 'campainha_classica', 'sino_moderno',
+  'alerta_digital', 'alerta_urgente', 'suave', 'sino_cristal', 'alerta_moderno'
+]);
+const ADMIN_SONS_MP3_RENOMEADOS = new Set(['sino_cristal', 'alerta_moderno']);
+
+function normalizarSomTipoAdmin(somTipo) {
+  const raw = String(somTipo || '').trim();
+  if (!raw || raw === 'undefined' || raw === 'null') return 'alerta_digital';
+  if (raw === 'notificacao') return 'original';
+  return ADMIN_SONS_VALIDOS.has(raw) ? raw : 'campainha_classica';
+}
+
 function getSoundPath(somTipo) {
-  if (somTipo === 'original') {
-    const isCordova = window.cordova || window.Capacitor || window.location.protocol === 'file:';
-    if (isCordova) {
-      return 'notificacao.mp3';
-    }
-    return '/notificacao.mp3';
-  }
-  const file = somTipo ? `${somTipo}.wav` : 'campainha_classica.wav';
+  const somNorm = normalizarSomTipoAdmin(somTipo);
   const isCordova = window.cordova || window.Capacitor || window.location.protocol === 'file:';
-  if (isCordova) {
-    return `sons/${file}`;
+  if (somNorm === 'original') {
+    return isCordova ? 'notificacao.mp3' : '/notificacao.mp3';
   }
-  return `/sons/${file}`;
+  const ext = (!isCordova && ADMIN_SONS_MP3_RENOMEADOS.has(somNorm)) ? 'mp3' : 'wav';
+  const file = `${somNorm}.${ext}`;
+  return isCordova ? `sons/${file}` : `/sons/${file}`;
 }
 
 function tocarPreviewSomApp(selectId) {
   const select = document.getElementById(selectId);
   const val = select ? select.value : 'campainha_classica';
-  if (val === 'mudo') return;
+  if (String(val).trim().toLowerCase() === 'mudo') return;
   const audio = new Audio(getSoundPath(val));
-  audio.play().catch(e => console.warn('Erro ao reproduzir preview de som:', e));
+  audio.play().catch(e => {
+    if (e && e.name === 'NotAllowedError') return;
+    const fallback = new Audio('/notificacao.mp3');
+    fallback.play().catch(() => tocarBeepWebAudioAdmin());
+  });
 }
 
 // ─── SNAPSHOT: ATUALIZAR APPS ────────────────────────────────────────────────

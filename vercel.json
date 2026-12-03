@@ -60,6 +60,14 @@
       "continue": true
     },
     {
+      "src": "/.*(?:sino_cristal|alerta_moderno)\\.wav$",
+      "headers": {
+        "Content-Type": "audio/mpeg",
+        "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800"
+      },
+      "continue": true
+    },
+    {
       "src": "^/(?:app-(?:garcom|cozinha|motoboy|churrasqueiro)|admin|garcom|cozinha|motoboy|churrasqueiro)(?:/.*\\.(?:html|js|css)|/?)$",
       "headers": {
         "Cache-Control": "no-cache, no-store, must-revalidate"
