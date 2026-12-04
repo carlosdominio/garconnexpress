@@ -16829,7 +16829,7 @@ function atualizarEstadoBtnVersaoApp() {
 /** Busca as configurações de versões atuais do app no servidor */
 async function carregarVersaoApp() {
   try {
-    const res = await fetch('/api/config/versao-app');
+    const res = await fetch('/api/config/versao-app?_t=' + Date.now(), { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
       const inWeb = document.getElementById('config-web-version');
