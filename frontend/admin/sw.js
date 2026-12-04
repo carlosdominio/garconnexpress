@@ -1,4 +1,4 @@
-const CACHE_NAME = 'admin-cache-v41'; // PWA do Admin
+const CACHE_NAME = 'admin-cache-v40'; // PWA do Admin
 const urlsToCache = [
   'index.html',
   'style.css',
@@ -116,7 +116,7 @@ self.addEventListener('fetch', event => {
   // Estratégia Network-First para a página principal e scripts vitais (garante sempre a versão mais recente em produção)
   if (event.request.mode === 'navigate' || event.request.url.includes('index.html') || event.request.url.includes('app_v3.js')) {
     event.respondWith(
-      fetch(event.request.url, { cache: 'no-store', credentials: 'same-origin' })
+      fetch(event.request)
         .then(networkResponse => {
           if (networkResponse && networkResponse.status === 200) {
             const copy = networkResponse.clone();
