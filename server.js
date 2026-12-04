@@ -31,7 +31,9 @@ const {
   normalizarTimestampsItens,
   pickMinIsoTimestamp,
   pickMaxIsoTimestamp,
-  mapearCreatedAtParaReinsercao
+  mapearCreatedAtParaReinsercao,
+  isRegistroFuncionario,
+  getWherePedidosSetorSql
 } = require('./utils/setores');
 
 // Configuração de ambiente
@@ -1439,7 +1441,7 @@ async function safePusherTrigger(channel, event, data) {
             targets.push({ app: 'motoboy', title: msgMotoboy.title || 'Delivery Express', msg: bodyMotoboy });
           }
         } else {
-          // Se for pedido do Balcão (Balcão direto ou Comanda de Balcão), NÃO envia push para o garçom!
+          // Se for pedido do Balcão (Balcão direto ou Comanda de Balcão) ou Funcionário, NÃO envia push para o garçom!
           const tipoPayloadPush = String(data.mesa_tipo || data.tipo || (data.pedido && (data.pedido.mesa_tipo || data.pedido.tipo)) || '').trim().toLowerCase();
           const mesaNumStrPush = String(data.mesa_numero || (data.pedido && data.pedido.mesa_numero) || '').trim();
           let isBalcao = (
@@ -1450,18 +1452,33 @@ async function safePusherTrigger(channel, event, data) {
             tipoPayloadPush === 'balcao' ||
             /^((comanda\s*)?balc[aã]o)\b/i.test(mesaNumStrPush)
           );
-          if (!isBalcao) {
+          let isFuncionarioPush = isRegistroFuncionario(data) || (data.pedido && isRegistroFuncionario(data.pedido));
+          if (!isBalcao || !isFuncionarioPush) {
             const mesaIdPush = data.mesa_id || (data.pedido && data.pedido.mesa_id) || null;
             if (mesaIdPush) {
               try {
-                const mTipoRes = await query("SELECT tipo FROM mesas WHERE CAST(id AS TEXT) = CAST(? AS TEXT) LIMIT 1", [mesaIdPush]);
-                if (mTipoRes.rows && mTipoRes.rows[0] && String(mTipoRes.rows[0].tipo || '').toLowerCase() === 'balcao') {
-                  isBalcao = true;
+                const mTipoRes = await query("SELECT tipo, is_funcionario, numero FROM mesas WHERE CAST(id AS TEXT) = CAST(? AS TEXT) LIMIT 1", [mesaIdPush]);
+                if (mTipoRes.rows && mTipoRes.rows[0]) {
+                  if (String(mTipoRes.rows[0].tipo || '').toLowerCase() === 'balcao') {
+                    isBalcao = true;
+                  }
+                  if (isRegistroFuncionario(mTipoRes.rows[0])) {
+                    isFuncionarioPush = true;
+                  }
                 }
               } catch (eTipo) {}
             }
+            const pedIdPushCheck = data.pedido_id || data.id || (data.pedido && (data.pedido.id || data.pedido.pedido_id)) || null;
+            if (!isFuncionarioPush && pedIdPushCheck) {
+              try {
+                const pFuncRes = await query("SELECT is_funcionario, mesa_numero FROM pedidos WHERE CAST(id AS TEXT) = CAST(? AS TEXT) LIMIT 1", [pedIdPushCheck]);
+                if (pFuncRes.rows && pFuncRes.rows[0] && isRegistroFuncionario(pFuncRes.rows[0])) {
+                  isFuncionarioPush = true;
+                }
+              } catch (eFuncP) {}
+            }
           }
-          if (!isBalcao && msgGarcom.body) {
+          if (!isBalcao && !isFuncionarioPush && !data.suprimir_push_garcom && msgGarcom.body) {
             targets.push({ app: 'garcom', title: msgGarcom.title, msg: msgGarcom.body });
           }
         }
@@ -1837,6 +1854,8 @@ async function checkAndNotifyDelayedOrders() {
       FROM pedidos p
       LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
       WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho', 'servido', 'aguardando_fechamento')
+        AND LOWER(COALESCE(CAST(p.is_funcionario AS TEXT), '0')) NOT IN ('1', 'true', 't')
+        AND LOWER(COALESCE(m.tipo, '')) != 'funcionario'
         AND (
           COALESCE(p.notificado_atraso, 0) = 0
           OR COALESCE(p.notificado_atraso_cozinha, 0) = 0
@@ -1846,6 +1865,9 @@ async function checkAndNotifyDelayedOrders() {
 
     const now = new Date();
     const delayedOrders = activeOrdersRes.rows.filter(p => {
+      if (isRegistroFuncionario({ is_funcionario: p.is_funcionario, mesa_tipo: p.m_mesa_tipo, mesa_numero: p.mesa_numero })) {
+        return false;
+      }
       let dateStr = p.created_str || '';
       if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
       const createdAt = new Date(dateStr);
@@ -4880,6 +4902,10 @@ async function notifyDeliveryStatusToBot(number, status, pedidoId, tempo = null,
 }
 
 async function marcarSetorProntoEemitirNotificacao(id, { setor, filtroSql, emoji, nomeLocal }) {
+  const metaPronto = await obterMetaPedidoParaPusher(id);
+  const isFuncionario = Boolean(metaPronto && metaPronto.is_funcionario);
+  const novoStatusItemSetor = isFuncionario ? 'entregue' : 'pronto';
+
   const itensProntosRows = (await query(`
     SELECT pi.menu_id, pi.quantidade, pi.status, COALESCE(m.nome, 'Item') as nome
     FROM pedido_itens pi
@@ -4889,20 +4915,37 @@ async function marcarSetorProntoEemitirNotificacao(id, { setor, filtroSql, emoji
   `, [id])).rows || [];
 
   await query(`
-    UPDATE pedido_itens SET status = 'pronto' 
+    UPDATE pedido_itens SET status = ? 
     WHERE pedido_id = ? AND status = 'pendente' 
     AND menu_id IN (
       SELECT id FROM menu m WHERE ${filtroSql}
     )
-  `, [id]);
+  `, [novoStatusItemSetor, id]);
 
-  const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
-  const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
-  if (todosProntos) {
-    await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
+  if (isFuncionario) {
+    await consolidarItensPedido(id);
   }
 
-  const metaPronto = await obterMetaPedidoParaPusher(id);
+  const itens = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
+  let todosEntreguesFunc = false;
+  if (isFuncionario) {
+    todosEntreguesFunc = itens.every(i => {
+      const st = String(i.status || '').toLowerCase();
+      return st === 'entregue' || st === 'cancelado';
+    });
+    if (todosEntreguesFunc) {
+      await query(
+        "UPDATE pedidos SET status = 'servido' WHERE id = ? AND LOWER(COALESCE(status, '')) NOT IN ('entregue', 'cancelado', 'aguardando_fechamento')",
+        [id]
+      );
+    }
+  } else {
+    const todosProntos = itens.every(i => i.status === 'pronto' || i.status === 'entregue');
+    if (todosProntos) {
+      await query("UPDATE pedidos SET status = 'pronto' WHERE id = ?", [id]);
+    }
+  }
+
   const mesaExibicao = metaPronto.garcom_id === 'DELIVERY'
     ? `DELIVERY #${id}`
     : (metaPronto.mesa_numero || 'BALCÃO');
@@ -4921,14 +4964,25 @@ async function marcarSetorProntoEemitirNotificacao(id, { setor, filtroSql, emoji
     observacao: metaPronto.observacao,
     garcom_id: metaPronto.garcom_id,
     setor,
+    marcado_entregue_direto: isFuncionario,
     itens: itensProntosPayload,
     mensagem: `${emoji} Pedido ${mesaExibicao} está pronto ${nomeLocal}!`
   });
 
-  await notifyStatus(id, null, 'pronto', null, null, null, null, {
-    itens: itensProntosPayload,
-    observacao: metaPronto.observacao
-  });
+  await notifyStatus(
+    id,
+    null,
+    (isFuncionario && todosEntreguesFunc) ? 'servido' : 'pronto',
+    null,
+    null,
+    null,
+    null,
+    {
+      itens: itensProntosPayload,
+      observacao: metaPronto.observacao,
+      suprimir_push_garcom: isFuncionario
+    }
+  );
   await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
 }
 
@@ -5139,7 +5193,7 @@ app.put('/api/pedidos/:id/marcar-entregue', statusLimiter, isAuthenticated, asyn
     const prevStatusRes = await query("SELECT status FROM pedidos WHERE id = ?", [id]);
     const prevStatus = prevStatusRes.rows[0] ? prevStatusRes.rows[0].status : null;
 
-    if (parseInt(pendentesCount) === 0 && prevStatus === 'servido' && !apenasProntos) {
+    if (itensMarcadosEntrega.length === 0 && parseInt(pendentesCount) === 0 && prevStatus === 'servido' && !apenasProntos) {
       marcarEntregueLocks.delete(id);
       return res.status(409).json({ 
         error: 'JA_ENTREGUE', 
@@ -5756,9 +5810,8 @@ app.get('/api/pedidos/cozinha', ensureDbInitialized, isAuthenticated, async (req
   try {
     const filterCozinha = await getFilterCozinha();
     
-    // Lógica super restrita: SÃ“ mostra o que for recebido ou aguardando fechamento
-    // Isso exclui automaticamente cancelados, entregues, prontos, etc.
-    let whereClause = `LOWER(pi.status) = 'pendente' AND LOWER(p.status) IN ('recebido', 'aguardando_fechamento', 'pronto')`;
+    // Lógica super restrita: SÃ“ mostra o que for recebido, aguardando fechamento, pronto ou funcionário em consumo ('servido')
+    const whereClause = getWherePedidosSetorSql();
 
     console.log(`🔎 [Cozinha] Filtro SQL: ${filterCozinha}`);
 
@@ -5806,7 +5859,7 @@ app.get('/api/pedidos/churrasco', ensureDbInitialized, isAuthenticated, async (r
   }
   try {
     const filterChurrasco = await getFilterChurrasco();
-    let whereClause = `LOWER(pi.status) = 'pendente' AND LOWER(p.status) IN ('recebido', 'aguardando_fechamento', 'pronto')`;
+    const whereClause = getWherePedidosSetorSql();
 
     const result = await query(`
       SELECT 
@@ -6488,6 +6541,7 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     const vTrc = troco || 0;
     const isFuncValReq = Boolean(req.body && (req.body.is_funcionario === 1 || req.body.is_funcionario === true || req.body.is_funcionario === '1' || req.body.tipo === 'funcionario'));
     const funcNomeReq = (req.body && req.body.funcionario_nome) ? String(req.body.funcionario_nome).trim() : null;
+    const statusInicialPedido = isFuncValReq ? 'servido' : 'recebido';
 
     let txRes;
     try {
@@ -6504,17 +6558,17 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
         let pRes;
 
         if (isPostgres) {
-          pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq, funcNomeReq]);
+          pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id', [mesa_id || null, garcom_id, total, statusInicialPedido, new Date().toISOString(), deveCobrarTaxa, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq, funcNomeReq]);
           localPedidoId = pRes.rows && pRes.rows[0] ? pRes.rows[0].id : pRes.lastInsertRowid;
         } else {
           try {
-            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq ? 1 : 0, funcNomeReq]);
+            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, statusInicialPedido, new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq ? 1 : 0, funcNomeReq]);
           } catch (errColSq) {
             try { await tx("ALTER TABLE pedidos ADD COLUMN taxa_entrega REAL DEFAULT 0"); } catch(e){}
             try { await tx("ALTER TABLE pedidos ADD COLUMN distancia_km REAL DEFAULT 0"); } catch(e){}
             try { await tx("ALTER TABLE pedidos ADD COLUMN is_funcionario INTEGER DEFAULT 0"); } catch(e){}
             try { await tx("ALTER TABLE pedidos ADD COLUMN funcionario_nome TEXT"); } catch(e){}
-            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, 'recebido', new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq ? 1 : 0, funcNomeReq]);
+            pRes = await tx('INSERT INTO pedidos (mesa_id, garcom_id, total, status, created_at, cobrar_taxa, observacao, cliente_telefone, forma_pagamento, valor_recebido, troco, taxa_entrega, distancia_km, is_funcionario, funcionario_nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [mesa_id || null, garcom_id, total, statusInicialPedido, new Date().toISOString(), deveCobrarTaxa ? 1 : 0, observacao || '', cliente_telefone || null, fPag, vRec, vTrc, taxaEntrega, distKm, isFuncValReq ? 1 : 0, funcNomeReq]);
           }
           localPedidoId = pRes.lastInsertRowid;
         }
@@ -6640,9 +6694,11 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     const temItemChurrasco = await checkTemItemChurrasco(menuIds);
     console.log(`🚀 [novo-pedido #${pedidoId}] para_cozinha=${temItemCozinha} | para_churrasco=${temItemChurrasco} | menuIds=${JSON.stringify(menuIds)}`);
 
+    const statusPusherNovo = isFuncVal ? 'servido' : 'recebido';
+
     // Dispara notificações CRÍTICAS para a UI (Aguardar para garantir envio no Vercel)
     await Promise.all([
-      notifyStatus(pedidoId, mesa_id, 'recebido', mesaNumStr),
+      notifyStatus(pedidoId, mesa_id, statusPusherNovo, mesaNumStr),
       safePusherTrigger('garconnexpress', 'menu-atualizado', {}),
       safePusherTrigger('garconnexpress', `rascunho-processado-mesa-${mesa_id}`, {
         success: true,
@@ -6656,7 +6712,7 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
         is_comanda: isComVal,
         is_funcionario: isFuncVal ? 1 : 0,
         funcionario_nome: funcNomeVal,
-        pedido: { id: pedidoId, mesa_id, mesa_numero: mesaNumStr, mesa_tipo: mesaTipoVal, is_comanda: isComVal, is_funcionario: isFuncVal ? 1 : 0, funcionario_nome: funcNomeVal, observacao: observacao || '', status: 'recebido', garcom_id: garcom_id }
+        pedido: { id: pedidoId, mesa_id, mesa_numero: mesaNumStr, mesa_tipo: mesaTipoVal, is_comanda: isComVal, is_funcionario: isFuncVal ? 1 : 0, funcionario_nome: funcNomeVal, observacao: observacao || '', status: statusPusherNovo, garcom_id: garcom_id }
       })
     ]);
     // WhatsApp (não-bloqueante: remove await para responder instantaneamente ao cliente)
@@ -6779,12 +6835,14 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       }
     });
     const pedido = (await query("SELECT cobrar_taxa FROM pedidos WHERE id = ?", [id])).rows[0];
+    const metaEd = await obterMetaPedidoParaPusher(id);
+    const statusAtivoEd = (metaEd && metaEd.is_funcionario) ? 'servido' : 'recebido';
     const taxaMultiplicador = await getTaxaServicoMultiplicador();
     const total = (pedido && pedido.cobrar_taxa) ? Math.round(novoSub * taxaMultiplicador * 100) / 100 : novoSub;
     
     // Determina o status do pedido com base nos itens:
     const temPendente = itens.some(i => i.status === 'pendente' || i.status === 'pronto');
-    const novoStatusPedido = temPendente ? 'recebido' : 'servido';
+    const novoStatusPedido = temPendente ? statusAtivoEd : 'servido';
     
     // Busca o status atual para saber se deve resetar o cronômetro
     const statusAtualRes = await query("SELECT status FROM pedidos WHERE id = ?", [id]);
@@ -6816,7 +6874,6 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
         );
       }
 
-      const metaEd = await obterMetaPedidoParaPusher(id);
       if (metaEd.m_id) {
         await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [metaEd.m_id]);
       }
@@ -6863,7 +6920,7 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
               is_funcionario: metaEd.is_funcionario,
               funcionario_nome: metaEd.funcionario_nome,
               observacao: obsFinalEdicao,
-              status: 'recebido',
+              status: statusAtivoEd,
               garcom_id: metaEd.garcom_id
             }
           })
@@ -6872,8 +6929,6 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       await Promise.all(promisesPendente);
     } else {
       await query("UPDATE pedidos SET total = ?, status = ?, observacao = ? WHERE id = ?", [total, novoStatusPedido, obsFinalEdicao, id]);
-
-      const metaEd = await obterMetaPedidoParaPusher(id);
       const apenasRemocao = (removidos || []).length > 0 && (adicionados || []).length === 0 && (substituicoes || []).length === 0;
       const apenasAdicao = (adicionados || []).length > 0 && (removidos || []).length === 0 && (substituicoes || []).length === 0;
       const temSubstituicao = (substituicoes || []).length > 0 && (adicionados || []).length === 0 && (removidos || []).length === 0;
@@ -7004,25 +7059,27 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
     const tot = deveTaxa ? Math.round(sub * taxaMultiplicador * 100) / 100 : sub;
     const agora = new Date().toISOString();
 
+    const metaAdd = await obterMetaPedidoParaPusher(id);
+    const statusAtivoAdd = (metaAdd && metaAdd.is_funcionario) ? 'servido' : 'recebido';
+
     // Só reinicia created_at do pedido se não havia itens pendentes/prontos aguardando entrega antes
     if (!jaTinhaPendenteAntes) {
       await executarUpdateAberturaMesa(
         query,
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id],
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), agora, obsFinalAdd, id]
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = ?, created_at = ?, abertura_mesa = COALESCE(abertura_mesa, created_at), observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = ?, created_at = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), statusAtivoAdd, agora, obsFinalAdd, id],
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), statusAtivoAdd, agora, obsFinalAdd, id]
       );
     } else {
       await executarUpdateAberturaMesa(
         query,
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
-        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = 'recebido', observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id],
-        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), obsFinalAdd, id]
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+        "UPDATE pedidos SET total = ?, cobrar_taxa = ?, status = ?, observacao = ?, fechamento_liberado = FALSE, fechamento_solicitado_em = NULL, solicitou_fechamento = FALSE, notificado_atraso_fechamento = 0, notificado_atraso = 0, notificado_atraso_cozinha = 0, notificado_atraso_churrasco = 0 WHERE id = ?",
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), statusAtivoAdd, obsFinalAdd, id],
+        [tot, isPostgres ? deveTaxa : (deveTaxa?1:0), statusAtivoAdd, obsFinalAdd, id]
       );
     }
-    const metaAdd = await obterMetaPedidoParaPusher(id);
     if (metaAdd.mesa_id) {
       const mesaIdNum = metaAdd.mesa_id;
       await query("UPDATE mesas SET status = 'ocupada' WHERE id = ?", [mesaIdNum]);
@@ -7087,7 +7144,7 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
           is_funcionario: metaAdd.is_funcionario,
           funcionario_nome: metaAdd.funcionario_nome,
           observacao: obsFinalAdd,
-          status: 'recebido',
+          status: statusAtivoAdd,
           garcom_id: garcomAdd
         }
       })

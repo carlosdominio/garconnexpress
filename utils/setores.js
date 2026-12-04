@@ -225,6 +225,27 @@ function mapearCreatedAtParaReinsercao(itensNovos, itensAtuais, fallbackIso) {
   });
 }
 
+function isRegistroFuncionario(obj = {}) {
+  if (!obj || typeof obj !== 'object') return false;
+  const val = obj.is_funcionario;
+  if (val === 1 || val === true || val === '1' || val === 'true' || val === 't') return true;
+  const tipo = String(obj.mesa_tipo || obj.tipo || obj.m_tipo || '').trim().toLowerCase();
+  if (tipo === 'funcionario') return true;
+  const nome = String(obj.mesa_numero || obj.numero || '').trim();
+  return /^(funcion[aá]rio|func|staff|f-)\b/i.test(nome);
+}
+
+function getWherePedidosSetorSql() {
+  return `LOWER(pi.status) = 'pendente' AND (` +
+    `LOWER(p.status) IN ('recebido', 'aguardando_fechamento', 'pronto')` +
+    ` OR (LOWER(p.status) = 'servido' AND (` +
+    `LOWER(CAST(p.is_funcionario AS TEXT)) IN ('1', 'true', 't')` +
+    ` OR LOWER(COALESCE(mes.tipo, '')) = 'funcionario'` +
+    ` OR LOWER(COALESCE(p.mesa_numero, mes.numero, '')) LIKE 'func%'` +
+    `))` +
+    `)`;
+}
+
 module.exports = {
   BEBIDAS_OU_BAR_KEYWORDS,
   CHURRASCO_FALLBACK_KEYWORDS,
@@ -240,5 +261,7 @@ module.exports = {
   pickMinIsoTimestamp,
   pickMaxIsoTimestamp,
   resumirSetoresItens,
-  mapearCreatedAtParaReinsercao
+  mapearCreatedAtParaReinsercao,
+  isRegistroFuncionario,
+  getWherePedidosSetorSql
 };

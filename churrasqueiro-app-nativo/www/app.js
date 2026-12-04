@@ -313,6 +313,13 @@ function exibirNotificacaoNativa(tit, msg, tagId = 'geral') {
     }
 }
 
+function isItemFuncionarioSetor(item) {
+    if (!item) return false;
+    const mesaTipo = String(item.mesa_tipo || item.tipo || '').toLowerCase().trim();
+    const mesaRaw = String(item.mesa_numero || item.mesa || '').trim();
+    return Boolean(item.is_funcionario) || mesaTipo === 'funcionario' || /^(funcion[aá]rio|func|staff|f-)\b/i.test(mesaRaw);
+}
+
 function formatarLabelPedidoSetor(dados = {}, pedidoId = null, incluirIdNoBalcao = true) {
     const d = dados || {};
     const pId = String(pedidoId || d.pedido_id || d.id || '').trim();
@@ -734,12 +741,24 @@ function renderizarPedidos(itens) {
     if (!container) return;
     const t0 = performance.now();
 
+    const checkFuncRender = (obj) => {
+        if (typeof isItemFuncionarioSetor === 'function') return isItemFuncionarioSetor(obj);
+        if (!obj) return false;
+        const t = String(obj.mesa_tipo || obj.tipo || '').toLowerCase().trim();
+        const m = String(obj.mesa_numero || obj.mesa || '').trim();
+        return Boolean(obj.is_funcionario) || t === 'funcionario' || /^(funcion[aá]rio|func|staff|f-)\b/i.test(m);
+    };
+
     const itensValidos = itens.filter(item => {
         const pStatus = (item.pedido_status || '').toLowerCase();
         const iStatus = (item.item_status || '').toLowerCase();
 
         if (pStatus === 'cancelado' || iStatus === 'cancelado') return false;
-        if (pStatus && !['recebido', 'aguardando_fechamento', 'pronto'].includes(pStatus)) return false;
+        const isFuncItem = checkFuncRender(item);
+        const statusPermitidos = isFuncItem
+            ? ['recebido', 'aguardando_fechamento', 'pronto', 'servido']
+            : ['recebido', 'aguardando_fechamento', 'pronto'];
+        if (pStatus && !statusPermitidos.includes(pStatus)) return false;
 
         return true;
     });
@@ -771,6 +790,7 @@ function renderizarPedidos(itens) {
                 mesa: mesaNome,
                 garcom_nome: garcomDisplay,
                 is_delivery: isDelivery,
+                is_funcionario: checkFuncRender(item),
                 created_at: item.created_at,
                 pedido_observacao: item.pedido_observacao,
                 itens: []
@@ -805,13 +825,20 @@ function renderizarPedidos(itens) {
     // 2. Insere ou atualiza os cards ativos na ordem correta
     pedidosSorted.forEach(pedido => {
         let card = document.getElementById(`pedido-card-${pedido.id}`);
+        const headerStyle = pedido.is_funcionario
+            ? 'background: #8e44ad; color: #fff; border-bottom-color: #6c3483;'
+            : (pedido.is_delivery ? 'background: #e67e22;' : '');
+        const badgeFuncHtml = pedido.is_funcionario
+            ? `<span style="display:inline-block; background:rgba(255,255,255,0.22); color:#fff; font-size:0.7rem; font-weight:800; padding:2px 7px; border-radius:6px; margin-bottom:4px; letter-spacing:0.4px;">💼 CONSUMO FUNCIONÁRIO</span>`
+            : '';
         const cardInnerHTML = `
-            <div class="card-header" style="${pedido.is_delivery ? 'background: #e67e22;' : ''}">
+            <div class="card-header" style="${headerStyle}">
                 <div>
-                    <span class="mesa-num">${pedido.mesa}</span>
-                    <span class="garcom-nome" style="display: block; font-size: 0.8rem; opacity: 0.95; margin-top: 2px; font-weight: 600;">🤵 ${pedido.garcom_nome}</span>
+                    ${badgeFuncHtml}
+                    <span class="mesa-num" style="${pedido.is_funcionario ? 'color:#fff; display:block;' : ''}">${pedido.mesa}</span>
+                    <span class="garcom-nome" style="display: block; font-size: 0.8rem; opacity: 0.95; margin-top: 2px; font-weight: 600; ${pedido.is_funcionario ? 'color:#f3e8ff;' : ''}">🤵 ${pedido.garcom_nome}</span>
                 </div>
-                <span class="pedido-id">#${pedido.id} - <span class="pedido-tempo" data-created-at="${pedido.created_at}">${calcularTempo(pedido.created_at)}</span></span>
+                <span class="pedido-id" style="${pedido.is_funcionario ? 'color:#f3e8ff;' : ''}">#${pedido.id} - <span class="pedido-tempo" data-created-at="${pedido.created_at}">${calcularTempo(pedido.created_at)}</span></span>
             </div>
             <div class="card-body">
                 ${pedido.pedido_observacao ? `<div class="pedido-obs-global" style="margin-bottom:10px; padding:8px; background:#fff3e0; border-left:4px solid #ff9800; border-radius:4px; font-size:0.95rem; color:#d35400;"><strong>OBS:</strong> ${pedido.pedido_observacao}</div>` : ''}
@@ -821,7 +848,7 @@ function renderizarPedidos(itens) {
                             <div class="item-nome">${item.item_nome}</div>
                             ${item.observacao && item.observacao.trim() !== '' ? `<div class="item-obs" style="color:#e67e22; font-style:italic; font-size:0.9rem; margin-top:2px;">"${item.observacao}"</div>` : ''}
                         </div>
-                        <div class="item-qtd">${item.quantidade}</div>
+                        <div class="item-qtd" style="${pedido.is_funcionario ? 'background:#8e44ad;' : ''}">${item.quantidade}</div>
                     </div>
                 `).join('')}
             </div>
@@ -832,14 +859,17 @@ function renderizarPedidos(itens) {
 
         const itemsStateKey = JSON.stringify(pedido.itens.map(i => `${i.item_id}-${i.item_status}-${i.quantidade}-${i.observacao}`));
         const cardNodesCount = 8 + (pedido.itens.length * 4);
+        const funcFlag = pedido.is_funcionario ? '1' : '0';
 
         if (!card) {
             // Novo card (Criação de nós)
             card = document.createElement('div');
-            card.className = 'card-pedido';
+            card.className = pedido.is_funcionario ? 'card-pedido card-funcionario' : 'card-pedido';
+            if (pedido.is_funcionario && card.style) card.style.border = '2px solid #8e44ad';
             card.id = `pedido-card-${pedido.id}`;
             card.dataset.id = pedido.id;
             card.dataset.mesa = pedido.mesa;
+            card.dataset.funcionario = funcFlag;
             card.dataset.obs = pedido.pedido_observacao || '';
             card.dataset.itemsState = itemsStateKey;
             card.innerHTML = cardInnerHTML;
@@ -849,9 +879,12 @@ function renderizarPedidos(itens) {
         } else {
             // Card existente - verifica se houve mudança real
             const lastState = card.dataset.itemsState;
-            if (lastState !== itemsStateKey || card.dataset.mesa !== pedido.mesa || card.dataset.obs !== (pedido.pedido_observacao || '')) {
+            if (lastState !== itemsStateKey || card.dataset.mesa !== pedido.mesa || card.dataset.obs !== (pedido.pedido_observacao || '') || (card.dataset.funcionario || '0') !== funcFlag) {
+                card.className = pedido.is_funcionario ? 'card-pedido card-funcionario' : 'card-pedido';
+                if (card.style) card.style.border = pedido.is_funcionario ? '2px solid #8e44ad' : '';
                 card.dataset.itemsState = itemsStateKey;
                 card.dataset.mesa = pedido.mesa;
+                card.dataset.funcionario = funcFlag;
                 card.dataset.obs = pedido.pedido_observacao || '';
                 card.innerHTML = cardInnerHTML;
 
@@ -885,6 +918,15 @@ function atualizarCronometros() {
 
         if (createdAt) {
             span.innerText = calcularTempo(createdAt);
+
+            const isFuncionarioCard = Boolean(card && card.dataset.funcionario === '1');
+            if (isFuncionarioCard) {
+                span.style.color = '#d8b4fe';
+                span.style.fontWeight = 'bold';
+                if (card) card.classList.remove('card-atrasado');
+                if (pedidoId) pedidosAtrasadosNotificados.delete(String(pedidoId));
+                return;
+            }
 
             // Tempo oficial Churrasco: alerta amarelo aos 20 min, atraso crítico aos 25 min
             const diffMin = Math.floor((new Date() - new Date(createdAt)) / 60000);
@@ -932,8 +974,13 @@ function marcarComoPronto(pedidoId, btn) {
     const msg = document.getElementById('confirmacao-pronto-msg');
     
     if (modal && msg) {
-        const labelMesa = (mesa.includes('DELIVERY') || mesa.startsWith('Mesa')) ? mesa : `Mesa ${mesa}`;
-        msg.innerHTML = `Deseja marcar o pedido do <strong>${labelMesa}</strong> como pronto?`;
+        const mesaStr = String(mesa || '').trim();
+        const jaTemPrefixo = /^(delivery|mesa|comanda|balc[aã]o|funcion[aá]rio|func|staff)\b/i.test(mesaStr);
+        const labelMesa = jaTemPrefixo ? mesaStr : `Mesa ${mesaStr}`;
+        const isFuncCard = Boolean(card && card.dataset.funcionario === '1');
+        msg.innerHTML = isFuncCard
+            ? `Deseja concluir e marcar como entregue o pedido de <strong>${labelMesa}</strong>?`
+            : `Deseja marcar o pedido do <strong>${labelMesa}</strong> como pronto?`;
         modal.classList.add('active');
         
         document.getElementById('btn-confirmar-pronto').onclick = confirmarConclusaoPedido;
@@ -1177,6 +1224,10 @@ async function configurarPusher() {
         canal.bind('pedido-atrasado-churrasco', (data) => {
             if (churrasqueiroPausado) {
                 console.log('⏸️ [Churrasqueiro] Notificação de pedido atrasado ignorada: Churrasqueiro em PAUSA (fora da fila).');
+                return;
+            }
+            if (isItemFuncionarioSetor(data)) {
+                console.log('💼 [Churrasqueiro] Alerta de atraso ignorado para pedido de funcionário (prioridade para clientes).');
                 return;
             }
             console.log('📢 Evento: pedido-atrasado-churrasco', data);

@@ -1363,6 +1363,7 @@ async function carregarSomGlobalGarcom() {
 
 // Verifica se a mesa pertence a outro garçom ativo (para filtrar notificações com app aberto)
 let balcaoMesaIdsGarcom = new Set();
+let funcionarioMesaIdsGarcom = new Set();
 
 function isMesaBalcaoGarcom(entity) {
   if (!entity) return false;
@@ -1383,14 +1384,16 @@ function isEventoBalcaoGarcom(data) {
   if (data.garcom_id === 'ADMIN' || (ped && ped.garcom_id === 'ADMIN')) return true;
   if (data.balcao_imediato == 1 || data.balcao_imediato === true) return true;
   if (ped && (ped.balcao_imediato == 1 || ped.balcao_imediato === true)) return true;
+  if (data.is_funcionario == 1 || data.is_funcionario === true || data.is_funcionario === 'true') return true;
+  if (ped && (ped.is_funcionario == 1 || ped.is_funcionario === true || ped.is_funcionario === 'true')) return true;
   const tipoEv = String(data.mesa_tipo || data.tipo || (ped && (ped.mesa_tipo || ped.tipo)) || '').trim().toLowerCase();
-  if (tipoEv === 'balcao') return true;
+  if (tipoEv === 'balcao' || tipoEv === 'funcionario') return true;
   const numEv = String(data.mesa_numero || (ped && ped.mesa_numero) || '').trim();
-  if (/^((comanda\s*)?balc[aã]o)\b/i.test(numEv)) return true;
+  if (/^((comanda\s*)?balc[aã]o|funcion[aá]rio|func|staff|f-)\b/i.test(numEv)) return true;
   const mId = data.mesa_id !== undefined && data.mesa_id !== null
     ? data.mesa_id
     : (ped && ped.mesa_id !== undefined && ped.mesa_id !== null ? ped.mesa_id : null);
-  if (mId !== null && mId !== undefined && balcaoMesaIdsGarcom.has(String(mId))) return true;
+  if (mId !== null && mId !== undefined && (balcaoMesaIdsGarcom.has(String(mId)) || funcionarioMesaIdsGarcom.has(String(mId)))) return true;
   return false;
 }
 
@@ -2431,6 +2434,7 @@ async function carregarMesas(forcar = false) {
     const rawMesas = await res.json();
     if (Array.isArray(rawMesas)) {
       balcaoMesaIdsGarcom = new Set(rawMesas.filter(isMesaBalcaoGarcom).map(m => String(m.id)));
+      funcionarioMesaIdsGarcom = new Set(rawMesas.filter(m => !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '')).map(m => String(m.id)));
       mesas = rawMesas.filter(m => !isMesaBalcaoGarcom(m));
       exibirMesas();
       if (mesaAtual) {
