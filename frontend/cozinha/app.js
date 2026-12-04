@@ -860,6 +860,8 @@ function renderizarPedidos(itens) {
         const badgeFuncHtml = pedido.is_funcionario
             ? `<span style="display:inline-block; background:rgba(255,255,255,0.22); color:#fff; font-size:0.7rem; font-weight:800; padding:2px 7px; border-radius:6px; margin-bottom:4px; letter-spacing:0.4px;">💼 CONSUMO FUNCIONÁRIO</span>`
             : '';
+        const tempoInicialHtml = pedido.is_funcionario ? '⏸️ 00:00' : calcularTempo(pedido.created_at);
+        const tempoStyleInicial = pedido.is_funcionario ? 'color:#d8b4fe; font-weight:bold;' : '';
         const cardInnerHTML = `
             <div class="card-header" style="${headerStyle}">
                 <div>
@@ -867,7 +869,7 @@ function renderizarPedidos(itens) {
                     <span class="mesa-num" style="${pedido.is_funcionario ? 'color:#fff; display:block;' : ''}">${pedido.mesa}</span>
                     <span class="garcom-nome" style="display: block; font-size: 0.8rem; opacity: 0.95; margin-top: 2px; font-weight: 600; ${pedido.is_funcionario ? 'color:#f3e8ff;' : ''}">🤵 ${pedido.garcom_nome}</span>
                 </div>
-                <span class="pedido-id" style="${pedido.is_funcionario ? 'color:#f3e8ff;' : ''}">#${pedido.id} - <span class="pedido-tempo" data-created-at="${pedido.created_at}">${calcularTempo(pedido.created_at)}</span></span>
+                <span class="pedido-id" style="${pedido.is_funcionario ? 'color:#f3e8ff;' : ''}">#${pedido.id} - <span class="pedido-tempo" data-created-at="${pedido.created_at}" style="${tempoStyleInicial}">${tempoInicialHtml}</span></span>
             </div>
             <div class="card-body">
                 ${pedido.pedido_observacao ? `<div class="pedido-obs-global" style="margin-bottom:10px; padding:8px; background:#fff3e0; border-left:4px solid #ff9800; border-radius:4px; font-size:0.95rem; color:#d35400;"><strong>OBS:</strong> ${pedido.pedido_observacao}</div>` : ''}
@@ -945,17 +947,18 @@ function atualizarCronometros() {
         const pedidoId = card ? card.dataset.id : null;
         const mesa = card ? card.dataset.mesa : '';
 
+        const isFuncionarioCard = Boolean(card && card.dataset.funcionario === '1');
+        if (isFuncionarioCard) {
+            span.innerText = '⏸️ 00:00';
+            span.style.color = '#d8b4fe';
+            span.style.fontWeight = 'bold';
+            if (card) card.classList.remove('card-atrasado');
+            if (pedidoId) pedidosAtrasadosNotificados.delete(String(pedidoId));
+            return;
+        }
+
         if (createdAt) {
             span.innerText = calcularTempo(createdAt);
-
-            const isFuncionarioCard = Boolean(card && card.dataset.funcionario === '1');
-            if (isFuncionarioCard) {
-                span.style.color = '#d8b4fe';
-                span.style.fontWeight = 'bold';
-                if (card) card.classList.remove('card-atrasado');
-                if (pedidoId) pedidosAtrasadosNotificados.delete(String(pedidoId));
-                return;
-            }
 
             // Tempo oficial Cozinha: alerta amarelo aos 15 min, atraso crítico aos 20 min
             const diffMin = Math.floor((new Date() - new Date(createdAt)) / 60000);
