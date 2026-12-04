@@ -1078,9 +1078,6 @@ function obterVersaoWebAtual() {
 function obterTituloNotificacaoAdmin(naoLidas = 0) {
   const v = obterVersaoWebAtual();
   const versaoTxt = v ? ` - V.${v}` : '';
-  if (naoLidas > 0) {
-    return `(${naoLidas}) Notificação Painel${versaoTxt}`;
-  }
   return `${NOME_APP_ADMIN}${versaoTxt}`;
 }
 
@@ -11394,7 +11391,11 @@ async function carregarCardapio() {
   }
 }
 
-function iniciarPiscarTitulo() { if (intervalPiscaTitulo) return; let alt = false; intervalPiscaTitulo = setInterval(() => { document.title = alt ? '🔔 NOVO!' : '⚠️ VERIFIQUE'; alt = !alt; }, 1000); }
+function iniciarPiscarTitulo() {
+  if (intervalPiscaTitulo) return;
+  const naoLidas = (typeof notificacoesGerais !== 'undefined') ? notificacoesGerais.filter(n => !n.lida).length : 0;
+  document.title = obterTituloNotificacaoAdmin(naoLidas);
+}
 function pararPiscarTitulo() {
   clearInterval(intervalPiscaTitulo);
   intervalPiscaTitulo = null;
