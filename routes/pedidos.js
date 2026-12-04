@@ -2144,7 +2144,9 @@ module.exports = (ctx) => {
       {
         itens: itensProntosPayload,
         observacao: metaPronto.observacao,
-        suprimir_push_garcom: isFuncionario
+        suprimir_push_garcom: isFuncionario,
+        marcado_entregue_direto: isFuncionario,
+        origem_atualizacao: 'setor_concluido'
       }
     );
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});

@@ -12270,7 +12270,7 @@ async function configurarPusher() {
       const mesa = data.mesa_numero || 'X';
       const isDelivPronto = mergedPronto.garcom_id === 'DELIVERY' || String(mesa).toUpperCase().includes('DELIVERY');
       const isRetPronto = isDelivPronto && typeof isPedidoRetiradaLocal === 'function' && isPedidoRetiradaLocal(mergedPronto);
-      const isFuncPronto = !!data.is_funcionario || (data.tipo === 'funcionario') || (data.mesa_tipo === 'funcionario') || /^(func|staff|f-)/i.test(mesa) || (pedMemPronto && isPedidoFuncionario(pedMemPronto));
+      const isFuncPronto = !!data.is_funcionario || (data.tipo === 'funcionario') || (data.mesa_tipo === 'funcionario') || /^(funcion[aá]rio|func|staff|f-)/i.test(mesa) || (pedMemPronto && isPedidoFuncionario(pedMemPronto));
       let labelMesa = '';
       if (isFuncPronto) {
         const fn = extrairNomeLimpoFuncionario(data.funcionario_nome || (pedMemPronto ? extrairNomeLimpoFuncionario(pedMemPronto) : mesa));
@@ -12287,7 +12287,18 @@ async function configurarPusher() {
       adicionarNotificacao(infoPronto.sinoTitulo, infoPronto.sinoDesc, infoPronto.sinoIcone);
       exibirNotificacaoNativa(infoPronto.sinoTitulo, infoPronto.sinoDesc, `mesa-${data.mesa_id || data.pedido_id}`, infoPronto.sinoIcone);
       mostrarToast(infoPronto.toastMsg);
-      mostrarAlerta(infoPronto.sinoDesc, infoPronto.alertaTitulo, infoPronto.sinoIcone);
+      if (isFuncPronto || data.marcado_entregue_direto) {
+        if (data.pedido_id) {
+          window._ultimosProntosFuncAdmin = window._ultimosProntosFuncAdmin || new Map();
+          const agoraPronto = Date.now();
+          for (const [k, t] of window._ultimosProntosFuncAdmin.entries()) {
+            if (agoraPronto - t > 10000) window._ultimosProntosFuncAdmin.delete(k);
+          }
+          window._ultimosProntosFuncAdmin.set(String(data.pedido_id), agoraPronto);
+        }
+      } else {
+        mostrarAlerta(infoPronto.sinoDesc, infoPronto.alertaTitulo, infoPronto.sinoIcone);
+      }
 
       clearTimeout(timeoutPusher);
       timeoutPusher = setTimeout(() => {
@@ -12520,6 +12531,13 @@ async function configurarPusher() {
         const isProprioServido = (window.ultimoPedidoServidoPeloAdmin !== null && window.ultimoPedidoServidoPeloAdmin !== undefined) && (
           String(data.pedido_id) === String(window.ultimoPedidoServidoPeloAdmin)
         );
+        const isConclusaoSetorFunc = Boolean(
+          (isFunc || data.marcado_entregue_direto === true) && (
+            data.origem_atualizacao === 'setor_concluido' ||
+            data.marcado_entregue_direto === true ||
+            (data.pedido_id && window._ultimosProntosFuncAdmin && (Date.now() - (window._ultimosProntosFuncAdmin.get(String(data.pedido_id)) || 0) < 10000))
+          )
+        );
         const infoServido = montarDadosNotificacaoServido(data, nMesa, pedMemEvt);
         if (isProprioServido) {
           adicionarNotificacao(infoServido.titulo, infoServido.desc, infoServido.icone);
@@ -12528,9 +12546,11 @@ async function configurarPusher() {
           return; // Suprime toast redundante pois o admin já viu a confirmação da sua ação
         }
 
-        tocarNotificacao();
-        exibirNotificacaoNativa(infoServido.titulo, infoServido.desc, tagMesa, infoServido.icone);
-        mostrarToast(infoServido.toast);
+        if (!isConclusaoSetorFunc) {
+          tocarNotificacao();
+          exibirNotificacaoNativa(infoServido.titulo, infoServido.desc, tagMesa, infoServido.icone);
+          mostrarToast(infoServido.toast);
+        }
       }
       else if (data.status === 'entregue') {
         const isPropriaFinalizacao = (window.ultimoPedidoFinalizadoPeloAdmin !== null && window.ultimoPedidoFinalizadoPeloAdmin !== undefined) && (
