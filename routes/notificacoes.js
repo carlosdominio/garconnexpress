@@ -1,4 +1,9 @@
 const express = require('express');
+const {
+  resolverIdentificadoresSubscribe,
+  verificarDisponibilidadeCadastroSubscribe,
+  removerPushSubscriptionsUsuario
+} = require('../utils/pushEligibility');
 
 const FCM_DEFAULTS = [
   { evento: 'novo_pedido', tituloPadrao: '🍕 NOVO PEDIDO RECEBIDO!', corpoPadrao: 'Mesa {mesa} fez um novo pedido (#{pedido_id}).', label: 'Novo Pedido', destinatario: 'garcom', variaveis: ['mesa', 'cliente', 'itens', 'pedido_id'] },
@@ -64,21 +69,29 @@ module.exports = (ctx) => {
   // POST /api/subscribe
   router.post('/subscribe', isAuthenticated, async (req, res) => {
     const subscription = req.body;
-    const garcomId = String(req.user.id || req.user.usuario);
-    const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
+    const { garcomId, garcomUsuario } = resolverIdentificadoresSubscribe(req.user);
     const appType = req.body.app_type || 'garcom';
     try {
       if (!subscription || !subscription.endpoint) {
         return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
       }
+      const avail = await verificarDisponibilidadeCadastroSubscribe(query, req.user, subscription.pausado);
+      if (!avail.allowed) {
+        if (avail.reason === 'blocked') return res.status(403).json({ error: 'Acesso bloqueado.' });
+        return res.status(200).json({ success: false, ignored: true, reason: avail.reason });
+      }
       const p256dh = subscription.keys?.p256dh || '';
       const auth = subscription.keys?.auth || '';
       const isNative = (subscription.isNative || subscription.is_native || (!subscription.endpoint.startsWith('https://') && !subscription.endpoint.includes('fcm.googleapis.com'))) ? 1 : 0;
-      const pausado = (subscription.pausado === true || subscription.pausado === 1 || subscription.pausado === '1') ? 1 : 0;
+      const pausado = avail.pausado;
 
       const execSub = async (qFn) => {
-        await qFn("DELETE FROM push_subscriptions WHERE endpoint = ?", [subscription.endpoint]);
-        await qFn("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = ?", [garcomId, garcomUsuario || garcomId, appType]);
+        await removerPushSubscriptionsUsuario(qFn, {
+          endpoint: subscription.endpoint,
+          garcomId,
+          usuario: garcomUsuario,
+          appType
+        });
         await qFn("INSERT INTO push_subscriptions (garcom_id, endpoint, p256dh, auth, app_type, is_native, pausado) VALUES (?, ?, ?, ?, ?, ?, ?)",
           [garcomId, subscription.endpoint, p256dh, auth, appType, isNative, pausado]);
       };
@@ -99,15 +112,23 @@ module.exports = (ctx) => {
   // POST /api/subscribe-motoboy
   router.post('/subscribe-motoboy', isAuthenticated, async (req, res) => {
     const { endpoint, pausado: reqPausado } = req.body;
-    const garcomId = String(req.user.id || req.user.usuario);
-    const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
-    const pausado = (reqPausado === true || reqPausado === 1 || reqPausado === '1') ? 1 : 0;
+    const { garcomId, garcomUsuario } = resolverIdentificadoresSubscribe(req.user);
     try {
       if (!endpoint) return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
+      const avail = await verificarDisponibilidadeCadastroSubscribe(query, req.user, reqPausado);
+      if (!avail.allowed) {
+        if (avail.reason === 'blocked') return res.status(403).json({ error: 'Acesso bloqueado.' });
+        return res.status(200).json({ success: false, ignored: true, reason: avail.reason });
+      }
       const isNative = (!endpoint.startsWith('https://') && !endpoint.includes('fcm.googleapis.com')) ? 1 : 0;
+      const pausado = avail.pausado;
       const execSub = async (qFn) => {
-        await qFn("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
-        await qFn("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = 'motoboy'", [garcomId, garcomUsuario || garcomId]);
+        await removerPushSubscriptionsUsuario(qFn, {
+          endpoint,
+          garcomId,
+          usuario: garcomUsuario,
+          appType: 'motoboy'
+        });
         await qFn("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'motoboy', ?, ?)", [garcomId, endpoint, isNative, pausado]);
       };
       if (typeof ctx.runInTransaction === 'function') {
@@ -125,15 +146,23 @@ module.exports = (ctx) => {
   // POST /api/subscribe-cozinha
   router.post('/subscribe-cozinha', isAuthenticated, async (req, res) => {
     const { endpoint, pausado: reqPausado } = req.body;
-    const garcomId = String(req.user.id || req.user.usuario);
-    const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
-    const pausado = (reqPausado === true || reqPausado === 1 || reqPausado === '1') ? 1 : 0;
+    const { garcomId, garcomUsuario } = resolverIdentificadoresSubscribe(req.user);
     try {
       if (!endpoint) return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
+      const avail = await verificarDisponibilidadeCadastroSubscribe(query, req.user, reqPausado);
+      if (!avail.allowed) {
+        if (avail.reason === 'blocked') return res.status(403).json({ error: 'Acesso bloqueado.' });
+        return res.status(200).json({ success: false, ignored: true, reason: avail.reason });
+      }
       const isNative = (!endpoint.startsWith('https://') && !endpoint.includes('fcm.googleapis.com')) ? 1 : 0;
+      const pausado = avail.pausado;
       const execSub = async (qFn) => {
-        await qFn("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
-        await qFn("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = 'cozinha'", [garcomId, garcomUsuario || garcomId]);
+        await removerPushSubscriptionsUsuario(qFn, {
+          endpoint,
+          garcomId,
+          usuario: garcomUsuario,
+          appType: 'cozinha'
+        });
         await qFn("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'cozinha', ?, ?)", [garcomId, endpoint, isNative, pausado]);
       };
       if (typeof ctx.runInTransaction === 'function') {

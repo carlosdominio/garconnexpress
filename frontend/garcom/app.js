@@ -266,6 +266,39 @@ async function limparNotificacoesNativas() {
   }
 }
 
+async function desativarPushAoEncerrarSessao() {
+  try {
+    await limparNotificacoesNativas();
+    if (isNativeApp && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications) {
+      const { PushNotifications } = window.Capacitor.Plugins;
+      if (typeof PushNotifications.unregister === 'function') {
+        await PushNotifications.unregister().catch(() => {});
+      }
+    }
+    if (!isNativeApp && 'serviceWorker' in navigator && 'PushManager' in window) {
+      const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+      if (reg && reg.pushManager) {
+        const sub = await reg.pushManager.getSubscription().catch(() => null);
+        if (sub && typeof sub.unsubscribe === 'function') {
+          await sub.unsubscribe().catch(() => {});
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('Aviso ao desregistrar push no logout:', e);
+  }
+  try {
+    if (pusherInstancia && typeof pusherInstancia.disconnect === 'function') {
+      pusherInstancia.disconnect();
+    }
+  } catch (e) {}
+  pusherInstancia = null;
+  window._ultimoTokenFcm = null;
+  _ultimoTokenFcmGarcomSynced = null;
+  _ultimoTokenFcmGarcomSyncAt = 0;
+  _nativePushGarcomRegistrado = false;
+}
+
 // Limpa notificações quando o app volta para primeiro plano OU quando vai para segundo plano (ao sair do app)
 document.addEventListener('visibilitychange', () => {
   if (isNativeApp) {
@@ -409,6 +442,11 @@ async function registerNativePush() {
         PushNotifications.addListener('pushNotificationReceived', async (notification) => {
           console.log('📩 Notificação recebida:', notification);
 
+          if (!localStorage.getItem('garcom_token') || !localStorage.getItem('garcom_logado')) {
+            console.log("🔒 [Garçom FCM Foreground] Notificação ignorada: usuário deslogado.");
+            return;
+          }
+
           // Se o garçom estiver em MODO PAUSA, silencia e ignora qualquer notificação push recebida em primeiro plano
           if (garcomPausado) {
             console.log("⏸️ [Garçom FCM Foreground] Notificação ignorada: Garçom em MODO PAUSA.");
@@ -548,9 +586,13 @@ async function subscribeToPush() {
       });
     }
     
+    const subPayload = typeof subscription.toJSON === 'function' ? subscription.toJSON() : JSON.parse(JSON.stringify(subscription));
+    subPayload.app_type = 'garcom';
+    subPayload.pausado = !!garcomPausado;
+
     await fetch('/api/subscribe', {
       method: 'POST',
-      body: JSON.stringify(subscription),
+      body: JSON.stringify(subPayload),
       headers: {
         'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + localStorage.getItem('garcom_token')
@@ -777,6 +819,7 @@ async function requestWakeLock() {
 // --- VISIBILITY & RESUME SYNC (Reconexão Agressiva ao voltar ao app) ---
 let lastSyncTime = 0;
 function sincronizarAoRetomarFoco() {
+  if (!garcomLogado || !localStorage.getItem('garcom_token')) return;
   requestWakeLock();
   const now = Date.now();
   if (now - lastSyncTime > 4000) {
@@ -1088,15 +1131,20 @@ async function logout() {
   exibirTelaCarregamentoSistema('Desconectando...', 'Limpando dados da sessão...');
 
   const token = localStorage.getItem('garcom_token');
+  const fcmEndpointLogout = window._ultimoTokenFcm || null;
+  await desativarPushAoEncerrarSessao();
   try {
-    await fetch('/api/logout', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-      },
-      body: JSON.stringify({ endpoint: window._ultimoTokenFcm || null })
-    }).catch(() => {});
+    await Promise.race([
+      fetch('/api/logout', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ endpoint: fcmEndpointLogout, app_type: 'garcom' })
+      }).catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 2500))
+    ]);
   } finally {
     localStorage.removeItem('garcom_logado');
     localStorage.removeItem('garcom_token');
@@ -1307,6 +1355,7 @@ function alternarSom() {
 }
 
 function tocarCampainha(suave = false) {
+  if (garcomPausado) return;
   // Se o app estiver minimizado (segundo plano), não toca o som JS,
   // pois o próprio Android já vai tocar o som da notificação FCM nativa.
   if (document.hidden) return;
@@ -1528,6 +1577,7 @@ async function configurarPusher() {
     });
 
     channel.bind('teste-toast', (data) => {
+      if (garcomPausado) return;
       console.log('📢 Evento recebido: teste-toast', data);
       if (deveTocarSom(data.evento || 'teste-toast')) tocarCampainha(false);
       mostrarToast(data.mensagem, data.tipo || 'info', data.titulo || 'Teste');
@@ -1538,6 +1588,7 @@ async function configurarPusher() {
       const meuUsuario = garcomLogado ? (garcomLogado.usuario || '') : '';
       const meuId = garcomLogado ? garcomLogado.id : null;
       if (data && (data.usuario === meuUsuario || (data.garcom_id && data.garcom_id == meuId))) {
+        desativarPushAoEncerrarSessao();
         localStorage.removeItem('garcom_logado');
         localStorage.removeItem('garcom_token');
         if (typeof Swal !== 'undefined') {
@@ -1563,6 +1614,7 @@ async function configurarPusher() {
       const meuUsuario = garcomLogado ? (garcomLogado.usuario || '') : '';
       const meuId = garcomLogado ? garcomLogado.id : null;
       if (data && (data.usuario === meuUsuario || (data.garcom_id && data.garcom_id == meuId))) {
+        desativarPushAoEncerrarSessao();
         localStorage.removeItem('garcom_logado');
         localStorage.removeItem('garcom_token');
         if (typeof Swal !== 'undefined') {
@@ -1584,6 +1636,7 @@ async function configurarPusher() {
     });
 
     channel.bind('comunicado-geral', (data) => {
+      if (garcomPausado) return;
       console.log('📢 Evento recebido: comunicado-geral', data);
       if (data.destinatario === 'todos' || data.destinatario === 'garcom') {
         if (deveTocarSom('comunicado-geral')) tocarCampainha();
@@ -1930,6 +1983,11 @@ async function configurarPusher() {
     channel.bind('status-caixa-atualizado', (data) => {
       console.log('🔗 Evento recebido: status-caixa-atualizado', data);
       atualizarStatusCaixa();
+
+      if (garcomPausado) {
+        console.log('⏸️ [Garçom] Alerta de caixa suprimido: garçom fora da fila (em pausa).');
+        return;
+      }
       
       const isAberto = data && (data.status === 'aberto' || data.aberto === true);
       if (!isAberto) {
@@ -1997,6 +2055,12 @@ async function configurarPusher() {
       const mesaId = data.mesa_id || (data.pedido && data.pedido.mesa_id) || data.mesa_numero;
       if (isMesaDeOutroGarcom(mesaId)) {
         console.log("Ignorando rascunho recebido para mesa de outro garçom.");
+        return;
+      }
+
+      if (garcomPausado) {
+        console.log("⏸️ [Garçom] Notificação de rascunho ignorada: garçom em PAUSA.");
+        carregarMesas();
         return;
       }
 
@@ -5411,11 +5475,16 @@ async function carregarConfiguracoesToasts() {
 }
 
 function deveTocarSom(evento) {
+  if (garcomPausado) return false;
   const c = typeof _toastTemplates !== 'undefined' ? _toastTemplates.find(x => x.evento === evento) : null;
   return c ? c.som !== false : true;
 }
 
 function dispararToastSistema(evento, dados = {}, fallbackText = '', fallbackTipo = 'success') {
+  if (garcomPausado) {
+    console.log(`⏸️ [Toast Alertas Garçom] Evento [${evento}] suprimido: garçom fora da fila (em pausa).`);
+    return false;
+  }
   const config = _toastTemplates.find(x => x.evento === evento);
   const ativo = config ? config.ativo : true;
   if (!ativo) {

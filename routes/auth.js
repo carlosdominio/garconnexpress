@@ -1,4 +1,5 @@
 const express = require('express');
+const { removerPushSubscriptionsUsuario } = require('../utils/pushEligibility');
 
 module.exports = (ctx) => {
   const {
@@ -90,6 +91,11 @@ module.exports = (ctx) => {
         }
 
         if (isOnlineJa && forcarLogin && typeof safePusherTrigger === 'function') {
+          await removerPushSubscriptionsUsuario(query, {
+            garcomId: garcom.id,
+            usuario: garcom.usuario,
+            appType: appOrigem
+          });
           // Encerra imediatamente a sessão ativa no outro aparelho via Pusher
           await safePusherTrigger('garconnexpress', 'garcom-sessao-encerrada', {
             garcom_id: garcom.id,

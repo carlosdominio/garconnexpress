@@ -1,4 +1,5 @@
 const express = require('express');
+const { removerPushSubscriptionsUsuario } = require('../utils/pushEligibility');
 
 module.exports = (ctx) => {
   const {
@@ -20,10 +21,20 @@ module.exports = (ctx) => {
   // POST /api/logout
   router.post('/logout', async (req, res) => {
     const token = req.headers.authorization?.split(' ')[1] || req.cookies.garcom_token || req.cookies.admin_token || req.cookies.token;
+    const logoutEndpoint = req.body && req.body.endpoint ? String(req.body.endpoint).trim() : null;
+    const appTypeReq = req.body && req.body.app_type ? String(req.body.app_type).trim().toLowerCase() : null;
+
     if (token && token !== 'null') {
       try {
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded && (decoded.role === 'garcom' || decoded.id)) {
+        const decoded = jwt.verify(token, JWT_SECRET, { ignoreExpiration: true });
+        if (decoded && decoded.role === 'admin') {
+          await removerPushSubscriptionsUsuario(query, {
+            endpoint: logoutEndpoint,
+            garcomId: `admin:${decoded.usuario || decoded.id || 'admin'}`,
+            appType: appTypeReq
+          });
+          console.log(`👋 Admin ${decoded.usuario || decoded.id} deslogado (push limpo).`);
+        } else if (decoded && (decoded.role === 'garcom' || decoded.id)) {
           let estadoPausaReal = false;
           let garcomInfo = decoded;
           try {
@@ -40,14 +51,13 @@ module.exports = (ctx) => {
             await query("UPDATE garcons SET is_online = ? WHERE id = ?", [isPostgres ? false : 0, decoded.id]).catch(() => {});
           });
           const cargoFinal = (garcomInfo.cargo || decoded.cargo || 'garcom').toLowerCase().trim();
-          const logoutEndpoint = req.body && req.body.endpoint ? String(req.body.endpoint).trim() : null;
-          if (logoutEndpoint) {
-            await query("UPDATE push_subscriptions SET pausado = 1 WHERE endpoint = ?", [logoutEndpoint]).catch(() => {});
-          }
-          if (cargoFinal === 'garcom' || cargoFinal === 'motoboy') {
-            await query("UPDATE push_subscriptions SET pausado = 1 WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = ?", [String(decoded.id), String(garcomInfo.usuario || decoded.usuario || ''), cargoFinal]).catch(() => {});
-          }
-          console.log(`👋 Colaborador ${garcomInfo.usuario || decoded.usuario} offline (logout, pausado=${estadoPausaReal}).`);
+          await removerPushSubscriptionsUsuario(query, {
+            endpoint: logoutEndpoint,
+            garcomId: decoded.id,
+            usuario: garcomInfo.usuario || decoded.usuario,
+            appType: appTypeReq || (cargoFinal !== 'todos' ? cargoFinal : null)
+          });
+          console.log(`👋 Colaborador ${garcomInfo.usuario || decoded.usuario} offline (logout, pausado=${estadoPausaReal}, push removido).`);
 
           if (typeof safePusherTrigger === 'function') {
             await safePusherTrigger('garconnexpress', 'garcom-status-alterado', {
@@ -88,15 +98,19 @@ module.exports = (ctx) => {
       return res.status(403).json({ error: 'Apenas colaboradores ou administradores podem alterar atendimento.' });
     }
     try {
-      const isOnline = pausado ? (isPostgres ? false : 0) : (isPostgres ? true : 1);
       const valPausado = !!pausado;
-      let garcomId = req.user.id;
-      let usuario = req.user.usuario;
-      let cargo = (req.user.cargo || 'garcom').toLowerCase().trim();
+      const isAdminUser = req.user.role === 'admin';
+      const garcomId = isAdminUser ? (req.body.garcom_id || null) : req.user.id;
+      const usuario = isAdminUser ? (req.body.usuario || null) : req.user.usuario;
+      const cargo = (req.user.cargo || 'garcom').toLowerCase().trim();
 
-      if (garcomId) {
-        await query("UPDATE garcons SET is_online = ? WHERE id = ?", [isOnline, garcomId]);
-        await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [valPausado ? 1 : 0, String(garcomId), String(usuario)]).catch(() => {});
+      if (garcomId || usuario) {
+        if (garcomId) {
+          await query("UPDATE garcons SET pausado = ? WHERE id = ?", [valPausado ? (isPostgres ? true : 1) : (isPostgres ? false : 0), garcomId]);
+        } else if (usuario) {
+          await query("UPDATE garcons SET pausado = ? WHERE usuario = ?", [valPausado ? (isPostgres ? true : 1) : (isPostgres ? false : 0), String(usuario)]);
+        }
+        await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [valPausado ? 1 : 0, String(garcomId || ''), String(usuario || '')]).catch(() => {});
       }
       if (endpoint) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE endpoint = ?", [valPausado ? 1 : 0, endpoint]).catch(() => {});
@@ -239,7 +253,9 @@ module.exports = (ctx) => {
       try {
         if (!novoAtivo) {
           // Bloqueado: desativa ativo e desativa is_online
-          await query("UPDATE garcons SET ativo = ?, is_online = ? WHERE id = ?", [isPostgres ? false : 0, isPostgres ? false : 0, id]);
+          await query("UPDATE garcons SET ativo = ?, is_online = ?, session_id = NULL WHERE id = ?", [isPostgres ? false : 0, isPostgres ? false : 0, id]).catch(async () => {
+            await query("UPDATE garcons SET ativo = ?, is_online = ? WHERE id = ?", [isPostgres ? false : 0, isPostgres ? false : 0, id]);
+          });
         } else {
           // Desbloqueado: ativa ativo
           await query("UPDATE garcons SET ativo = ? WHERE id = ?", [isPostgres ? true : 1, id]);
@@ -250,8 +266,9 @@ module.exports = (ctx) => {
 
       const bloqueado = !novoAtivo;
 
-      // Dispara logout imediato no aparelho do usuário caso tenha sido bloqueado
+      // Dispara logout imediato no aparelho do usuário e remove pushes caso tenha sido bloqueado
       if (bloqueado) {
+        await removerPushSubscriptionsUsuario(query, { garcomId: id, usuario: garcom.usuario });
         await safePusherTrigger('garconnexpress', 'usuario-bloqueado', {
           garcom_id: id,
           usuario: garcom.usuario,
@@ -336,6 +353,10 @@ module.exports = (ctx) => {
     try {
       const garcom = await query('SELECT usuario FROM garcons WHERE id = ?', [req.params.id]);
       if (garcom.rows && garcom.rows.length > 0) await query("UPDATE mesas SET status = 'livre', garcom_id = NULL WHERE garcom_id = ?", [garcom.rows[0].usuario]);
+      await removerPushSubscriptionsUsuario(query, {
+        garcomId: req.params.id,
+        usuario: garcom.rows && garcom.rows[0] ? garcom.rows[0].usuario : null
+      });
       await query('DELETE FROM garcons WHERE id = ?', [req.params.id]);
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }

@@ -583,6 +583,9 @@ function agendarCarregarPedidos(verificarNovos = false) {
 }
 
 async function carregarPedidos(opcoes = {}) {
+    if (!localStorage.getItem('cozinha_token') || !localStorage.getItem('cozinha_logado')) {
+        return;
+    }
     if (cozinhaPausado) {
         atualizarInterfaceFilaCozinha();
         return;
@@ -712,6 +715,15 @@ async function verificarCaixa() {
         const header = document.getElementById('main-header');
         
         if (!caixa) {
+            if (cozinhaPausado) {
+                if (closedScreen) closedScreen.style.display = 'none';
+                if (header) {
+                    header.style.display = '';
+                    header.style.opacity = '1';
+                }
+                document.body.style.overflow = '';
+                return false;
+            }
             if (container) container.style.display = 'none';
             if (closedScreen) closedScreen.style.display = 'flex';
             if (header) header.style.display = 'none';
@@ -1154,12 +1166,14 @@ async function configurarPusher() {
         });
 
         canal.bind('teste-toast', (data) => {
+            if (cozinhaPausado) return;
             console.log('🔔 Evento recebido: teste-toast', data);
             if (deveTocarSom(data.evento || 'teste-toast')) tocarSomNotificacao('campainha');
             mostrarToast(data.mensagem, data.tipo === 'erro' ? 'erro' : (data.tipo === 'sucesso' ? 'success' : 'info'));
         });
 
         canal.bind('comunicado-geral', (data) => {
+            if (cozinhaPausado) return;
             console.log('📢 Evento recebido: comunicado-geral', data);
             if (data.destinatario === 'todos' || data.destinatario === 'cozinha') {
                 if (deveTocarSom('comunicado-geral')) tocarSomNotificacao('campainha');
@@ -1199,6 +1213,7 @@ async function configurarPusher() {
         canal.bind('usuario-bloqueado', (data) => {
             console.log('🔒 Evento usuario-bloqueado recebido:', data);
             if (data && (data.cargo === 'cozinha' || data.cargo === 'todos')) {
+                desativarPushAoEncerrarSessao();
                 localStorage.removeItem('cozinha_logado');
                 localStorage.removeItem('cozinha_token');
                 localStorage.removeItem('cozinha_user_nome');
@@ -1230,6 +1245,7 @@ async function configurarPusher() {
             const matchesUsuario = meuUsuario && data && data.usuario && String(data.usuario).trim().toLowerCase() === String(meuUsuario).trim().toLowerCase();
             const matchesId = meuId && data && data.garcom_id && String(data.garcom_id) === String(meuId);
             if (data && (matchesUsuario || matchesId)) {
+                desativarPushAoEncerrarSessao();
                 localStorage.removeItem('cozinha_logado');
                 localStorage.removeItem('cozinha_token');
                 localStorage.removeItem('cozinha_user_nome');
@@ -1292,6 +1308,11 @@ async function configurarPusher() {
 
         canal.bind('pedido-cancelado', (data) => {
             console.log('📢 Pedido cancelado recebido:', data);
+            if (cozinhaPausado) {
+                console.log('⏸️ [Cozinha] Cancelamento ignorado: Cozinha está em PAUSA (fora da fila).');
+                agendarCarregarPedidos(false);
+                return;
+            }
             const idParaCancelar = data && (data.id || data.pedido_id || (data.pedido ? data.pedido.id : null));
             const cardExisteNaTela = idParaCancelar && (document.getElementById(`pedido-card-${idParaCancelar}`) || Array.from(document.querySelectorAll('.card-pedido')).some(c => c.innerText.includes(`#${idParaCancelar}`)));
 
@@ -1313,6 +1334,10 @@ async function configurarPusher() {
         canal.bind('status-caixa-atualizado', (data) => {
             console.log('📢 Status do Caixa atualizado:', data);
             verificarCaixa();
+            if (cozinhaPausado) {
+                console.log('⏸️ [Cozinha] Alerta de caixa suprimido: Cozinha está em PAUSA (fora da fila).');
+                return;
+            }
             if (data.status === 'fechado') {
                 if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
                 dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa foi fechado! Bom descanso.", 'error');
@@ -1380,6 +1405,31 @@ async function limparNotificacoesNativas() {
   } catch (e) {
     console.error("Erro ao limpar notificações:", e);
   }
+}
+
+async function desativarPushAoEncerrarSessao() {
+  try {
+    await limparNotificacoesNativas();
+    if (isNativeApp && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications) {
+      const { PushNotifications } = window.Capacitor.Plugins;
+      if (typeof PushNotifications.unregister === 'function') {
+        await PushNotifications.unregister().catch(() => {});
+      }
+    }
+  } catch (e) {
+    console.warn('Aviso ao desregistrar push no logout (Cozinha):', e);
+  }
+  try {
+    if (pusher && typeof pusher.disconnect === 'function') {
+      pusher.disconnect();
+    }
+  } catch (e) {}
+  pusher = null;
+  canal = null;
+  window._ultimoTokenFcm = null;
+  _ultimoTokenFcmSynced = null;
+  _ultimoTokenFcmSyncAt = 0;
+  _nativePushRegistrado = false;
 }
 
 let _nativePushCanaisCriados = false;
@@ -1473,6 +1523,10 @@ async function registerNativePush() {
 
       PushNotifications.addListener('pushNotificationReceived', async (notification) => {
         console.log('📩 Notificação recebida (Cozinha):', notification);
+        if (!localStorage.getItem('cozinha_token') || !localStorage.getItem('cozinha_logado')) {
+          console.log('🔒 [Cozinha FCM Foreground] Notificação ignorada: usuário deslogado.');
+          return;
+        }
         
         const ev = notification.data ? (notification.data.event || notification.data.evento) : null;
         if (ev === 'status-fila-alterado' || ev === 'garcom-status-alterado') {
@@ -1807,20 +1861,25 @@ async function logout() {
 
     _ultimoToggleLocalFilaCozinha = Date.now();
     const token = localStorage.getItem('cozinha_token');
+    const fcmEndpointLogout = window._ultimoTokenFcm || null;
+    await desativarPushAoEncerrarSessao();
     if (token) {
-        fetch('/api/setor/toggle-fila', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-            },
-            body: JSON.stringify({
-                app_type: 'cozinha',
-                pausado: true,
-                tipo_acao: 'logout',
-                endpoint: window._ultimoTokenFcm || null
-            })
-        }).catch(() => {});
+        await Promise.race([
+            fetch('/api/setor/toggle-fila', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token}`
+                },
+                body: JSON.stringify({
+                    app_type: 'cozinha',
+                    pausado: true,
+                    tipo_acao: 'logout',
+                    endpoint: fcmEndpointLogout
+                })
+            }).catch(() => {}),
+            new Promise(resolve => setTimeout(resolve, 2500))
+        ]);
     }
     localStorage.removeItem('cozinha_logado');
     localStorage.removeItem('cozinha_token');
@@ -2139,6 +2198,10 @@ function deveTocarSom(evento) {
 }
 
 function dispararToastSistema(evento, dados = {}, fallbackText = '', fallbackTipo = 'success') {
+  if (cozinhaPausado) {
+    console.log(`⏸️ [Toast Alertas Cozinha] Evento [${evento}] suprimido: Cozinha em PAUSA (fora da fila).`);
+    return false;
+  }
   const config = _toastTemplates.find(x => x.evento === evento);
   const ativo = config ? config.ativo : true;
   if (!ativo) {

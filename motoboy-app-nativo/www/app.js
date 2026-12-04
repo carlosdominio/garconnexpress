@@ -199,7 +199,7 @@ async function carregarConfiguracoesToastsMotoboy() {
 window._motoboyToastDebounce = window._motoboyToastDebounce || new Map();
 function dispararToastMotoboy(evento, dados = {}, fallbackText = '', fallbackTipo = 'info') {
   const isPausado = typeof App !== 'undefined' && App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-  if (isPausado && evento !== 'comunicado-geral' && evento !== 'status-caixa-atualizado' && evento !== 'status-fila-alterado' && evento !== 'garcom-status-alterado') {
+  if (isPausado && evento !== 'status-fila-alterado' && evento !== 'garcom-status-alterado') {
     return;
   }
 
@@ -379,6 +379,34 @@ const App = {
         }
     },
 
+    async desativarPushAoEncerrarSessao() {
+        try {
+            if (this.notifications && typeof this.notifications.clearNotifications === 'function') {
+                await this.notifications.clearNotifications();
+            }
+            if (window.Capacitor && window.Capacitor.isNativePlatform() && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications) {
+                const { PushNotifications } = window.Capacitor.Plugins;
+                if (typeof PushNotifications.unregister === 'function') {
+                    await PushNotifications.unregister().catch(() => {});
+                }
+            }
+        } catch (e) {
+            console.warn('Aviso ao desregistrar push no logout (Motoboy):', e);
+        }
+        try {
+            if (this.pusher && this.pusher.instance && typeof this.pusher.instance.disconnect === 'function') {
+                this.pusher.instance.disconnect();
+            }
+        } catch (e) {}
+        if (this.pusher) this.pusher.instance = null;
+        if (this.notifications) {
+            this.notifications._pushRegistrado = false;
+            this.notifications._ultimoTokenSynced = null;
+            this.notifications._ultimoTokenSyncAt = 0;
+        }
+        window._ultimoTokenFcm = null;
+    },
+
     limparSessaoLocal() {
         localStorage.removeItem('motoboy_token');
         localStorage.removeItem('motoboy_user');
@@ -403,6 +431,7 @@ const App = {
 
     encerrarSessaoExpirada() {
         const hadToken = Boolean(this.state.token || localStorage.getItem('motoboy_token'));
+        this.desativarPushAoEncerrarSessao();
         this.limparSessaoLocal();
         this.checkAuth();
         if (hadToken && this.ui && typeof this.ui.showToast === 'function') {
@@ -796,21 +825,26 @@ const App = {
 
         if (isConfirmed) {
             const token = localStorage.getItem('motoboy_token');
+            const fcmEndpointLogout = window._ultimoTokenFcm || null;
+            await this.desativarPushAoEncerrarSessao();
             if (token) {
                 try {
-                    await fetch(`${API_BASE_URL}/api/setor/toggle-fila`, {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'Authorization': `Bearer ${token}`
-                        },
-                        body: JSON.stringify({
-                            app_type: 'motoboy',
-                            pausado: true,
-                            tipo_acao: 'logout',
-                            endpoint: window._ultimoTokenFcm || null
-                        })
-                    }).catch(() => {});
+                    await Promise.race([
+                        fetch(`${API_BASE_URL}/api/setor/toggle-fila`, {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'Authorization': `Bearer ${token}`
+                            },
+                            body: JSON.stringify({
+                                app_type: 'motoboy',
+                                pausado: true,
+                                tipo_acao: 'logout',
+                                endpoint: fcmEndpointLogout
+                            })
+                        }).catch(() => {}),
+                        new Promise(resolve => setTimeout(resolve, 2500))
+                    ]);
                 } catch(e) {}
             }
 
@@ -979,6 +1013,10 @@ const App = {
                         });
 
                         PushNotifications.addListener('pushNotificationReceived', (notification) => {
+                            if (!App.state.token || !localStorage.getItem('motoboy_token')) {
+                                console.log('🔒 [Motoboy FCM Foreground] Notificação ignorada: usuário deslogado.');
+                                return;
+                            }
                             const data = notification && notification.data ? notification.data : {};
                             // Se for evento de mudança de fila / pausa pelo admin
                             if (data && (data.event === 'status-fila-alterado' || data.event === 'garcom-status-alterado')) {
@@ -1184,6 +1222,7 @@ const App = {
                     let meuUser = null;
                     try { meuUser = JSON.parse(localStorage.getItem('motoboy_user') || '{}'); } catch(e) {}
                     if (data && (data.usuario === (meuUser?.usuario) || (data.garcom_id && data.garcom_id == meuUser?.id))) {
+                        App.desativarPushAoEncerrarSessao();
                         localStorage.removeItem('motoboy_token');
                         localStorage.removeItem('motoboy_user');
                         localStorage.removeItem('motoboy_pausado');
@@ -1245,6 +1284,8 @@ const App = {
                 });
 
                 this.channel.bind('teste-toast', (data) => {
+                    const isPausado = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                    if (isPausado) return;
                     console.log('📢 Evento recebido: teste-toast', data);
                     if (App.audio && typeof App.audio.playBell === 'function') App.audio.playBell(data.som_tipo);
                     const tipo = data.tipo === 'erro' ? 'error' : (data.tipo === 'sucesso' ? 'success' : 'info');
@@ -1300,6 +1341,8 @@ const App = {
                 });
 
                 this.channel.bind('comunicado-geral', (data) => {
+                    const isPausado = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                    if (isPausado) return;
                     console.log('📢 Evento recebido: comunicado-geral', data);
                     if (data.destinatario === 'todos' || data.destinatario === 'motoboy') {
                         dispararToastMotoboy('comunicado-geral', { mensagem: data.mensagem || '' }, `📢 COMUNICADO GERAL: ${data.mensagem || ''}`, 'info');

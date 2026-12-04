@@ -13,6 +13,7 @@
           "garcom-app-nativo/www/**",
           "churrasqueiro-app-nativo/www/**",
           "routes/**",
+          "utils/**",
           "apks/latest/**"
         ]
       }

@@ -35,6 +35,14 @@ const {
   isRegistroFuncionario,
   getWherePedidosSetorSql
 } = require('./utils/setores');
+const {
+  resolverIdentificadoresSubscribe,
+  verificarDisponibilidadeCadastroSubscribe,
+  fetchPushSubscriptionsWithStatus,
+  isPushSubscriptionElegivel,
+  removerPushSubscriptionsUsuario,
+  expandAppTypes
+} = require('./utils/pushEligibility');
 
 // Configuração de ambiente
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -1068,16 +1076,7 @@ async function safePusherTrigger(channel, event, data) {
     const eventsToPush = ['novo-pedido', 'pedido-cancelado', 'chamado-garcom', 'pedido-pronto', 'rascunho-recebido', 'solicitacao-fechamento-cliente', 'status-atualizado', 'status-caixa-atualizado', 'estoque-baixo'];
     if (eventsToPush.includes(event)) {
       try {
-        let subs;
-        try {
-          subs = (await query(`
-            SELECT ps.*, g.is_online as garcom_is_online, g.ativo as garcom_ativo 
-            FROM push_subscriptions ps 
-            LEFT JOIN garcons g ON (CAST(ps.garcom_id AS TEXT) = CAST(g.id AS TEXT) OR ps.garcom_id = g.usuario)
-          `)).rows;
-        } catch(eSub) {
-          subs = (await query("SELECT * FROM push_subscriptions")).rows;
-        }
+        const subs = await fetchPushSubscriptionsWithStatus(query);
         
         let enviaCozinha = data.para_cozinha;
         if (enviaCozinha === undefined) {
@@ -1555,14 +1554,10 @@ async function safePusherTrigger(channel, event, data) {
             // FILTRO 1: Só envia se o app_type da inscrição coincidir com o alvo do evento
             if (sub.app_type !== targetApp) continue;
 
-            // FILTRO DISPONIBILIDADE: Se o aparelho/usuário estiver pausado (de folga / fora da fila), NÃO envia push
-            // EXCETO para avisos gerais como abertura/fechamento de caixa e comunicados, que devem alertar toda a equipe!
-            const isAvisoGeral = (event === 'status-caixa-atualizado' || event === 'comunicado-geral');
-            const subPausadoVal = (sub.pausado === 1 || sub.pausado === true || sub.pausado === '1');
-            const usuarioBloqueadoVal = (sub.garcom_ativo === false || sub.garcom_ativo === 0);
-            const garcomOfflineVal = (sub.app_type === 'garcom' && (sub.garcom_is_online === false || sub.garcom_is_online === 0));
-            if (!isAvisoGeral && (subPausadoVal || usuarioBloqueadoVal || garcomOfflineVal)) {
-              console.log(`⏸️ Pulando push para ${sub.app_type} (Token ID ${sub.id} / Usuário ${sub.garcom_id} pausado/offline/bloqueado)`);
+            // FILTRO DISPONIBILIDADE: Bloqueia push para quem está deslogado, bloqueado ou fora de fila (em pausa),
+            // incluindo avisos de abertura/fechamento de caixa e comunicados gerais.
+            if (!isPushSubscriptionElegivel(sub)) {
+              console.log(`⏸️ Pulando push [${event}] para ${sub.app_type} (Token ID ${sub.id} / Usuário ${sub.garcom_id} pausado/deslogado/bloqueado)`);
               continue;
             }
 
@@ -1746,26 +1741,31 @@ app.get('/api/vapid-publicKey', (req, res) => {
 
 app.post('/api/subscribe', isAuthenticated, async (req, res) => {
   const subscription = req.body;
-  const garcomId = String(req.user.id || req.user.usuario);
-  const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
+  const { garcomId, garcomUsuario } = resolverIdentificadoresSubscribe(req.user);
   const appType = req.body.app_type || 'garcom';
   try {
     if (!subscription || !subscription.endpoint) {
       return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
     }
+    const avail = await verificarDisponibilidadeCadastroSubscribe(query, req.user, subscription.pausado);
+    if (!avail.allowed) {
+      if (avail.reason === 'blocked') {
+        return res.status(403).json({ error: 'Acesso bloqueado.' });
+      }
+      return res.status(200).json({ success: false, ignored: true, reason: avail.reason });
+    }
     const p256dh = subscription.keys?.p256dh || '';
     const auth = subscription.keys?.auth || '';
     const isNative = (subscription.isNative || subscription.is_native || (!subscription.endpoint.startsWith('https://') && !subscription.endpoint.includes('fcm.googleapis.com'))) ? 1 : 0;
-    const pausado = (subscription.pausado === true || subscription.pausado === 1 || subscription.pausado === '1') ? 1 : 0;
+    const pausado = avail.pausado;
 
     await runInTransaction(async (tx) => {
-      // Garante unicidade absoluta de forma atômica contra chamadas concorrentes
-      await tx("DELETE FROM push_subscriptions WHERE endpoint = ?", [subscription.endpoint]);
-      if (appType === 'churrasqueiro') {
-        await tx("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND (app_type = 'churrasqueiro' OR app_type = 'churrasco')", [garcomId, garcomUsuario || garcomId]);
-      } else {
-        await tx("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = ?", [garcomId, garcomUsuario || garcomId, appType]);
-      }
+      await removerPushSubscriptionsUsuario(tx, {
+        endpoint: subscription.endpoint,
+        garcomId,
+        usuario: garcomUsuario,
+        appType
+      });
       await tx("INSERT INTO push_subscriptions (garcom_id, endpoint, p256dh, auth, app_type, is_native, pausado) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [garcomId, subscription.endpoint, p256dh, auth, appType, isNative, pausado]);
     });
@@ -1780,16 +1780,26 @@ app.post('/api/subscribe', isAuthenticated, async (req, res) => {
 // Endpoint específico para o app Motoboy
 app.post('/api/subscribe-motoboy', isAuthenticated, async (req, res) => {
   const { endpoint, pausado: reqPausado } = req.body;
-  const garcomId = String(req.user.id || req.user.usuario);
-  const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
-  const pausado = (reqPausado === true || reqPausado === 1 || reqPausado === '1') ? 1 : 0;
+  const { garcomId, garcomUsuario } = resolverIdentificadoresSubscribe(req.user);
   try {
     if (!endpoint) return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
+    const avail = await verificarDisponibilidadeCadastroSubscribe(query, req.user, reqPausado);
+    if (!avail.allowed) {
+      if (avail.reason === 'blocked') {
+        return res.status(403).json({ error: 'Acesso bloqueado.' });
+      }
+      return res.status(200).json({ success: false, ignored: true, reason: avail.reason });
+    }
     const isNative = (!endpoint.startsWith('https://') && !endpoint.includes('fcm.googleapis.com')) ? 1 : 0;
+    const pausado = avail.pausado;
 
     await runInTransaction(async (tx) => {
-      await tx("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
-      await tx("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = 'motoboy'", [garcomId, garcomUsuario || garcomId]);
+      await removerPushSubscriptionsUsuario(tx, {
+        endpoint,
+        garcomId,
+        usuario: garcomUsuario,
+        appType: 'motoboy'
+      });
       await tx("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'motoboy', ?, ?)", [garcomId, endpoint, isNative, pausado]);
     });
 
@@ -1803,15 +1813,26 @@ app.post('/api/subscribe-motoboy', isAuthenticated, async (req, res) => {
 // Endpoint específico para o app Cozinha
 app.post('/api/subscribe-cozinha', isAuthenticated, async (req, res) => {
   const { endpoint, pausado: reqPausado } = req.body;
-  const garcomId = String(req.user.id || req.user.usuario);
-  const garcomUsuario = req.user.usuario ? String(req.user.usuario) : null;
-  const pausado = (reqPausado === true || reqPausado === 1 || reqPausado === '1') ? 1 : 0;
+  const { garcomId, garcomUsuario } = resolverIdentificadoresSubscribe(req.user);
   try {
     if (!endpoint) return res.status(400).json({ error: 'Endpoint/token é obrigatório.' });
+    const avail = await verificarDisponibilidadeCadastroSubscribe(query, req.user, reqPausado);
+    if (!avail.allowed) {
+      if (avail.reason === 'blocked') {
+        return res.status(403).json({ error: 'Acesso bloqueado.' });
+      }
+      return res.status(200).json({ success: false, ignored: true, reason: avail.reason });
+    }
     const isNative = (!endpoint.startsWith('https://') && !endpoint.includes('fcm.googleapis.com')) ? 1 : 0;
+    const pausado = avail.pausado;
+
     await runInTransaction(async (tx) => {
-      await tx("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
-      await tx("DELETE FROM push_subscriptions WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = 'cozinha'", [garcomId, garcomUsuario || garcomId]);
+      await removerPushSubscriptionsUsuario(tx, {
+        endpoint,
+        garcomId,
+        usuario: garcomUsuario,
+        appType: 'cozinha'
+      });
       await tx("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'cozinha', ?, ?)", [garcomId, endpoint, isNative, pausado]);
     });
     res.status(201).json({ success: true });
@@ -1906,23 +1927,8 @@ async function checkAndNotifyDelayedOrders() {
       return { title: mapVars(t, false), body: mapVars(b, true) };
     };
 
-    // 2. Busca inscrições push de dispositivos
-    const subsRes = await query("SELECT * FROM push_subscriptions");
-    const subs = subsRes.rows;
-    let offlineGarcomIds = new Set();
-    try {
-      const gRes = await query("SELECT id, usuario, is_online, ativo FROM garcons");
-      if (gRes && gRes.rows) {
-        gRes.rows.forEach(g => {
-          const isOnline = (g.is_online === true || g.is_online === 1 || g.is_online === '1' || g.is_online === 't' || g.is_online === 'true');
-          const isAtivo = !(g.ativo === false || g.ativo === 0 || g.ativo === '0' || g.ativo === 'f' || g.ativo === 'false');
-          if (!isOnline || !isAtivo) {
-            offlineGarcomIds.add(String(g.id));
-            if (g.usuario) offlineGarcomIds.add(String(g.usuario));
-          }
-        });
-      }
-    } catch (eOff) {}
+    // 2. Busca inscrições push de dispositivos com status atualizado do colaborador
+    const subs = await fetchPushSubscriptionsWithStatus(query);
 
     // === NOVAS NOTIFICACOES: FECHAMENTO ATRASADO / AGUARDANDO CLIENTE ===
     const delayedClosureRes = await query("SELECT p.id, p.garcom_id, (SELECT CAST(id AS TEXT) FROM garcons WHERE usuario = p.garcom_id OR CAST(id AS TEXT) = p.garcom_id LIMIT 1) as garcom_pk, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, m.tipo as m_mesa_tipo, p.solicitou_fechamento FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho') AND (p.status = 'aguardando_fechamento' OR p.solicitou_fechamento = TRUE OR p.solicitou_fechamento = 'true') AND p.fechamento_solicitado_em IS NOT NULL AND (p.notificado_atraso_fechamento = 0 OR p.notificado_atraso_fechamento IS NULL)");
@@ -1994,11 +2000,10 @@ async function checkAndNotifyDelayedOrders() {
         const matchGarcom = (p.garcom_id && subGarcomIdStr.toLowerCase() === String(p.garcom_id).trim().toLowerCase()) ||
                             (p.garcom_pk && subGarcomIdStr === String(p.garcom_pk).trim());
         if (sub.app_type !== 'garcom' || !matchGarcom) continue;
-        if (sub.pausado === 1 || sub.pausado === true || sub.pausado === '1') {
-          console.log(`⏸️ Pulando FCM de fechamento atrasado para garçom ${sub.garcom_id} (PAUSADO)`);
+        if (!isPushSubscriptionElegivel(sub)) {
+          console.log(`⏸️ Pulando FCM de fechamento atrasado para garçom ${sub.garcom_id} (pausado/deslogado/bloqueado)`);
           continue;
         }
-        if (sub.garcom_id && offlineGarcomIds.has(subGarcomIdStr)) continue;
         if (sentEndpoints.has(sub.endpoint)) continue;
         sentEndpoints.add(sub.endpoint);
         const isNativeSubAtraso = sub.is_native === 1 || sub.is_native === true || (!sub.endpoint.startsWith('https://') && !sub.endpoint.includes('fcm.googleapis.com'));
@@ -2117,8 +2122,7 @@ async function checkAndNotifyDelayedOrders() {
         const matchGarcom = (ca.garcom_id && subGarcomIdStr.toLowerCase() === String(ca.garcom_id).trim().toLowerCase()) ||
                             (ca.garcom_pk && subGarcomIdStr === String(ca.garcom_pk).trim());
         if (sub.app_type !== 'garcom' || !matchGarcom) continue;
-        if (sub.pausado === 1 || sub.pausado === true || sub.pausado === '1') continue;
-        if (sub.garcom_id && offlineGarcomIds.has(subGarcomIdStr)) continue;
+        if (!isPushSubscriptionElegivel(sub)) continue;
         if (sentEndpoints.has(sub.endpoint)) continue;
         sentEndpoints.add(sub.endpoint);
 
@@ -2335,9 +2339,8 @@ async function checkAndNotifyDelayedOrders() {
         
         for (const sub of subs) {
           if (sub.app_type !== targetApp) continue;
-          // Ignora dispositivos/usuários em modo PAUSA (fora da fila de atendimento)
-          if (sub.pausado === 1 || sub.pausado === true || sub.pausado === '1') continue;
-          if (sub.garcom_id && offlineGarcomIds.has(String(sub.garcom_id))) continue;
+          // Ignora dispositivos/usuários deslogados, bloqueados ou em modo PAUSA (fora da fila de atendimento)
+          if (!isPushSubscriptionElegivel(sub)) continue;
           if (sentEndpoints.has(sub.endpoint)) continue;
           sentEndpoints.add(sub.endpoint);
 
@@ -2487,9 +2490,10 @@ async function checkAndSendScheduledFCM() {
           const sentEndpointsSched = new Set();
           const promises = [];
           for (const dest of targets) {
-            const subs = (await query("SELECT * FROM push_subscriptions WHERE app_type = ?", [dest])).rows;
+            const subs = await fetchPushSubscriptionsWithStatus(query, dest);
             for (const sub of subs) {
-              if (!sub.endpoint || sentEndpointsSched.has(sub.endpoint)) continue;
+              if (!isPushSubscriptionElegivel(sub)) continue;
+              if (sentEndpointsSched.has(sub.endpoint)) continue;
               sentEndpointsSched.add(sub.endpoint);
               const isNativeSub = sub.is_native === 1 || sub.is_native === true || (!sub.endpoint.startsWith('https://') && !sub.endpoint.includes('fcm.googleapis.com'));
               if (isNativeSub && admin.apps.length > 0) {
@@ -2971,8 +2975,8 @@ async function verificarEstoqueDisponivel(menuId, quantidadeDesejada, tx = null)
 
 async function sendPushToGarcons(title, body, event = 'geral', dataExtra = {}, targetGarcomId = null) {
   try {
-    let querySql = "SELECT * FROM push_subscriptions WHERE app_type = 'garcom'";
-    let params = [];
+    let subs = await fetchPushSubscriptionsWithStatus(query, 'garcom');
+    subs = subs.filter(sub => isPushSubscriptionElegivel(sub));
 
     // Se a notificação for direcionada a um garçom específico que atendia a mesa
     if (targetGarcomId && targetGarcomId !== 'ADMIN' && targetGarcomId !== 'DELIVERY' && targetGarcomId !== 'QRCODE') {
@@ -2981,15 +2985,15 @@ async function sendPushToGarcons(title, body, event = 'geral', dataExtra = {}, t
         [String(targetGarcomId), String(targetGarcomId)]
       );
       if (garcomRes.rows && garcomRes.rows.length > 0) {
-        const gUser = garcomRes.rows[0].usuario;
-        const gId = garcomRes.rows[0].id_str;
-        querySql += " AND (garcom_id = ? OR garcom_id = ? OR garcom_id = 'ADMIN')";
-        params = [gUser, gId];
+        const gUser = String(garcomRes.rows[0].usuario || '').trim().toLowerCase();
+        const gId = String(garcomRes.rows[0].id_str || '').trim();
+        subs = subs.filter(sub => {
+          const sId = String(sub.garcom_id || '').trim();
+          return sId === gId || sId.toLowerCase() === gUser || sId === 'ADMIN' || sId.startsWith('admin:');
+        });
       }
     }
 
-    const subsRes = await query(querySql, params);
-    const subs = subsRes.rows || [];
     if (subs.length === 0) return;
 
     const configData = (await query("SELECT chave, valor FROM sistema_config WHERE chave IN ('config_som_garcom')")).rows;
@@ -4257,33 +4261,46 @@ function isAdmin(req, res, next) {
 }
 app.post('/api/logout', async (req, res) => {
   const token = req.headers.authorization?.split(' ')[1] || req.cookies.garcom_token || req.cookies.admin_token || req.cookies.token;
+  const logoutEndpoint = req.body && req.body.endpoint ? String(req.body.endpoint).trim() : null;
+  const appTypeReq = req.body && req.body.app_type ? String(req.body.app_type).trim().toLowerCase() : null;
+
   if (token && token !== 'null') {
     try {
-      const decoded = jwt.verify(token, JWT_SECRET);
-      if (decoded && decoded.role === 'garcom') {
+      const decoded = jwt.verify(token, JWT_SECRET, { ignoreExpiration: true });
+      if (decoded && decoded.role === 'admin') {
+        await removerPushSubscriptionsUsuario(query, {
+          endpoint: logoutEndpoint,
+          garcomId: `admin:${decoded.usuario || decoded.id || 'admin'}`,
+          appType: appTypeReq
+        });
+        console.log(`👋 Admin ${decoded.usuario || decoded.id} deslogado (push limpo).`);
+      } else if (decoded && (decoded.role === 'garcom' || decoded.id)) {
         let estadoPausaReal = false;
+        let garcomInfo = decoded;
         try {
-          const gCheck = await query("SELECT pausado FROM garcons WHERE id = ?", [decoded.id]);
-          if (gCheck && gCheck.rows && gCheck.rows.length > 0 && gCheck.rows[0].pausado !== undefined && gCheck.rows[0].pausado !== null) {
-            estadoPausaReal = Boolean(gCheck.rows[0].pausado);
+          const gCheck = await query("SELECT id, usuario, nome, cargo, pausado FROM garcons WHERE id = ?", [decoded.id]);
+          if (gCheck && gCheck.rows && gCheck.rows.length > 0) {
+            garcomInfo = gCheck.rows[0];
+            if (garcomInfo.pausado !== undefined && garcomInfo.pausado !== null) {
+              estadoPausaReal = Boolean(garcomInfo.pausado);
+            }
           }
         } catch (e) {}
 
         await query("UPDATE garcons SET is_online = ?, session_id = NULL WHERE id = ?", [isPostgres ? false : 0, decoded.id]).catch(async () => {
           await query("UPDATE garcons SET is_online = ? WHERE id = ?", [isPostgres ? false : 0, decoded.id]).catch(() => {});
         });
-        const cargo = (decoded.cargo || 'garcom').toLowerCase().trim();
-        const logoutEndpoint = req.body && req.body.endpoint ? String(req.body.endpoint).trim() : null;
-        if (logoutEndpoint) {
-          await query("UPDATE push_subscriptions SET pausado = 1 WHERE endpoint = ?", [logoutEndpoint]).catch(() => {});
-        }
-        if (cargo === 'garcom' || cargo === 'motoboy') {
-          await query("UPDATE push_subscriptions SET pausado = 1 WHERE (CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?) AND app_type = ?", [String(decoded.id), String(decoded.usuario || ''), cargo]).catch(() => {});
-        }
-        console.log(`👋 Colaborador ${decoded.usuario} offline (deslogado, pausado=${estadoPausaReal}).`);
+        const cargo = (garcomInfo.cargo || decoded.cargo || 'garcom').toLowerCase().trim();
+        await removerPushSubscriptionsUsuario(query, {
+          endpoint: logoutEndpoint,
+          garcomId: decoded.id,
+          usuario: garcomInfo.usuario || decoded.usuario,
+          appType: appTypeReq || (cargo !== 'todos' ? cargo : null)
+        });
+        console.log(`👋 Colaborador ${garcomInfo.usuario || decoded.usuario} offline (deslogado, pausado=${estadoPausaReal}, push removido).`);
         await safePusherTrigger('garconnexpress', 'garcom-status-alterado', {
           garcom_id: decoded.id,
-          usuario: decoded.usuario,
+          usuario: garcomInfo.usuario || decoded.usuario,
           cargo: cargo,
           pausado: estadoPausaReal,
           is_online: false,
@@ -4293,7 +4310,7 @@ app.post('/api/logout', async (req, res) => {
         if (cargo === 'motoboy' || cargo === 'cozinha' || cargo === 'churrasqueiro') {
           await safePusherTrigger('garconnexpress', 'setor-fila-alterada', {
             app_type: cargo,
-            user_id: decoded.usuario,
+            user_id: garcomInfo.usuario || decoded.usuario,
             garcom_id: decoded.id,
             pausado: estadoPausaReal,
             is_online: false,
@@ -4388,8 +4405,8 @@ async function enviarFcmStatusColaborador({ garcomId, usuario, cargo, pausado })
       configRes.rows.forEach(r => { configMap[r.chave] = r.valor; });
     }
 
-    const subsRes = await query("SELECT id, endpoint, p256dh, auth, garcom_id, app_type, is_native FROM push_subscriptions");
-    if (!subsRes || !subsRes.rows || subsRes.rows.length === 0) return;
+    const subsAll = await fetchPushSubscriptionsWithStatus(query);
+    if (!subsAll || subsAll.length === 0) return;
 
     const cargoFormatado = (cargo || 'garcom').toLowerCase().trim();
     const titulo = pausado ? '⏸️ Modo Pausa Ativado' : '🟢 Modo Disponível Ativado';
@@ -4415,8 +4432,9 @@ async function enviarFcmStatusColaborador({ garcomId, usuario, cargo, pausado })
     const gIdStr = String(garcomId).trim();
     const uStr = String(usuario || '').trim().toLowerCase();
 
-    // Filtra as inscrições para o colaborador/setor correto
-    const subsAlvo = subsRes.rows.filter(sub => {
+    // Filtra apenas dispositivos LOGADOS e ATIVOS do colaborador/setor alvo
+    const subsAlvo = subsAll.filter(sub => {
+      if (!isPushSubscriptionElegivel(sub, { ignorePaused: true })) return false;
       const subApp = (sub.app_type || 'garcom').toLowerCase().trim();
       const subGarcomId = String(sub.garcom_id || '').trim().toLowerCase();
 
@@ -4678,7 +4696,9 @@ app.post('/api/admin/garcons/:id/toggle-bloqueio', isAdmin, async (req, res) => 
     
     try {
       if (!novoAtivo) {
-        await query("UPDATE garcons SET ativo = ?, is_online = ? WHERE id = ?", [isPostgres ? false : 0, isPostgres ? false : 0, id]);
+        await query("UPDATE garcons SET ativo = ?, is_online = ?, session_id = NULL WHERE id = ?", [isPostgres ? false : 0, isPostgres ? false : 0, id]).catch(async () => {
+          await query("UPDATE garcons SET ativo = ?, is_online = ? WHERE id = ?", [isPostgres ? false : 0, isPostgres ? false : 0, id]);
+        });
       } else {
         await query("UPDATE garcons SET ativo = ? WHERE id = ?", [isPostgres ? true : 1, id]);
       }
@@ -4688,9 +4708,9 @@ app.post('/api/admin/garcons/:id/toggle-bloqueio', isAdmin, async (req, res) => 
 
     const bloqueado = !novoAtivo;
 
-    // Dispara logout imediato no aparelho do usuário e pausa pushes caso tenha sido bloqueado
+    // Dispara logout imediato no aparelho do usuário e remove pushes caso tenha sido bloqueado
     if (bloqueado) {
-      await query("UPDATE push_subscriptions SET pausado = 1 WHERE CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?", [String(id), String(garcom.usuario || '')]).catch(() => {});
+      await removerPushSubscriptionsUsuario(query, { garcomId: id, usuario: garcom.usuario });
       await safePusherTrigger('garconnexpress', 'usuario-bloqueado', {
         garcom_id: id,
         usuario: garcom.usuario,
@@ -4741,16 +4761,33 @@ app.post('/api/setor/toggle-fila', isAuthenticated, async (req, res) => {
     // 3. Atualiza na tabela garcons
     let estadoPausaFinal = garcomAlvo ? Boolean(garcomAlvo.pausado) : !!valPausado;
     if (isLogout) {
-      // No logout, desativa online, preserva a pausa do usuário e pausa o token do aparelho deslogado
+      // No logout, desativa online, preserva a pausa do usuário e remove os tokens FCM deste usuário/aparelho
       if (garcomAlvo) {
-        await query("UPDATE garcons SET is_online = ? WHERE id = ?", [isPostgres ? false : 0, garcomAlvo.id]);
+        await query("UPDATE garcons SET is_online = ?, session_id = NULL WHERE id = ?", [isPostgres ? false : 0, garcomAlvo.id]).catch(async () => {
+          await query("UPDATE garcons SET is_online = ? WHERE id = ?", [isPostgres ? false : 0, garcomAlvo.id]).catch(() => {});
+        });
       } else if (app_type) {
         const cargoBusca = (app_type === 'churrasco' || app_type === 'churrasqueiro') ? 'churrasqueiro' : app_type;
-        await query("UPDATE garcons SET is_online = ? WHERE cargo = ? OR (cargo = 'churrasqueiro' AND ? = 'churrasco') OR usuario = ?", [isPostgres ? false : 0, cargoBusca, app_type, app_type]);
+        await query("UPDATE garcons SET is_online = ?, session_id = NULL WHERE cargo = ? OR (cargo = 'churrasqueiro' AND ? = 'churrasco') OR usuario = ?", [isPostgres ? false : 0, cargoBusca, app_type, app_type]).catch(async () => {
+          await query("UPDATE garcons SET is_online = ? WHERE cargo = ? OR (cargo = 'churrasqueiro' AND ? = 'churrasco') OR usuario = ?", [isPostgres ? false : 0, cargoBusca, app_type, app_type]).catch(() => {});
+        });
       }
-      if (endpoint) {
-        await query("UPDATE push_subscriptions SET pausado = 1 WHERE endpoint = ?", [endpoint]).catch(() => {});
-      }
+      const idLogoutSub = garcomAlvo
+        ? garcomAlvo.id
+        : (req.user && req.user.role === 'admin' ? `admin:${req.user.usuario || req.user.id || 'admin'}` : userId);
+      const usuarioLogoutSub = garcomAlvo
+        ? garcomAlvo.usuario
+        : (req.user && req.user.role !== 'admin' ? req.user.usuario : null);
+      await removerPushSubscriptionsUsuario(query, {
+        endpoint,
+        garcomId: idLogoutSub,
+        usuario: usuarioLogoutSub,
+        appType: app_type || (garcomAlvo && garcomAlvo.cargo !== 'todos' ? garcomAlvo.cargo : null)
+      });
+      const cookieOptions = { httpOnly: true, secure: true, sameSite: 'none' };
+      res.clearCookie('token', cookieOptions);
+      res.clearCookie('admin_token', cookieOptions);
+      res.clearCookie('garcom_token', cookieOptions);
     } else {
       // Toggle explícito de fila (pausa)
       estadoPausaFinal = !!valPausado;
@@ -4766,14 +4803,25 @@ app.post('/api/setor/toggle-fila', isAuthenticated, async (req, res) => {
       if (endpoint) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE endpoint = ?", [valPausado, endpoint]);
       }
+      if (req.user && req.user.role === 'admin' && app_type) {
+        const adminSubId = `admin:${req.user.usuario || req.user.id || 'admin'}`;
+        const types = expandAppTypes(app_type);
+        if (types.length > 0) {
+          await query(
+            `UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? AND LOWER(COALESCE(app_type, '')) IN (${types.map(() => '?').join(', ')})`,
+            [valPausado, adminSubId, ...types]
+          ).catch(() => {});
+        }
+      }
       if (garcomAlvo) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [valPausado, String(garcomAlvo.id), String(garcomAlvo.usuario)]);
       } else if (userId && (!req.user || req.user.role !== 'admin')) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ?", [valPausado, String(userId)]);
       } else if (app_type) {
-        const tipo1 = app_type;
-        const tipo2 = (app_type === 'churrasqueiro') ? 'churrasco' : (app_type === 'churrasco' ? 'churrasqueiro' : app_type);
-        await query("UPDATE push_subscriptions SET pausado = ? WHERE app_type = ? OR app_type = ?", [valPausado, tipo1, tipo2]);
+        const types = expandAppTypes(app_type);
+        if (types.length > 0) {
+          await query(`UPDATE push_subscriptions SET pausado = ? WHERE LOWER(COALESCE(app_type, '')) IN (${types.map(() => '?').join(', ')})`, [valPausado, ...types]);
+        }
       }
     }
 
@@ -8515,6 +8563,11 @@ app.post('/api/login', loginLimiter, async (req, res) => {
       }
 
       if (isOnlineJa && forcarLogin) {
+        await removerPushSubscriptionsUsuario(query, {
+          garcomId: garcom.id,
+          usuario: garcom.usuario,
+          appType: appOrigem
+        });
         // Encerra imediatamente a sessão ativa no outro aparelho via Pusher
         await safePusherTrigger('garconnexpress', 'garcom-sessao-encerrada', {
           garcom_id: garcom.id,
@@ -9819,23 +9872,19 @@ app.post('/api/fcm-config/testar', ensureDbInitialized, isAdmin, async (req, res
     let subs = [];
     const destClean = (destinatario || 'todos').trim();
     if (destClean === 'todos') {
-      subs = (await query("SELECT * FROM push_subscriptions")).rows;
+      subs = await fetchPushSubscriptionsWithStatus(query);
     } else if (destClean.includes(',')) {
       const targets = destClean.split(',').map(t => t.trim()).filter(Boolean);
-      if (isPostgres) {
-        subs = (await query("SELECT * FROM push_subscriptions WHERE app_type = ANY($1)", [targets])).rows;
-      } else {
-        const placeholders = targets.map(() => '?').join(',');
-        subs = (await query(`SELECT * FROM push_subscriptions WHERE app_type IN (${placeholders})`, targets)).rows;
-      }
+      subs = await fetchPushSubscriptionsWithStatus(query, targets);
     } else {
-      subs = (await query("SELECT * FROM push_subscriptions WHERE app_type = ?", [destClean])).rows;
+      subs = await fetchPushSubscriptionsWithStatus(query, destClean);
     }
 
     let enviados = 0;
     const sentEndpoints = new Set();
     
     for (const sub of subs) {
+      if (!isPushSubscriptionElegivel(sub)) continue;
       if (sentEndpoints.has(sub.endpoint)) {
         console.log(`⚠️ Ignorando token duplicado no envio de teste: ${sub.endpoint}`);
         continue;
@@ -10097,14 +10146,14 @@ app.post('/api/config/broadcast', ensureDbInitialized, isAdmin, async (req, res)
       });
     }
 
-    // 2. Dispara via FCM para dispositivos em background/nativos
+    // 2. Dispara via FCM apenas para dispositivos logados, ativos e na fila
     const targets = (destinatario === 'todos' || !destinatario) ? ['garcom', 'cozinha', 'motoboy', 'churrasqueiro'] : [destinatario];
-    const subs = (await query("SELECT * FROM push_subscriptions")).rows;
+    const subs = await fetchPushSubscriptionsWithStatus(query, targets);
     let enviados = 0;
     const sentEndpoints = new Set();
     
     for (const sub of subs) {
-      if (!targets.includes(sub.app_type)) continue;
+      if (!isPushSubscriptionElegivel(sub)) continue;
       if (sentEndpoints.has(sub.endpoint)) {
         console.log(`⚠️ Ignorando token duplicado no envio de comunicado: ${sub.endpoint}`);
         continue;

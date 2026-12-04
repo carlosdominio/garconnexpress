@@ -1,6 +1,10 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const {
+  fetchPushSubscriptionsWithStatus,
+  isPushSubscriptionElegivel
+} = require('../utils/pushEligibility');
 
 module.exports = (ctx) => {
   const {
@@ -491,12 +495,12 @@ module.exports = (ctx) => {
       }
 
       const targets = (destinatario === 'todos' || !destinatario) ? ['garcom', 'cozinha', 'motoboy', 'churrasqueiro'] : [destinatario];
-      const subs = (await query("SELECT * FROM push_subscriptions")).rows;
+      const subs = await fetchPushSubscriptionsWithStatus(query, targets);
       let enviados = 0;
       const sentEndpoints = new Set();
       
       for (const sub of subs) {
-        if (!targets.includes(sub.app_type)) continue;
+        if (!isPushSubscriptionElegivel(sub)) continue;
         if (sentEndpoints.has(sub.endpoint)) continue;
         sentEndpoints.add(sub.endpoint);
         
