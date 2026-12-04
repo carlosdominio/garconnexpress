@@ -7134,6 +7134,10 @@ async function excluirPedidoHistoricoIndividual(pedidoId) {
 
   if (!confirmacao.isConfirmed) return;
 
+  window._ultimoPedidoHistoricoExcluidoId = String(pedidoId);
+  window._ultimoPedidoHistoricoExcluidoAt = Date.now();
+  const infoHistExcl = montarDadosNotificacaoHistoricoExcluido(p, pedidoId);
+
   try {
     const res = await fetch(`/api/pedidos/${pedidoId}`, {
       method: 'DELETE',
@@ -7147,16 +7151,19 @@ async function excluirPedidoHistoricoIndividual(pedidoId) {
         historico = historico.filter(item => String(item.id) !== String(pedidoId));
       }
       exibirHistorico();
-      mostrarToast(`🗑️ Pedido #${pedidoId} apagado do histórico com sucesso!`, 'success');
+      adicionarNotificacao(infoHistExcl.sinoTitulo, infoHistExcl.sinoDesc, infoHistExcl.sinoIcone);
+      mostrarToast(infoHistExcl.toastMsg, 'success');
       // Sincroniza com o servidor em segundo plano
       if (typeof carregarHistorico === 'function') {
         carregarHistorico();
       }
     } else {
+      window._ultimoPedidoHistoricoExcluidoId = null;
       const data = await res.json().catch(() => ({}));
       Swal.fire('Erro', data.error || 'Não foi possível apagar o pedido do histórico.', 'error');
     }
   } catch (err) {
+    window._ultimoPedidoHistoricoExcluidoId = null;
     console.error("Erro ao apagar pedido do histórico:", err);
     Swal.fire('Erro de Conexão', 'Não foi possível conectar ao servidor para apagar o pedido.', 'error');
   }
@@ -7167,6 +7174,8 @@ async function limparHistoricoTotal() {
   if (historico.length === 0) return await mostrarAlerta("O histórico já está vazio!", "Aviso", "⚠️");
 
   if (await mostrarConfirmacao("⚠️ ATENÇÃO: Isso apagará TODO o histórico de pedidos entregues e cancelados. Deseja continuar?", "Limpar Histórico", "Confirmar", "Cancelar", "🗑️")) {
+    const qtdHistoricoAntes = Array.isArray(historico) ? historico.length : 0;
+    window._ultimoLimparHistoricoAdminAt = Date.now();
     try {
       const res = await fetch('/api/pedidos/limpar', { 
         method: 'DELETE',
@@ -7174,12 +7183,20 @@ async function limparHistoricoTotal() {
         showLoadingMsg: "Apagando todos os registros de pedidos entregues e cancelados do banco de dados..."
       });
       if (res.ok) { 
-        mostrarToast("Histórico limpo!"); 
+        const resLimpar = await res.json().catch(() => ({}));
+        const qtdRemovida = (resLimpar && resLimpar.quantidade_removida !== undefined)
+          ? resLimpar.quantidade_removida
+          : qtdHistoricoAntes;
+        const infoHistLimpo = montarDadosNotificacaoHistoricoLimpo(qtdRemovida);
+        adicionarNotificacao(infoHistLimpo.sinoTitulo, infoHistLimpo.sinoDesc, infoHistLimpo.sinoIcone);
+        mostrarToast(infoHistLimpo.toastMsg); 
         carregarHistorico(); 
       } else {
+        window._ultimoLimparHistoricoAdminAt = 0;
         mostrarAlerta("Não foi possível limpar o histórico.", "Erro", "❌");
       }
     } catch (e) {
+      window._ultimoLimparHistoricoAdminAt = 0;
       mostrarAlerta("Erro ao limpar histórico: " + e.message, "Erro", "❌");
     }
   }
@@ -12036,6 +12053,56 @@ function montarDadosNotificacaoEntregaDeliveryRetirada(data, localLabel, isRetir
 }
 window.montarDadosNotificacaoEntregaDeliveryRetirada = montarDadosNotificacaoEntregaDeliveryRetirada;
 
+function montarDadosNotificacaoHistoricoExcluido(pedidoObj, fallbackId = null) {
+  const p = pedidoObj || {};
+  const pid = p.pedido_id || p.id || fallbackId || '';
+  const merged = (typeof mesclarMetaNotificacaoPedido === 'function')
+    ? mesclarMetaNotificacaoPedido(p, null)
+    : Object.assign({}, p);
+  const refComId = Object.assign({}, merged, pid ? { id: pid } : {});
+  const localLabel = (typeof formatarLocalPedidoParaNotificacao === 'function')
+    ? formatarLocalPedidoParaNotificacao(refComId, pid)
+    : `${p.mesa_numero || 'Pedido'}${pid ? ` (#${pid})` : ''}`;
+
+  const statusRaw = String(p.status_anterior || p.status || '').toLowerCase();
+  const statusTexto = statusRaw === 'cancelado'
+    ? 'Cancelado'
+    : (statusRaw === 'entregue' ? 'Finalizado' : '');
+  const valorNum = (p.valor !== undefined && p.valor !== null)
+    ? Number(p.valor)
+    : (Number(p.total || 0) + Number(p.pago_parcial || 0));
+  const valorTxt = (!isNaN(valorNum) && valorNum > 0)
+    ? `R$ ${typeof formatarValorNotificacaoBR === 'function' ? formatarValorNotificacaoBR(valorNum) : valorNum.toFixed(2)}`
+    : '';
+  const detalhes = [statusTexto, valorTxt].filter(Boolean).join(' • ');
+  const sufixoDet = detalhes ? ` (${detalhes})` : '';
+
+  return {
+    sinoTitulo: '🗑️ HISTÓRICO EXCLUÍDO',
+    sinoIcone: '🗑️',
+    sinoDesc: `${localLabel}${sufixoDet} foi apagado do histórico.`,
+    toastMsg: pid
+      ? `🗑️ Pedido #${pid} apagado do histórico com sucesso!`
+      : `🗑️ ${localLabel}${sufixoDet} apagado do histórico.`
+  };
+}
+window.montarDadosNotificacaoHistoricoExcluido = montarDadosNotificacaoHistoricoExcluido;
+
+function montarDadosNotificacaoHistoricoLimpo(qtd = null) {
+  const q = Number(qtd);
+  const temQtd = qtd !== null && qtd !== undefined && !isNaN(q) && q > 0;
+  const descQtd = temQtd
+    ? (q === 1 ? '1 registro foi removido' : `${q} registros foram removidos`)
+    : 'Todos os registros finalizados e cancelados foram removidos';
+  return {
+    sinoTitulo: '🗑️ HISTÓRICO LIMPO',
+    sinoIcone: '🗑️',
+    sinoDesc: `${descQtd} do histórico.`,
+    toastMsg: 'Histórico limpo!'
+  };
+}
+window.montarDadosNotificacaoHistoricoLimpo = montarDadosNotificacaoHistoricoLimpo;
+
 async function configurarPusher() {
   if (pusherInstancia) return;
 
@@ -12837,6 +12904,46 @@ async function configurarPusher() {
       if (subSec && subSec.classList.contains('active')) {
         carregarStatusMonitoramento();
       }
+    });
+
+    channel.bind('historico-excluido', (data) => {
+      if (!data) return;
+      const pIdDel = data.pedido_id || data.id;
+      const ehPropriaExclusao = Boolean(
+        pIdDel &&
+        window._ultimoPedidoHistoricoExcluidoId &&
+        String(window._ultimoPedidoHistoricoExcluidoId) === String(pIdDel) &&
+        (Date.now() - (window._ultimoPedidoHistoricoExcluidoAt || 0) < 7000)
+      );
+      if (Array.isArray(historico) && pIdDel) {
+        historico = historico.filter(item => String(item.id) !== String(pIdDel));
+        if (typeof exibirHistorico === 'function') exibirHistorico();
+      }
+      if (!ehPropriaExclusao) {
+        const infoHistExcl = montarDadosNotificacaoHistoricoExcluido(data, pIdDel);
+        adicionarNotificacao(infoHistExcl.sinoTitulo, infoHistExcl.sinoDesc, infoHistExcl.sinoIcone);
+        mostrarToast(`🗑️ ${infoHistExcl.sinoDesc}`, 'info');
+      }
+      clearTimeout(timeoutPusher);
+      timeoutPusher = setTimeout(() => { carregarHistorico(); }, 100);
+    });
+
+    channel.bind('historico-limpo', (data) => {
+      const ehPropriaLimpeza = Boolean(
+        window._ultimoLimparHistoricoAdminAt &&
+        (Date.now() - window._ultimoLimparHistoricoAdminAt < 7000)
+      );
+      if (!ehPropriaLimpeza) {
+        const infoHistLimpo = montarDadosNotificacaoHistoricoLimpo(data && data.quantidade_removida);
+        adicionarNotificacao(infoHistLimpo.sinoTitulo, infoHistLimpo.sinoDesc, infoHistLimpo.sinoIcone);
+        mostrarToast(`🗑️ ${infoHistLimpo.sinoDesc}`, 'info');
+      }
+      if (Array.isArray(historico)) {
+        historico = [];
+        if (typeof exibirHistorico === 'function') exibirHistorico();
+      }
+      clearTimeout(timeoutPusher);
+      timeoutPusher = setTimeout(() => { carregarHistorico(); }, 100);
     });
 
     } catch (e) {

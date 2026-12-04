@@ -6041,10 +6041,13 @@ app.get('/api/pedidos/historico', isAuthenticated, async (req, res) => {
 });
 app.delete('/api/pedidos/limpar', isAdmin, async (req, res) => {
   try {
+    const countRes = await query("SELECT COUNT(*) as qtd FROM pedidos WHERE status IN ('entregue', 'cancelado')");
+    const quantidadeRemovida = Number(countRes.rows[0]?.qtd || 0);
     await query("DELETE FROM pedido_itens WHERE pedido_id IN (SELECT id FROM pedidos WHERE status IN ('entregue', 'cancelado'))");
     await query("DELETE FROM pagamentos WHERE pedido_id IN (SELECT id FROM pedidos WHERE status IN ('entregue', 'cancelado'))");
     await query("DELETE FROM pedidos WHERE status IN ('entregue', 'cancelado')");
-    res.json({ success: true });
+    await safePusherTrigger('garconnexpress', 'historico-limpo', { quantidade_removida: quantidadeRemovida });
+    res.json({ success: true, quantidade_removida: quantidadeRemovida });
   } catch (error) { res.status(500).json({ error: "Erro ao limpar: " + error.message }); }
 });
 
@@ -6283,7 +6286,8 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
 app.delete('/api/pedidos/:id', isAdmin, async (req, res) => {
   const { id } = req.params;
   try {
-    const pedido = (await query("SELECT m.id as mesa_id, p.garcom_id, p.status, m.numero, m.is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
+    const pedido = (await query("SELECT m.id as mesa_id, p.garcom_id, p.status, p.total, p.pago_parcial, m.numero, m.is_comanda FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE p.id = ?", [id])).rows[0];
+    const metaExcluido = pedido ? await obterMetaPedidoParaPusher(id) : null;
     const itens = (await query("SELECT i.menu_id, i.quantidade, i.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id])).rows;
     const itensCanceladosDel = normalizarItensParaNotificacao(itens);
     
@@ -6301,7 +6305,8 @@ app.delete('/api/pedidos/:id', isAdmin, async (req, res) => {
     await query("DELETE FROM pedidos WHERE (id = ? OR CAST(id AS TEXT) = ?)", [id, String(id)]);
     
     if (pedido) {
-      if (pedido.status !== 'entregue' && pedido.status !== 'cancelado' && pedido.mesa_id) {
+      const isHistorico = pedido.status === 'entregue' || pedido.status === 'cancelado';
+      if (!isHistorico && pedido.mesa_id) {
         const checkAtivos = await query("SELECT id FROM pedidos WHERE (CAST(mesa_id AS TEXT) = CAST(? AS TEXT) OR CAST(mesa_id AS TEXT) = CAST(? AS TEXT)) AND status NOT IN ('entregue', 'cancelado', 'rascunho')", [pedido.mesa_id, pedido.numero]);
         if (checkAtivos.rows.length === 0) {
             await query("DELETE FROM mesas WHERE (id = ? OR CAST(numero AS TEXT) = CAST(? AS TEXT)) AND COALESCE(is_comanda, 0) = 1", [pedido.mesa_id, pedido.numero]);
@@ -6319,17 +6324,34 @@ app.delete('/api/pedidos/:id', isAdmin, async (req, res) => {
       const isCom = pedido ? (pedido.is_comanda ? 1 : 0) : 0;
       const mesaNum = pedido.garcom_id === 'DELIVERY' ? `DELIVERY #${id}` : formatarNomeMesaOuComanda(numRaw, isCom);
       const localStr = mesaNum;
-      await safePusherTrigger('garconnexpress', 'pedido-cancelado', { 
-        id: id,
-        pedido_id: id, 
-        mesa_numero: mesaNum,
-        is_comanda: isCom,
-        itens: itensCanceladosDel,
-        para_cozinha: temCozinha,
-        para_churrasco: temChurrasco,
-        garcom_id: pedido.garcom_id,
-        mensagem: `🚨 O Pedido #${id} (${localStr}) foi REMOVIDO pelo Admin.` 
-      });
+      if (isHistorico) {
+        await safePusherTrigger('garconnexpress', 'historico-excluido', {
+          id: id,
+          pedido_id: id,
+          mesa_id: metaExcluido ? metaExcluido.mesa_id : pedido.mesa_id,
+          mesa_numero: (metaExcluido && metaExcluido.mesa_numero) || mesaNum,
+          mesa_tipo: metaExcluido ? metaExcluido.mesa_tipo : null,
+          is_comanda: metaExcluido ? metaExcluido.is_comanda : isCom,
+          is_funcionario: Boolean(metaExcluido && metaExcluido.is_funcionario),
+          funcionario_nome: metaExcluido ? metaExcluido.funcionario_nome : null,
+          observacao: metaExcluido ? metaExcluido.observacao : null,
+          garcom_id: pedido.garcom_id,
+          status_anterior: pedido.status,
+          valor: Number(pedido.total || 0) + Number(pedido.pago_parcial || 0)
+        });
+      } else {
+        await safePusherTrigger('garconnexpress', 'pedido-cancelado', { 
+          id: id,
+          pedido_id: id, 
+          mesa_numero: mesaNum,
+          is_comanda: isCom,
+          itens: itensCanceladosDel,
+          para_cozinha: temCozinha,
+          para_churrasco: temChurrasco,
+          garcom_id: pedido.garcom_id,
+          mensagem: `🚨 O Pedido #${id} (${localStr}) foi REMOVIDO pelo Admin.` 
+        });
+      }
     }
 
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
