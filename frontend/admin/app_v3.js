@@ -1081,7 +1081,7 @@ function obterTituloNotificacaoAdmin(naoLidas = 0) {
   if (naoLidas > 0) {
     return `(${naoLidas}) Notificação Painel${versaoTxt}`;
   }
-  return `${NOME_APP_ADMIN}${versaoTxt}`;
+  return v ? `V.${v} — Painel Admin` : NOME_APP_ADMIN;
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
