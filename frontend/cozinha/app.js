@@ -872,7 +872,7 @@ function renderizarPedidos(itens) {
         const badgeFuncHtml = pedido.is_funcionario
             ? `<span style="display:inline-block; background:rgba(255,255,255,0.22); color:#fff; font-size:0.7rem; font-weight:800; padding:2px 7px; border-radius:6px; margin-bottom:4px; letter-spacing:0.4px;">💼 CONSUMO FUNCIONÁRIO</span>`
             : '';
-        const tempoInicialHtml = pedido.is_funcionario ? '⏸️ 00:00' : calcularTempo(pedido.created_at);
+        const tempoInicialHtml = pedido.is_funcionario ? '00:00' : calcularTempo(pedido.created_at);
         const tempoStyleInicial = pedido.is_funcionario ? 'color:#d8b4fe; font-weight:bold;' : '';
         const cardInnerHTML = `
             <div class="card-header" style="${headerStyle}">
@@ -961,7 +961,7 @@ function atualizarCronometros() {
 
         const isFuncionarioCard = Boolean(card && card.dataset.funcionario === '1');
         if (isFuncionarioCard) {
-            span.innerText = '⏸️ 00:00';
+            span.innerText = '00:00';
             span.style.color = '#d8b4fe';
             span.style.fontWeight = 'bold';
             if (card) card.classList.remove('card-atrasado');
