@@ -17309,7 +17309,7 @@ async function pingWhatsAppBot() {
     } catch (e) {}
   }
   
-  if (!url) url = 'https://meu-zap-bot-rd8m.onrender.com';
+  if (!url) url = 'https://meu-zap-bot.onrender.com';
   
   console.log(`🔌 [WhatsApp Keep-Alive] Iniciando ping silencioso para manter o bot acordado na URL: ${url}`);
   try {
