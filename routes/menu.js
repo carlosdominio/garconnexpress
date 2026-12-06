@@ -12,7 +12,7 @@ module.exports = (ctx) => {
   } = ctx;
 
   const router = express.Router();
-  const buildImgExpr = getSqlMenuImagemExpr || ((col = 'imagem', idCol = 'id') => `CASE WHEN ${col} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idCol} AS TEXT) || '/imagem?v=' || CAST(LENGTH(${col}) AS TEXT)) ELSE ${col} END`);
+  const buildImgExpr = getSqlMenuImagemExpr || ((col = 'imagem', idCol = 'id') => `CASE WHEN ${col} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idCol} AS TEXT) || '/imagem/' || CAST(LENGTH(${col}) AS TEXT)) ELSE ${col} END`);
 
   // GET /api/menu
   router.get('/', ensureDbInitialized, async (req, res) => {
@@ -92,8 +92,8 @@ module.exports = (ctx) => {
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
-  // GET /api/menu/:id/imagem (Proxy cacheado para imagens Base64 salvas no banco, evitando Egress repetido)
-  router.get('/:id/imagem', ensureDbInitialized, async (req, res) => {
+  // GET /api/menu/:id/imagem (e /:id/imagem/:v) - Proxy cacheado para imagens Base64 salvas no banco, evitando Egress repetido
+  router.get(['/:id/imagem', '/:id/imagem/:v'], ensureDbInitialized, async (req, res) => {
     try {
       const result = await query('SELECT imagem FROM menu WHERE id = ?', [req.params.id]);
       const img = result.rows && result.rows[0] ? result.rows[0].imagem : null;
@@ -110,7 +110,7 @@ module.exports = (ctx) => {
         return res.send(buffer);
       }
 
-      if (/^https?:\/\//i.test(trimmed) && !/\/api\/menu\/\d+\/imagem(?:\?.*)?$/i.test(trimmed)) {
+      if (/^https?:\/\//i.test(trimmed) && !/\/api\/menu\/\d+\/imagem(?:\/[^/?#]*)?(?:\?.*)?$/i.test(trimmed)) {
         res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
         return res.redirect(302, trimmed);
       }
@@ -234,7 +234,7 @@ module.exports = (ctx) => {
     const emPromocao = em_promocao !== undefined ? (isPostgres ? em_promocao : (em_promocao ? 1 : 0)) : (isPostgres ? false : 0);
     const und = unidade || 'un';
     const idEscaped = String(req.params.id || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const proxyImgRegex = new RegExp(`(?:^|/)api/menu/${idEscaped}/imagem(?:\\?.*)?$`, 'i');
+    const proxyImgRegex = new RegExp(`(?:^|/)api/menu/${idEscaped}/imagem(?:/[^/?#]*)?(?:\\?.*)?$`, 'i');
     const preservarImagemExistente = typeof imagem === 'string' && proxyImgRegex.test(imagem.trim());
     const updateSql = preservarImagemExistente
       ? 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?'

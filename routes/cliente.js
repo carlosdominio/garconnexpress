@@ -137,7 +137,7 @@ module.exports = (ctx) => {
       const placeholders = pedidoIds.map(() => '?').join(',');
       const imgExprCli = typeof getSqlMenuImagemExpr === 'function'
         ? getSqlMenuImagemExpr('m.imagem', 'm.id')
-        : "CASE WHEN m.imagem LIKE 'data:%' THEN ('/api/menu/' || CAST(m.id AS TEXT) || '/imagem?v=' || CAST(LENGTH(m.imagem) AS TEXT)) ELSE m.imagem END";
+        : "CASE WHEN m.imagem LIKE 'data:%' THEN ('/api/menu/' || CAST(m.id AS TEXT) || '/imagem/' || CAST(LENGTH(m.imagem) AS TEXT)) ELSE m.imagem END";
       const itens = (await query(`
         SELECT pi.*, m.nome as menu_nome, ${imgExprCli} as menu_imagem, m.preco as menu_preco
         FROM pedido_itens pi

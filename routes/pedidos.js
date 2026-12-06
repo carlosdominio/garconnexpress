@@ -46,7 +46,7 @@ module.exports = (ctx) => {
     normalizarUrlImagemMenu,
     emitirAtualizacaoEstoqueSeNecessario
   } = ctx;
-  const buildImgExpr = getSqlMenuImagemExpr || ((col = 'm.imagem', idCol = 'm.id') => `CASE WHEN ${col} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idCol} AS TEXT) || '/imagem?v=' || CAST(LENGTH(${col}) AS TEXT)) ELSE ${col} END`);
+  const buildImgExpr = getSqlMenuImagemExpr || ((col = 'm.imagem', idCol = 'm.id') => `CASE WHEN ${col} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idCol} AS TEXT) || '/imagem/' || CAST(LENGTH(${col}) AS TEXT)) ELSE ${col} END`);
   const emitirEstoque = async (changedIds) => {
     if (typeof emitirAtualizacaoEstoqueSeNecessario === 'function') {
       return emitirAtualizacaoEstoqueSeNecessario(changedIds);

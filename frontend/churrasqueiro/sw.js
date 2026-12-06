@@ -1,4 +1,4 @@
-const CACHE_NAME = 'churrasqueiro-cache-v7';
+const CACHE_NAME = 'churrasqueiro-cache-v8';
 const urlsToCache = [
   'index.html',
   'style.css',

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'garcom-cache-v26'; // Corrigido base nativo, audios, fallback offline e economia de egress
+const CACHE_NAME = 'garcom-cache-v27'; // Corrigido base nativo, audios, fallback offline e economia de egress
 const urlsToCache = [
   'index.html',
   'style.css',

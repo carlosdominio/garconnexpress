@@ -864,11 +864,22 @@ if (isPostgres) {
 
 
 
+/**
+ * Converte placeholders '?' em '$1, $2, ...' para o PostgreSQL,
+ * preservando '?' dentro de literais de string SQL ('...') e comentários.
+ */
+function converterPlaceholdersPostgres(text) {
+  if (!text || typeof text !== 'string' || !text.includes('?')) return text;
+  let i = 1;
+  return text.replace(/'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/|\?/g, (match) => {
+    return match === '?' ? `$${i++}` : match;
+  });
+}
+
 async function query(text, params) {
   const executeQuery = async () => {
     if (isPostgres) {
-      let i = 1;
-      const pgText = text.replace(/\?/g, () => `$${i++}`);
+      const pgText = converterPlaceholdersPostgres(text);
       const res = (params && params.length > 0) ? await db.query(pgText, params) : await db.query(pgText);
       return { 
         rows: res.rows || [], 
@@ -926,8 +937,7 @@ async function runInTransaction(callback) {
     try {
       await client.query('BEGIN');
       const txQuery = async (text, params) => {
-        let i = 1;
-        const pgText = text.replace(/\?/g, () => `$${i++}`);
+        const pgText = converterPlaceholdersPostgres(text);
         const res = (params && params.length > 0) ? await client.query(pgText, params) : await client.query(pgText);
         return { 
           rows: res.rows || [], 
@@ -963,10 +973,11 @@ async function runInTransaction(callback) {
 
 /**
  * Gera expressão SQL compatível com SQLite/Postgres para substituir imagens Base64
- * por uma URL versionada de proxy (/api/menu/:id/imagem?v=<len>), evitando tráfego de Egress.
+ * por uma URL versionada de proxy (/api/menu/:id/imagem/<len>), evitando tráfego de Egress
+ * e sem query strings literais (?) no SQL para compatibilidade segura com PostgreSQL.
  */
 function getSqlMenuImagemExpr(colAlias = 'm.imagem', idExpr = 'm.id') {
-  return `CASE WHEN ${colAlias} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idExpr} AS TEXT) || '/imagem?v=' || CAST(LENGTH(${colAlias}) AS TEXT)) ELSE ${colAlias} END`;
+  return `CASE WHEN ${colAlias} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idExpr} AS TEXT) || '/imagem/' || CAST(LENGTH(${colAlias}) AS TEXT)) ELSE ${colAlias} END`;
 }
 
 /**
