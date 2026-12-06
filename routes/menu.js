@@ -6,16 +6,20 @@ module.exports = (ctx) => {
     ensureDbInitialized,
     isAdmin,
     safePusherTrigger,
-    isPostgres
+    isPostgres,
+    getSqlMenuImagemExpr,
+    normalizarUrlImagemMenu
   } = ctx;
 
   const router = express.Router();
+  const buildImgExpr = getSqlMenuImagemExpr || ((col = 'imagem', idCol = 'id') => `CASE WHEN ${col} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idCol} AS TEXT) || '/imagem?v=' || CAST(LENGTH(${col}) AS TEXT)) ELSE ${col} END`);
 
   // GET /api/menu
   router.get('/', ensureDbInitialized, async (req, res) => {
     try {
       const { admin, garcom, delivery } = req.query;
-      let querySql = 'SELECT * FROM menu';
+      const imgExpr = buildImgExpr('imagem', 'id');
+      let querySql = `SELECT id, nome, categoria, preco, preco_original, descricao, ${imgExpr} AS imagem, estoque, validade, enviar_cozinha, enviar_churrasco, visivel, visivel_delivery, em_promocao, unidade, preco_custo FROM menu`;
 
       if (admin !== 'true') {
         const visivelValue = isPostgres ? 'TRUE' : '1';
@@ -80,8 +84,41 @@ module.exports = (ctx) => {
         });
       }
 
+      if (typeof normalizarUrlImagemMenu === 'function') {
+        menu.forEach(item => normalizarUrlImagemMenu(item, req, 'imagem'));
+      }
+
       res.json(menu);
     } catch (error) { res.status(500).json({ error: error.message }); }
+  });
+
+  // GET /api/menu/:id/imagem (Proxy cacheado para imagens Base64 salvas no banco, evitando Egress repetido)
+  router.get('/:id/imagem', ensureDbInitialized, async (req, res) => {
+    try {
+      const result = await query('SELECT imagem FROM menu WHERE id = ?', [req.params.id]);
+      const img = result.rows && result.rows[0] ? result.rows[0].imagem : null;
+      if (!img || typeof img !== 'string') return res.status(404).end();
+
+      const trimmed = img.trim();
+      if (trimmed.startsWith('data:')) {
+        const match = trimmed.match(/^data:([^;]+);base64,(.+)$/s);
+        if (!match) return res.status(404).end();
+        const mimeType = (match[1] || 'image/jpeg').trim();
+        const buffer = Buffer.from(match[2], 'base64');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800');
+        return res.send(buffer);
+      }
+
+      if (/^https?:\/\//i.test(trimmed) && !/\/api\/menu\/\d+\/imagem(?:\?.*)?$/i.test(trimmed)) {
+        res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+        return res.redirect(302, trimmed);
+      }
+
+      return res.status(404).end();
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
   });
 
   // GET /api/menu/:id/ficha-tecnica
@@ -196,9 +233,18 @@ module.exports = (ctx) => {
     const isVisivelDelivery = visivel_delivery !== undefined ? (isPostgres ? visivel_delivery : (visivel_delivery ? 1 : 0)) : (isPostgres ? true : 1);
     const emPromocao = em_promocao !== undefined ? (isPostgres ? em_promocao : (em_promocao ? 1 : 0)) : (isPostgres ? false : 0);
     const und = unidade || 'un';
+    const idEscaped = String(req.params.id || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const proxyImgRegex = new RegExp(`(?:^|/)api/menu/${idEscaped}/imagem(?:\\?.*)?$`, 'i');
+    const preservarImagemExistente = typeof imagem === 'string' && proxyImgRegex.test(imagem.trim());
+    const updateSql = preservarImagemExistente
+      ? 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?'
+      : 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, imagem = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?';
+    const updateParams = preservarImagemExistente
+      ? [nome, categoria, valPreco, valPrecoOriginal, descricao, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id]
+      : [nome, categoria, valPreco, valPrecoOriginal, descricao, imagem, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id];
     try {
       try {
-        await query('UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, imagem = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?', [nome, categoria, valPreco, valPrecoOriginal, descricao, imagem, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id]);
+        await query(updateSql, updateParams);
       } catch (errCol) {
         if (errCol.message && (errCol.message.includes('enviar_churrasco') || errCol.message.includes('visivel_delivery') || errCol.message.includes('no column'))) {
           try {
@@ -210,7 +256,7 @@ module.exports = (ctx) => {
               try { await query("ALTER TABLE menu ADD COLUMN visivel_delivery BOOLEAN DEFAULT 1;"); } catch(e){}
             }
           } catch(e){}
-          await query('UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, imagem = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?', [nome, categoria, valPreco, valPrecoOriginal, descricao, imagem, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id]);
+          await query(updateSql, updateParams);
         } else {
           throw errCol;
         }

@@ -349,8 +349,28 @@
                 pusher = new Pusher(config.key, { cluster: config.cluster });
                 const ch = pusher.subscribe('garconnexpress');
                 
-                ch.bind('menu-atualizado', () => {
-                    console.log('🔄 Menu atualizado em tempo real!');
+                ch.bind('menu-atualizado', (data) => {
+                    console.log('🔄 Menu atualizado em tempo real!', data);
+                    if (data && data.onlyStock && Array.isArray(data.stocks) && Array.isArray(fullMenu)) {
+                        let precisaRecarregar = false;
+                        for (const s of data.stocks) {
+                            if (!s || s.id === undefined || s.id === null) continue;
+                            const itemExistente = fullMenu.find(m => m && String(m.id) === String(s.id));
+                            const est = parseInt(s.estoque, 10);
+                            const disponivel = (est === -1 || est > 0);
+                            if (itemExistente) {
+                                if (!disponivel) {
+                                    precisaRecarregar = true;
+                                    break;
+                                }
+                                itemExistente.estoque = s.estoque;
+                            } else if (disponivel) {
+                                precisaRecarregar = true;
+                                break;
+                            }
+                        }
+                        if (!precisaRecarregar) return;
+                    }
                     loadMenu();
                 });
 

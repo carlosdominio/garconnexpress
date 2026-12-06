@@ -254,6 +254,46 @@ window.fetch = async (...args) => {
 let pedidos = [];
 let mesasPainel = [];
 let historico = [];
+let historicoDesatualizado = true;
+
+function obterImagemItemAdmin(item) {
+  if (item && item.imagem) return item.imagem;
+  if (item && item.menu_id !== undefined && item.menu_id !== null && Array.isArray(cardapio)) {
+    const prod = cardapio.find(m => m && String(m.id) === String(item.menu_id));
+    if (prod && prod.imagem) return prod.imagem;
+  }
+  return 'https://placehold.co/50';
+}
+
+function atualizarHistoricoSeVisivel() {
+  if (abaAtiva === 'historico') {
+    carregarHistorico();
+  } else {
+    historicoDesatualizado = true;
+  }
+}
+
+function aplicarAtualizacaoIncrementalEstoqueAdmin(stocks) {
+  if (!Array.isArray(stocks) || stocks.length === 0 || !Array.isArray(cardapio)) return;
+  let alterou = false;
+  stocks.forEach(s => {
+    if (!s || s.id === undefined || s.id === null) return;
+    const item = cardapio.find(m => m && String(m.id) === String(s.id));
+    if (item) {
+      item.estoque = s.estoque;
+      alterou = true;
+    }
+  });
+  if (!alterou) return;
+  if (abaAtiva === 'configuracoes') {
+    exibirMenuConfig();
+  }
+  if (abaAtiva === 'lancar') {
+    const catAtiva = document.querySelector('#lancar-menu-categorias .cat-mini.ativa');
+    const catNome = catAtiva ? catAtiva.id.replace('cat-lancar-', '') : 'todas';
+    exibirMenuLancar(catNome);
+  }
+}
 let pedidosFiltradosHistoricoFinalizados = [];
 let pedidosFiltradosHistoricoCancelados = [];
 let paginaAtualFinalizados = 1;
@@ -2170,7 +2210,7 @@ async function iniciarPainelAdmin() {
   // Força a verificação de atrasos no banco a cada 5 minutos
   setInterval(() => {
     if (localStorage.getItem('admin_token')) {
-      fetch('/api/pedidos').catch(e => console.warn('Erro ao pingar pedidos para checar atrasos:', e.message));
+      fetch('/api/pedidos?ping=1').catch(e => console.warn('Erro ao pingar pedidos para checar atrasos:', e.message));
     }
   }, 300000);
 
@@ -6486,6 +6526,7 @@ async function carregarHistorico() {
   const res = await fetch('/api/pedidos/historico-detalhado');
   if (!res.ok) return;
   historico = await res.json();
+  historicoDesatualizado = false;
   exibirHistorico();
 }
 
@@ -10185,7 +10226,7 @@ function renderizarListaItensFechamento() {
   container.innerHTML = itensFechamentoAdmin.map((item, index) => `
     <div style="display: flex; align-items: center; gap: 10px; padding: 8px; border-bottom: 1px solid #f0f0f0; font-size: 0.85rem; ${item.status === 'entregue' ? 'background: #f0fff4;' : ''}">
       <input type="checkbox" ${item.selecionadoFechamento ? 'checked' : ''} onchange="alternarItemFechamento(${index})" style="width:18px; height:18px; cursor: pointer;">
-      <img src="${item.imagem || 'https://placehold.co/50'}" style="width: 35px; height: 35px; border-radius: 6px; object-fit: cover; border: 1px solid #eee; flex-shrink: 0;">
+      <img src="${obterImagemItemAdmin(item)}" style="width: 35px; height: 35px; border-radius: 6px; object-fit: cover; border: 1px solid #eee; flex-shrink: 0;">
       <div style="flex-grow: 1; display: flex; flex-direction: column;">
         <span style="font-weight: 600; color: #1e293b;">${item.quantidade}x ${item.nome}</span>
         ${item.observacao ? `<small style="color: #d35400; font-weight: bold; font-size: 0.7rem;">📝 ${item.observacao}</small>` : ''}
@@ -12218,7 +12259,6 @@ async function configurarPusher() {
       clearTimeout(timeoutPusher);
       timeoutPusher = setTimeout(() => {
         carregarPedidos();
-        carregarHistorico();
       }, 50);
 
       // E ao clicar em OK no modal, força nova atualização visual imediata
@@ -12319,7 +12359,6 @@ async function configurarPusher() {
       clearTimeout(timeoutPusher);
       timeoutPusher = setTimeout(() => {
         carregarPedidos();
-        carregarHistorico();
         atualizarModaisAdminAbertosEmTempoReal();
       }, 100);
       atualizarModaisAdminAbertosEmTempoReal();
@@ -12371,15 +12410,19 @@ async function configurarPusher() {
       clearTimeout(timeoutPusher);
       timeoutPusher = setTimeout(() => {
         carregarPedidos();
-        carregarHistorico();
         atualizarModaisAdminAbertosEmTempoReal();
       }, 100);
       atualizarModaisAdminAbertosEmTempoReal();
     });
 
       // EVENTO: MENU ATUALIZADO (SINCRONIZAÇÃO DE ESTOQUE)
-      channel.bind('menu-atualizado', () => {
-        console.log('🔄 Admin: Estoque atualizado via Pusher!');
+      channel.bind('menu-atualizado', (data) => {
+        console.log('🔄 Admin: Estoque/Cardápio atualizado via Pusher!', data);
+
+        if (data && data.onlyStock && Array.isArray(data.stocks)) {
+          aplicarAtualizacaoIncrementalEstoqueAdmin(data.stocks);
+          return;
+        }
 
         // Adiciona um pequeno delay para garantir que o banco terminou a gravação
         setTimeout(async () => {
@@ -12404,6 +12447,11 @@ async function configurarPusher() {
             console.error('Erro ao atualizar menu via Pusher:', err);
           }
         }, 300);
+      });
+
+      channel.bind('mesas-atualizadas', () => {
+        if (abaAtiva === 'lancar') carregarMesasLancar();
+        carregarPedidos();
       });
 
       // EVENTO: STATUS ATUALIZADO (Mesa/Pedido)
@@ -12441,7 +12489,7 @@ async function configurarPusher() {
 
       if (data.status === 'transferida' || data.origem === 'transferencia' || data.tipo_atualizacao === 'transferencia') {
         clearTimeout(timeoutPusher);
-        timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+        timeoutPusher = setTimeout(() => { carregarPedidos(); }, 100);
         return; // Suprime completamente alertas de "mesa liberada" durante transferência de mesa
       }
 
@@ -12458,7 +12506,7 @@ async function configurarPusher() {
           );
           if (isProprioParcial || isPropriaLiberacao) {
             clearTimeout(timeoutPusher);
-            timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+            timeoutPusher = setTimeout(() => { carregarPedidos(); atualizarHistoricoSeVisivel(); }, 100);
             return;
           }
           const isComParc = (data.is_comanda == 1 || data.is_comanda === true || /^comanda\b/i.test(nMesa));
@@ -12480,14 +12528,14 @@ async function configurarPusher() {
           exibirNotificacaoNativa(msgParcFinal.sinoTitulo, msgParcFinal.sinoDesc, tagMesa, msgParcFinal.sinoIcone);
           mostrarToast(msgParcFinal.toastMsg, msgParcFinal.tipoToast);
           clearTimeout(timeoutPusher);
-          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); atualizarHistoricoSeVisivel(); }, 100);
           return;
         }
 
         // Quando a mesa acabou de ser fechada pelo fluxo de pagamento ('entregue'), evita duplicar 'MESA LIBERADA' no Sininho
         if (mesaFechadaPorPagamento) {
           clearTimeout(timeoutPusher);
-          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); }, 100);
           return;
         }
 
@@ -12501,7 +12549,7 @@ async function configurarPusher() {
 
         if (isPropriaLiberacao) {
           clearTimeout(timeoutPusher);
-          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); }, 100);
           return; // Suprime toast redundante pois o admin já confirmou no modal
         }
 
@@ -12530,7 +12578,7 @@ async function configurarPusher() {
           );
           if (isPropriaEntregaDelivery) {
             clearTimeout(timeoutPusher);
-            timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+            timeoutPusher = setTimeout(() => { carregarPedidos(); }, 100);
             return;
           }
           const infoEntDeliv = montarDadosNotificacaoEntregaDeliveryRetirada(data, nMesa, isRetiradaEvtBase, pedMemEvt, true);
@@ -12588,7 +12636,7 @@ async function configurarPusher() {
         adicionarNotificacao(infoCanc.sinoTitulo, infoCanc.sinoDesc, infoCanc.sinoIcone);
         if (isProprioCancelamentoToastLocal) {
           clearTimeout(timeoutPusher);
-          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); atualizarHistoricoSeVisivel(); }, 100);
           return;
         }
         tocarNotificacao();
@@ -12610,7 +12658,7 @@ async function configurarPusher() {
         if (isProprioServido) {
           adicionarNotificacao(infoServido.titulo, infoServido.desc, infoServido.icone);
           clearTimeout(timeoutPusher);
-          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); }, 100);
           return; // Suprime toast redundante pois o admin já viu a confirmação da sua ação
         }
 
@@ -12668,7 +12716,7 @@ async function configurarPusher() {
 
         if (isPropriaFinalizacao) {
           clearTimeout(timeoutPusher);
-          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); atualizarHistoricoSeVisivel(); }, 100);
           return; // Suprime toast redundante pois o admin já viu a confirmação da sua ação
         }
 
@@ -12746,7 +12794,7 @@ async function configurarPusher() {
             mostrarToast(`💳 Pagamento parcial: ${msgParc}`, 'info');
           }
           clearTimeout(timeoutPusher);
-          timeoutPusher = setTimeout(() => { carregarPedidos(); carregarHistorico(); }, 100);
+          timeoutPusher = setTimeout(() => { carregarPedidos(); }, 100);
           return;
         }
         const isPropriaEdicaoAdmin = (ultimoPedidoEditadoPeloAdmin !== null) && (
@@ -12766,7 +12814,9 @@ async function configurarPusher() {
       clearTimeout(timeoutPusher);
       timeoutPusher = setTimeout(() => {
         carregarPedidos();
-        carregarHistorico();
+        if (data.status === 'entregue' || data.status === 'cancelado') {
+          atualizarHistoricoSeVisivel();
+        }
         atualizarModaisAdminAbertosEmTempoReal();
       }, 100);
       atualizarModaisAdminAbertosEmTempoReal();
@@ -12788,7 +12838,6 @@ async function configurarPusher() {
       clearTimeout(timeoutPusher);
       timeoutPusher = setTimeout(() => {
         carregarPedidos();
-        carregarHistorico();
         atualizarModaisAdminAbertosEmTempoReal();
       }, 100);
       atualizarModaisAdminAbertosEmTempoReal();
@@ -12926,7 +12975,7 @@ async function configurarPusher() {
         mostrarToast(`🗑️ ${infoHistExcl.sinoDesc}`, 'info');
       }
       clearTimeout(timeoutPusher);
-      timeoutPusher = setTimeout(() => { carregarHistorico(); }, 100);
+      timeoutPusher = setTimeout(() => { atualizarHistoricoSeVisivel(); }, 100);
     });
 
     channel.bind('historico-limpo', (data) => {
@@ -12944,7 +12993,7 @@ async function configurarPusher() {
         if (typeof exibirHistorico === 'function') exibirHistorico();
       }
       clearTimeout(timeoutPusher);
-      timeoutPusher = setTimeout(() => { carregarHistorico(); }, 100);
+      timeoutPusher = setTimeout(() => { atualizarHistoricoSeVisivel(); }, 100);
     });
 
     } catch (e) {
@@ -14400,7 +14449,7 @@ async function abrirModalOpcoes(pedidoId) {
 
       htmlItens += `
         <div ${isPendentePuro && !isFuncionario ? 'data-pendente-card="1"' : ''} class="${animClass}" style="${bgStyle}border:1px solid ${outerBorder}; border-left:4px solid ${borderColor}; border-radius:8px; padding:8px 12px; margin-bottom:6px; display:flex; align-items:center; gap: 10px;">
-          <img src="${i.imagem || 'https://placehold.co/50'}" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee;">
+          <img src="${obterImagemItemAdmin(i)}" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee;">
           <div style="flex: 1;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start;">
               <span style="font-weight: 700; font-size: 0.9rem;">${i.quantidade}x ${i.nome}</span>
@@ -14428,7 +14477,7 @@ async function abrirModalOpcoes(pedidoId) {
     itensEntregues.forEach(i => {
       htmlItens += `
         <div style="border-left:4px solid #27ae60; background:white; border-radius:8px; padding:8px 12px; margin-bottom:6px; border:1px solid #dcfce7; display:flex; align-items:center; gap: 10px; opacity: 0.85;">
-          <img src="${i.imagem || 'https://placehold.co/50'}" style="width: 40px; height: 40px; border-radius: 6px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee; filter: grayscale(0.5);">
+          <img src="${obterImagemItemAdmin(i)}" style="width: 40px; height: 40px; border-radius: 6px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee; filter: grayscale(0.5);">
           <div style="flex: 1;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start;">
               <span style="font-size: 0.85rem; font-weight: 600;">${i.quantidade}x ${i.nome}</span>

@@ -1327,7 +1327,8 @@ async function configurarPusher() {
             agendarCarregarPedidos(false);
         });
 
-        canal.bind('menu-atualizado', () => {
+        canal.bind('menu-atualizado', (data) => {
+            if (data && data.onlyStock) return;
             agendarCarregarPedidos(false);
         });
 
@@ -2004,8 +2005,15 @@ document.addEventListener('visibilitychange', () => {
 // Atualizar tempos a cada segundo para o efeito de cronômetro
 setInterval(atualizarCronometros, 1000);
 
-// Recarregar lista completa a cada minuto para garantir sincronia
-setInterval(carregarPedidos, 60000);
+// Recarregar lista completa a cada 60s apenas se Pusher estiver offline; com Pusher ativo, sync a cada 3 min
+let _cozinhaPollTicks = 0;
+setInterval(() => {
+    _cozinhaPollTicks++;
+    const pusherConectado = typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state === 'connected';
+    if (!pusherConectado || (_cozinhaPollTicks % 3 === 0)) {
+        carregarPedidos();
+    }
+}, 60000);
 
 async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
   const ua = navigator.userAgent;

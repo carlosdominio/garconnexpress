@@ -78,7 +78,9 @@ module.exports = (ctx) => {
           if (/^\d+$/.test(numTrim) && c.tipo !== 'comanda' && c.tipo !== 'balcao' && !numTrim.toLowerCase().startsWith('comanda') && !numTrim.toLowerCase().startsWith('balc')) continue;
           await query("DELETE FROM mesas WHERE id = ?", [c.id]);
         }
-        await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+        if ((comandasParaLimpar.rows || []).length > 0) {
+          await safePusherTrigger('garconnexpress', 'mesas-atualizadas', {});
+        }
       } catch (errCleanMesas) {
         console.warn('⚠️ Erro ao limpar comandas ao fechar caixa:', errCleanMesas.message);
       }

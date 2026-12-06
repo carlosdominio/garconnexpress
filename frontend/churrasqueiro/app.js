@@ -1273,7 +1273,8 @@ async function configurarPusher() {
             if (toastExibido && deveTocarSom('estoque-baixo')) tocarSomNotificacao('campainha');
         });
 
-        canal.bind('menu-atualizado', () => {
+        canal.bind('menu-atualizado', (data) => {
+            if (data && data.onlyStock) return;
             agendarCarregarPedidos(false);
         });
 
@@ -1933,7 +1934,14 @@ document.addEventListener('visibilitychange', () => {
 });
 
 setInterval(atualizarCronometros, 1000);
-setInterval(carregarPedidos, 60000);
+let _churrascoPollTicks = 0;
+setInterval(() => {
+    _churrascoPollTicks++;
+    const pusherConectado = typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state === 'connected';
+    if (!pusherConectado || (_churrascoPollTicks % 3 === 0)) {
+        carregarPedidos();
+    }
+}, 60000);
 
 async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
   const ua = navigator.userAgent;

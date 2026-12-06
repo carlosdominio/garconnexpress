@@ -1,4 +1,4 @@
-const CACHE_NAME = 'delivery-cache-v3';
+const CACHE_NAME = 'delivery-cache-v4';
 const urlsToCache = [
   '/delivery/',
   '/delivery/index.html'

@@ -5,7 +5,8 @@ module.exports = (ctx) => {
     query,
     isAdmin,
     safePusherTrigger,
-    isPostgres
+    isPostgres,
+    emitirAtualizacaoEstoqueSeNecessario
   } = ctx;
 
   const router = express.Router();
@@ -67,6 +68,7 @@ module.exports = (ctx) => {
     try {
       const p = (await query('SELECT estoque, nome FROM menu WHERE id = ?', [menuId])).rows[0];
       if (!p) return res.status(404).json({ error: 'Produto não encontrado' });
+      let estoqueAlterado = false;
       if (p.estoque !== -1) {
         // FUNC-002: Operação atômica — o banco calcula o novo saldo diretamente,
         // evitando race conditions quando dois admins operam simultaneamente.
@@ -75,9 +77,16 @@ module.exports = (ctx) => {
           'UPDATE menu SET estoque = GREATEST(0, estoque + ?) WHERE id = ? AND estoque != -1',
           [qtd * fator, menuId]
         );
+        estoqueAlterado = true;
       }
       await query('INSERT INTO estoque_movimentacoes (menu_id, quantidade, tipo, motivo) VALUES (?, ?, ?, ?)', [menuId, qtd, tipo, motivo || (tipo === 'entrada' ? 'Entrada manual' : 'Perda manual')]);
-      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+      if (estoqueAlterado) {
+        if (typeof emitirAtualizacaoEstoqueSeNecessario === 'function') {
+          await emitirAtualizacaoEstoqueSeNecessario([menuId]);
+        } else {
+          await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+        }
+      }
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });

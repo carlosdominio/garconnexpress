@@ -11,7 +11,9 @@ module.exports = (ctx) => {
     isPostgres,
     jwt,
     JWT_SECRET,
-    notifyStatus
+    notifyStatus,
+    getSqlMenuImagemExpr,
+    normalizarUrlImagemMenu
   } = ctx;
 
   const router = express.Router();
@@ -133,14 +135,20 @@ module.exports = (ctx) => {
 
       const pedidoIds = pedidosSessao.map(p => p.id);
       const placeholders = pedidoIds.map(() => '?').join(',');
+      const imgExprCli = typeof getSqlMenuImagemExpr === 'function'
+        ? getSqlMenuImagemExpr('m.imagem', 'm.id')
+        : "CASE WHEN m.imagem LIKE 'data:%' THEN ('/api/menu/' || CAST(m.id AS TEXT) || '/imagem?v=' || CAST(LENGTH(m.imagem) AS TEXT)) ELSE m.imagem END";
       const itens = (await query(`
-        SELECT pi.*, m.nome as menu_nome, m.imagem as menu_imagem, m.preco as menu_preco
+        SELECT pi.*, m.nome as menu_nome, ${imgExprCli} as menu_imagem, m.preco as menu_preco
         FROM pedido_itens pi
         JOIN menu m ON pi.menu_id = m.id
         WHERE pi.pedido_id IN (${placeholders})
         AND pi.status != 'cancelado'
         ORDER BY pi.id DESC
       `, pedidoIds)).rows;
+      if (typeof normalizarUrlImagemMenu === 'function') {
+        itens.forEach(r => normalizarUrlImagemMenu(r, req, 'menu_imagem'));
+      }
 
       const ultimoPedido = pedidosSessao[pedidosSessao.length - 1];
       const temPendente = pedidosSessao.some(p => p.status === 'rascunho') || itens.some(i => i.status === 'rascunho');

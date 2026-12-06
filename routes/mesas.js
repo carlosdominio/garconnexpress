@@ -48,7 +48,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
           if (isFuncionario) {
             await query('UPDATE mesas SET is_funcionario = ?, funcionario_nome = ? WHERE id = ?', [valFuncDb, funcionarioNome, row.id]).catch(() => {});
           }
-          await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+          await safePusherTrigger('garconnexpress', 'mesas-atualizadas', {});
           return res.json({ success: true, id: row.id, numero: numOuNome, tipo: row.tipo || tipo, is_comanda: isComanda, is_funcionario: isFuncionario, funcionario_nome: funcionarioNome });
         }
         return res.status(400).json({ error: `Já existe uma ${tipo === 'balcao' ? 'comanda de balcão' : 'mesa'} aberta com esse número ou nome!` });
@@ -75,7 +75,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         novaId = fetchRes.rows?.[0]?.id || null;
       }
 
-      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+      await safePusherTrigger('garconnexpress', 'mesas-atualizadas', {});
       res.json({ success: true, id: novaId, numero: numOuNome, tipo: tipo, is_comanda: isComanda, is_funcionario: isFuncionario, funcionario_nome: funcionarioNome }); 
     } catch (error) { 
       console.error('❌ ERRO EM POST /api/mesas:', error);
@@ -146,7 +146,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         await query("UPDATE codigos_acesso SET status = 'expirado' WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status = 'ativo'", [paramId]);
       }
 
-      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+      await safePusherTrigger('garconnexpress', 'mesas-atualizadas', {});
       res.json({ success: true }); 
     } catch (error) { res.status(500).json({ error: error.message }); } 
   });
@@ -211,7 +211,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         mesa_numero: novoNome,
         tipo_atualizacao: 'renomear_mesa'
       }).catch(e => console.error(e));
-      safePusherTrigger('garconnexpress', 'menu-atualizado', {}).catch(e => console.error(e));
+      safePusherTrigger('garconnexpress', 'mesas-atualizadas', {}).catch(e => console.error(e));
       res.json({ success: true, numero: novoNome });
     } catch (error) { 
       console.error('❌ Erro ao atualizar nome da mesa/comanda:', error);
@@ -294,7 +294,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
       }
 
       if (limpouAlguma) {
-        safePusherTrigger('garconnexpress', 'menu-atualizado', {}).catch(() => {});
+        safePusherTrigger('garconnexpress', 'mesas-atualizadas', {}).catch(() => {});
       }
     } catch (cleanErr) {
       console.warn('⚠️ Erro não-bloqueante na limpeza de comandas finalizadas:', cleanErr.message);

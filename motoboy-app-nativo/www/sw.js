@@ -1,4 +1,4 @@
-const CACHE_NAME = 'motoboy-cache-v8';
+const CACHE_NAME = 'motoboy-cache-v9';
 const urlsToCache = [
   'index.html',
   'style.css',

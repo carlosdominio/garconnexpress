@@ -961,6 +961,41 @@ async function runInTransaction(callback) {
   }
 }
 
+/**
+ * Gera expressão SQL compatível com SQLite/Postgres para substituir imagens Base64
+ * por uma URL versionada de proxy (/api/menu/:id/imagem?v=<len>), evitando tráfego de Egress.
+ */
+function getSqlMenuImagemExpr(colAlias = 'm.imagem', idExpr = 'm.id') {
+  return `CASE WHEN ${colAlias} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idExpr} AS TEXT) || '/imagem?v=' || CAST(LENGTH(${colAlias}) AS TEXT)) ELSE ${colAlias} END`;
+}
+
+/**
+ * Extrai a origem base (proto://host) da requisição para montar URLs absolutas
+ * compatíveis com navegadores e apps nativos Capacitor.
+ */
+function resolverBaseUrlReq(req) {
+  if (!req || typeof req.get !== 'function') return '';
+  const forwardedHost = req.get('x-forwarded-host');
+  const host = (forwardedHost ? forwardedHost.split(',')[0].trim() : req.get('host')) || '';
+  if (!host) return '';
+  const forwardedProto = req.get('x-forwarded-proto');
+  const proto = (forwardedProto ? forwardedProto.split(',')[0].trim() : req.protocol) || 'https';
+  return `${proto}://${host}`;
+}
+
+/**
+ * Normaliza URLs internas de proxy de imagem (/api/menu/...) para URL absoluta da requisição.
+ */
+function normalizarUrlImagemMenu(row, req, field = 'imagem') {
+  if (!row || typeof row !== 'object') return row;
+  const val = row[field];
+  if (typeof val === 'string' && val.startsWith('/api/menu/')) {
+    const baseUrl = resolverBaseUrlReq(req);
+    if (baseUrl) row[field] = baseUrl + val;
+  }
+  return row;
+}
+
 // --- CANAL DE EVENTOS NATIVO LOCAL VIA SSE (OPÇÃO A: ULTRA-RÁPIDO < 50ms) ---
 const sseClients = new Set();
 
@@ -1843,7 +1878,13 @@ app.post('/api/subscribe-cozinha', isAuthenticated, async (req, res) => {
 });
 
 
+let lastDelayedCheckMemory = 0;
 async function checkAndNotifyDelayedOrders() {
+  const agoraMem = Date.now();
+  if (agoraMem - lastDelayedCheckMemory < 60000) {
+    return;
+  }
+  lastDelayedCheckMemory = agoraMem;
   try {
     const agora = Date.now();
     const rCheck = await query("SELECT valor FROM sistema_config WHERE chave = 'last_delayed_check'");
@@ -2871,6 +2912,7 @@ async function verificarEstoqueBaixo(menuId) {
 // ─── HELPER: Abate Estoque com Ficha Técnica ────────────────────────────────
 async function abaterEstoquePorFichaTecnica(menuId, quantidadeVendida, tx = null) {
   const dbQuery = tx || query;
+  const changedIds = [];
   try {
     const ficha = (await dbQuery(
       'SELECT ingrediente_id, quantidade FROM ficha_tecnica WHERE menu_id = ?',
@@ -2880,31 +2922,42 @@ async function abaterEstoquePorFichaTecnica(menuId, quantidadeVendida, tx = null
     if (ficha && ficha.length > 0) {
       for (const linha of ficha) {
         const qtdDesconto = linha.quantidade * quantidadeVendida;
-        await dbQuery(
-          'UPDATE menu SET estoque = CASE WHEN estoque = -1 THEN -1 ELSE estoque - ? END WHERE id = ?',
-          [qtdDesconto, linha.ingrediente_id]
+        const upd = await dbQuery(
+          'UPDATE menu SET estoque = CASE WHEN estoque - ? < 0 THEN 0 ELSE estoque - ? END WHERE id = ? AND estoque IS NOT NULL AND estoque != -1',
+          [qtdDesconto, qtdDesconto, linha.ingrediente_id]
         );
-        await verificarEstoqueBaixo(linha.ingrediente_id);
+        if (upd && upd.changes > 0) {
+          changedIds.push(linha.ingrediente_id);
+          await verificarEstoqueBaixo(linha.ingrediente_id);
+        }
       }
     } else {
-      await dbQuery(
-        'UPDATE menu SET estoque = CASE WHEN estoque = -1 THEN -1 ELSE estoque - ? END WHERE id = ?',
-        [quantidadeVendida, menuId]
+      const upd = await dbQuery(
+        'UPDATE menu SET estoque = CASE WHEN estoque - ? < 0 THEN 0 ELSE estoque - ? END WHERE id = ? AND estoque IS NOT NULL AND estoque != -1',
+        [quantidadeVendida, quantidadeVendida, menuId]
       );
-      await verificarEstoqueBaixo(menuId);
+      if (upd && upd.changes > 0) {
+        changedIds.push(menuId);
+        await verificarEstoqueBaixo(menuId);
+      }
     }
   } catch (e) {
     console.error('Erro ao abater estoque por ficha técnica:', e.message);
-    await dbQuery(
-      'UPDATE menu SET estoque = CASE WHEN estoque = -1 THEN -1 ELSE estoque - ? END WHERE id = ?',
-      [quantidadeVendida, menuId]
-    ).catch(() => {});
+    const updFallback = await dbQuery(
+      'UPDATE menu SET estoque = CASE WHEN estoque - ? < 0 THEN 0 ELSE estoque - ? END WHERE id = ? AND estoque IS NOT NULL AND estoque != -1',
+      [quantidadeVendida, quantidadeVendida, menuId]
+    ).catch(() => null);
+    if (updFallback && updFallback.changes > 0) {
+      changedIds.push(menuId);
+    }
   }
+  return changedIds;
 }
 
 // ─── HELPER: Devolve Estoque com Ficha Técnica ──────────────────────────────
 async function retornarEstoquePorFichaTecnica(menuId, quantidadeRetornada, tx = null) {
   const dbQuery = tx || query;
+  const changedIds = [];
   try {
     const ficha = (await dbQuery(
       'SELECT ingrediente_id, quantidade FROM ficha_tecnica WHERE menu_id = ?',
@@ -2914,24 +2967,55 @@ async function retornarEstoquePorFichaTecnica(menuId, quantidadeRetornada, tx = 
     if (ficha && ficha.length > 0) {
       for (const linha of ficha) {
         const qtdRetorno = linha.quantidade * quantidadeRetornada;
-        await dbQuery(
-          'UPDATE menu SET estoque = CASE WHEN estoque = -1 THEN -1 ELSE estoque + ? END WHERE id = ?',
+        const upd = await dbQuery(
+          'UPDATE menu SET estoque = estoque + ? WHERE id = ? AND estoque IS NOT NULL AND estoque != -1',
           [qtdRetorno, linha.ingrediente_id]
         );
+        if (upd && upd.changes > 0) {
+          changedIds.push(linha.ingrediente_id);
+        }
       }
     } else {
-      await dbQuery(
-        'UPDATE menu SET estoque = CASE WHEN estoque = -1 THEN -1 ELSE estoque + ? END WHERE id = ?',
+      const upd = await dbQuery(
+        'UPDATE menu SET estoque = estoque + ? WHERE id = ? AND estoque IS NOT NULL AND estoque != -1',
         [quantidadeRetornada, menuId]
       );
+      if (upd && upd.changes > 0) {
+        changedIds.push(menuId);
+      }
     }
   } catch (e) {
     console.error('Erro ao retornar estoque por ficha técnica:', e.message);
-    await dbQuery(
-      'UPDATE menu SET estoque = CASE WHEN estoque = -1 THEN -1 ELSE estoque + ? END WHERE id = ?',
+    const updFallback = await dbQuery(
+      'UPDATE menu SET estoque = estoque + ? WHERE id = ? AND estoque IS NOT NULL AND estoque != -1',
       [quantidadeRetornada, menuId]
-    ).catch(() => {});
+    ).catch(() => null);
+    if (updFallback && updFallback.changes > 0) {
+      changedIds.push(menuId);
+    }
   }
+  return changedIds;
+}
+
+/**
+ * Emite atualização incremental de estoque via Pusher somente quando algum produto com
+ * estoque controlado (estoque != -1) teve o saldo alterado.
+ */
+async function emitirAtualizacaoEstoqueSeNecessario(changedMenuIds) {
+  const uniqueIds = [...new Set((changedMenuIds || []).filter(Boolean).map(id => Number(id)).filter(n => !isNaN(n)))];
+  if (uniqueIds.length === 0) return false;
+  try {
+    const placeholders = uniqueIds.map(() => '?').join(',');
+    const res = await query(`SELECT id, estoque FROM menu WHERE id IN (${placeholders})`, uniqueIds);
+    const stocks = (res.rows || []).map(r => ({ id: r.id, estoque: r.estoque }));
+    if (stocks.length > 0) {
+      await safePusherTrigger('garconnexpress', 'menu-atualizado', { onlyStock: true, stocks });
+      return true;
+    }
+  } catch (err) {
+    console.warn('⚠️ Erro ao emitir atualização incremental de estoque:', err.message);
+  }
+  return false;
 }
 
 // ─── HELPER: Valida se há Estoque Disponível (Incluindo Ficha Técnica) ───────
@@ -3905,7 +3989,17 @@ async function lazyInitDb() {
         }, 3, 1000);
       } else {
         console.log('⚡ Tabelas já existentes. DDL ignorado para acelerar cold start.');
+        const SCHEMA_MIG_VERSION = '2026-12-06-v1';
+        let schemaMigrado = false;
         if (isPostgres) {
+          try {
+            const migVerRes = await db.query("SELECT valor FROM sistema_config WHERE chave = 'schema_mig_version'");
+            if (migVerRes.rows && migVerRes.rows[0] && migVerRes.rows[0].valor === SCHEMA_MIG_VERSION) {
+              schemaMigrado = true;
+            }
+          } catch (eMigVer) {}
+        }
+        if (isPostgres && !schemaMigrado) {
           try {
             await db.query(`
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS mesa_numero TEXT;
@@ -4065,6 +4159,9 @@ async function lazyInitDb() {
           try {
             await db.query("UPDATE sistema_config SET valor = '4.0.0' WHERE chave = 'config_web_version' AND (valor = '5.0.5' OR valor = '1.0.0' OR valor = '1.3.1')");
           } catch(e) {}
+          try {
+            await db.query("INSERT INTO sistema_config (chave, valor) VALUES ('schema_mig_version', $1) ON CONFLICT(chave) DO UPDATE SET valor = EXCLUDED.valor", [SCHEMA_MIG_VERSION]);
+          } catch (eSetMigVer) {}
         }
       }
 
@@ -4082,14 +4179,16 @@ async function lazyInitDb() {
         } catch(e) {}
       }
 
-      // Auto-consolidação de itens duplicados em pedidos ativos (ex: mesas transferidas anteriormente)
-      try {
-        const pAtivos = (await query("SELECT id FROM pedidos WHERE status NOT IN ('entregue', 'cancelado', 'rascunho')")).rows || [];
-        for (const p of pAtivos) {
-          await consolidarItensPedido(p.id);
+      // Auto-consolidação de itens duplicados em pedidos ativos (apenas fora da Vercel ou na 1ª migração)
+      if (!isPostgres || !process.env.VERCEL) {
+        try {
+          const pAtivos = (await query("SELECT id FROM pedidos WHERE status NOT IN ('entregue', 'cancelado', 'rascunho')")).rows || [];
+          for (const p of pAtivos) {
+            await consolidarItensPedido(p.id);
+          }
+        } catch (e) {
+          console.warn("⚠️ Aviso ao auto-consolidar pedidos ativos no lazyInitDb:", e.message);
         }
-      } catch (e) {
-        console.warn("⚠️ Aviso ao auto-consolidar pedidos ativos no lazyInitDb:", e.message);
       }
 
       dbInitialized = true;
@@ -5033,7 +5132,6 @@ async function marcarSetorProntoEemitirNotificacao(id, { setor, filtroSql, emoji
       origem_atualizacao: 'setor_concluido'
     }
   );
-  await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
 }
 
 app.put('/api/pedidos/:id/cozinha-pronto', statusLimiter, isAuthenticated, async (req, res) => {
@@ -5266,7 +5364,6 @@ app.put('/api/pedidos/:id/marcar-entregue', statusLimiter, isAuthenticated, asyn
       }
     }
     
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true, entregueTudo: parseInt(pendentesCount) === 0 });
   } catch (error) { 
     console.error('Erro ao marcar entregue:', error);
@@ -5308,7 +5405,6 @@ app.put('/api/pedidos/:id/itens/:itemId/entregar', statusLimiter, isAuthenticate
       }).catch(console.error);
     }
 
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true, todosEntregues });
   } catch (error) {
     console.error('Erro ao entregar item individual:', error);
@@ -5357,7 +5453,6 @@ app.put('/api/itens/:id/pronto', isAuthenticated, async (req, res) => {
       await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEntrega);
     }
     
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
   } catch (error) { 
     console.error('Erro ao marcar item pronto/entregue:', error);
@@ -5608,7 +5703,9 @@ app.post('/api/caixa/fechar', isAdmin, async (req, res) => {
         if (/^\d+$/.test(numTrim) && c.tipo !== 'comanda' && c.tipo !== 'balcao' && !numTrim.toLowerCase().startsWith('comanda') && !numTrim.toLowerCase().startsWith('balc')) continue;
         await query("DELETE FROM mesas WHERE id = ?", [c.id]);
       }
-      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+      if ((comandasParaLimpar.rows || []).length > 0) {
+        await safePusherTrigger('garconnexpress', 'mesas-atualizadas', {});
+      }
     } catch (errCleanMesas) {
       console.warn('⚠️ Erro ao limpar comandas ao fechar caixa:', errCleanMesas.message);
     }
@@ -5696,6 +5793,7 @@ app.get('/api/caixa/:id/movimentacoes', isAdmin, async (req, res) => {
 app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
+    const filtroDeliverySql = req.query.delivery === 'true' ? " AND p.garcom_id = 'DELIVERY'" : '';
     let pedidosRes;
     try {
       pedidosRes = await query(`
@@ -5709,7 +5807,7 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
           )
         )
         LEFT JOIN garcons g ON p.garcom_id = g.usuario
-        WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')
+        WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')${filtroDeliverySql}
         ORDER BY p.created_at DESC
       `);
     } catch (e) {
@@ -5732,7 +5830,7 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
             )
           )
           LEFT JOIN garcons g ON p.garcom_id = g.usuario
-          WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')
+          WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')${filtroDeliverySql}
           ORDER BY p.created_at DESC
         `);
       } catch (finalErr) {
@@ -5741,7 +5839,7 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
           FROM pedidos p 
           LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
           LEFT JOIN garcons g ON p.garcom_id = g.usuario
-          WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')
+          WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho')${filtroDeliverySql}
           ORDER BY p.created_at DESC
         `);
       }
@@ -5762,14 +5860,14 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
 
     const pedidoIds = pedidos.map(p => p.id);
     const placeholders = pedidoIds.map(() => '?').join(',');
-    // FIX #4: LEFT JOIN para não esconder itens cujo menu foi removido
+    // FIX #4: LEFT JOIN sem m.imagem para eliminar egress de Base64 em atualizações de pedidos ativos
     const itensRes = await query(`
-      SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
+      SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco
       FROM pedido_itens pi
       LEFT JOIN menu m ON pi.menu_id = m.id
       WHERE pi.pedido_id IN (${placeholders})
     `, pedidoIds).catch(() => query(`
-      SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem
+      SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco
       FROM pedido_itens pi
       LEFT JOIN menu m ON pi.menu_id = m.id
       WHERE pi.pedido_id IN (${placeholders})
@@ -5795,6 +5893,9 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
 app.get('/api/pedidos', ensureDbInitialized, isAuthenticated, async (req, res) => {
   if (typeof checkAndNotifyDelayedOrders === 'function') {
     checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
+  }
+  if (req.query.ping === '1') {
+    return res.json({ ok: true });
   }
   try {
     let result;
@@ -6031,9 +6132,9 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
     const ids = pedidos.map(p => p.id);
     const idList = ids.join(',');
 
-    // Busca itens e pagamentos de todos os pedidos de uma vez
+    // Busca itens e pagamentos de todos os pedidos de uma vez (sem m.imagem para economizar Egress)
     const [itensRes, pagamentosRes] = await Promise.all([
-      query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id IN (${idList})`),
+      query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id IN (${idList})`),
       query(`SELECT * FROM pagamentos WHERE pedido_id IN (${idList}) ORDER BY data ASC`)
     ]);
 
@@ -6211,8 +6312,11 @@ app.get('/api/pedidos/:id/itens', ensureDbInitialized, isAuthenticated, async (r
     }
     await consolidarItensPedido(req.params.id);
     // FIX #4: LEFT JOIN para não esconder itens cujo menu foi removido
-    const result = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]));
-    res.json(normalizarTimestampsItens(result.rows));
+    const imgExprItens = getSqlMenuImagemExpr('m.imagem', 'm.id');
+    const result = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprItens} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprItens} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]));
+    const rowsItens = normalizarTimestampsItens(result.rows);
+    rowsItens.forEach(r => normalizarUrlImagemMenu(r, req, 'imagem'));
+    res.json(rowsItens);
   } catch (error) {
     console.error('Erro ao buscar itens do pedido:', error);
     res.status(500).json({ error: error.message });
@@ -6225,7 +6329,7 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
     const item = (await query("SELECT pi.pedido_id, pi.menu_id, pi.quantidade, pi.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.id = ?", [id])).rows[0];
     if (!item) return res.status(404).json({ error: 'Item não encontrado' });
     const itensCanceladosUnico = [{ menu_id: item.menu_id, nome: item.nome || `Item #${item.menu_id}`, qtd: Number(item.quantidade) || 1 }];
-    await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
+    const changedStockIdsDelItem = await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
     await query("DELETE FROM pedido_itens WHERE id = ?", [id]);
     const itensRestantes = (await query("SELECT status FROM pedido_itens WHERE pedido_id = ?", [item.pedido_id])).rows;
     const eraPendente = !['pronto', 'entregue', 'cancelado'].includes(String(item.status || '').toLowerCase());
@@ -6326,7 +6430,7 @@ app.delete('/api/pedidos/itens/:id', isAuthenticated, async (req, res) => {
       }
       else await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEdicao, temCozinha, temChurrasco, { itens_removidos: itensCanceladosUnico, suprimir_push_garcom: true });
     }
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+    await emitirAtualizacaoEstoqueSeNecessario(changedStockIdsDelItem);
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
@@ -6339,8 +6443,12 @@ app.delete('/api/pedidos/:id', isAdmin, async (req, res) => {
     const itens = (await query("SELECT i.menu_id, i.quantidade, i.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id])).rows;
     const itensCanceladosDel = normalizarItensParaNotificacao(itens);
     
+    const changedStockIdsDelPedido = [];
     if (pedido && pedido.status !== 'cancelado' && pedido.status !== 'entregue') {
-      for (const item of itens) await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
+      for (const item of itens) {
+        const idsRet = await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade);
+        changedStockIdsDelPedido.push(...idsRet);
+      }
     }
     
     // Só envia notificação de cancelamento para cozinha ou churrasco se os itens AINDA estivessem pendentes (não prontos/entregues)
@@ -6402,7 +6510,10 @@ app.delete('/api/pedidos/:id', isAdmin, async (req, res) => {
       }
     }
 
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+    await emitirAtualizacaoEstoqueSeNecessario(changedStockIdsDelPedido);
+    if (pedido && pedido.mesa_id) {
+      await safePusherTrigger('garconnexpress', 'mesas-atualizadas', {});
+    }
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
@@ -6669,6 +6780,7 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
           }
         }
 
+        const changedStockIds = [];
         if (itens.length > 0) {
           const itemCreatedAt = new Date().toISOString();
           const placeholders = itens.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
@@ -6679,11 +6791,12 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
           await tx(`INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco, created_at) VALUES ${placeholders}`, values);
 
           for (const item of itens) {
-            await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade, tx);
+            const idsAbatidos = await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade, tx);
+            changedStockIds.push(...idsAbatidos);
           }
         }
 
-        return { pedidoId: localPedidoId };
+        return { pedidoId: localPedidoId, changedStockIds };
       });
     } catch (errTx) {
       if (errTx.message && errTx.message.startsWith('ESTOQUE_INSUFICIENTE:')) {
@@ -6771,7 +6884,7 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     // Dispara notificações CRÍTICAS para a UI (Aguardar para garantir envio no Vercel)
     await Promise.all([
       notifyStatus(pedidoId, mesa_id, statusPusherNovo, mesaNumStr),
-      safePusherTrigger('garconnexpress', 'menu-atualizado', {}),
+      emitirAtualizacaoEstoqueSeNecessario(txRes.changedStockIds),
       safePusherTrigger('garconnexpress', `rascunho-processado-mesa-${mesa_id}`, {
         success: true,
         mensagem: "Seu rascunho foi processado pelo garçom!"
@@ -6847,11 +6960,14 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
     }
 
     // Abate / retorno diferencial (não re-abate itens inalterados)
+    const changedStockIdsEdicao = [];
     for (const rem of removidos) {
-      await retornarEstoquePorFichaTecnica(rem.menu_id, rem.qtd);
+      const idsRet = await retornarEstoquePorFichaTecnica(rem.menu_id, rem.qtd);
+      changedStockIdsEdicao.push(...idsRet);
     }
     for (const add of adicionados) {
-      await abaterEstoquePorFichaTecnica(add.menu_id, add.qtd);
+      const idsAbat = await abaterEstoquePorFichaTecnica(add.menu_id, add.qtd);
+      changedStockIdsEdicao.push(...idsAbat);
     }
 
     const agora = new Date().toISOString();
@@ -6961,7 +7077,7 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       const temItemCozinha = idsAlteradosSetor.length > 0 ? await checkTemItemCozinha(idsAlteradosSetor) : false;
       const temItemChurrasco = idsAlteradosSetor.length > 0 ? await checkTemItemChurrasco(idsAlteradosSetor) : false;
 
-      const promisesPendente = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
+      const promisesPendente = [emitirAtualizacaoEstoqueSeNecessario(changedStockIdsEdicao)];
       if (detalhesEdicao) {
         promisesPendente.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco, totalAlteracoesItens.length > 0 ? { suprimir_push_garcom: true } : null));
       }
@@ -7006,7 +7122,7 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       const temSubstituicao = (substituicoes || []).length > 0 && (adicionados || []).length === 0 && (removidos || []).length === 0;
       const tipoEdicao = apenasRemocao ? 'remocao' : (temSubstituicao ? 'substituicao' : (apenasAdicao ? 'adicao' : 'misto'));
 
-      const promises = [safePusherTrigger('garconnexpress', 'menu-atualizado', {})];
+      const promises = [emitirAtualizacaoEstoqueSeNecessario(changedStockIdsEdicao)];
       if (detalhesEdicao) {
         promises.push(notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, false, false, totalAlteracoesItens.length > 0 ? { suprimir_push_garcom: true } : null));
       }
@@ -7087,6 +7203,7 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
     const menuMap = {};
     menuItemsRes.rows.forEach(m => { menuMap[m.id] = m; });
 
+    const changedStockIdsAdd = [];
     for (const item of itens) {
       // 1. Validação Antifraude: Bloqueia Quantidade Zero ou Negativa
       if (!item.quantidade || item.quantidade <= 0) {
@@ -7123,7 +7240,8 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
           await query('INSERT INTO pedido_itens (pedido_id, menu_id, quantidade, observacao, status, preco) VALUES (?, ?, ?, ?, ?, ?)', [id, item.menu_id, item.quantidade, item.observacao || '', 'pendente', precoFinal]);
         }
       }
-      await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade);
+      const idsAbatAdd = await abaterEstoquePorFichaTecnica(item.menu_id, item.quantidade);
+      changedStockIdsAdd.push(...idsAbatAdd);
     }
     const tItens = (await query("SELECT i.quantidade, COALESCE(i.preco, m.preco, 0) as preco FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id])).rows;
     const sub = tItens.reduce((sum, i) => sum + ((parseFloat(i.preco) || 0) * i.quantidade), 0);
@@ -7193,7 +7311,7 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
     // Notifica em paralelo
     await Promise.all([
       notifyStatus(id, null, 'itens_atualizados', null, detalhesEdicao, temItemCozinha, temItemChurrasco, { suprimir_push_garcom: true }),
-      safePusherTrigger('garconnexpress', 'menu-atualizado', {}),
+      emitirAtualizacaoEstoqueSeNecessario(changedStockIdsAdd),
       safePusherTrigger('garconnexpress', 'novo-pedido', { 
         para_cozinha: temItemCozinha,
         para_churrasco: temItemChurrasco,
@@ -7730,7 +7848,7 @@ const transferirMesaServerHandler = async (req, res) => {
       ]);
     }
 
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+    await safePusherTrigger('garconnexpress', 'mesas-atualizadas', {});
     await safePusherTrigger('garconnexpress', 'pedidos-atualizados', {});
     await safePusherTrigger('garconnexpress', 'pedido-atualizado', {
       id: finalPedidoId,
@@ -7882,11 +8000,13 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
       let temCozinhaPendente = false;
       let temChurrascoPendente = false;
       let itensCancelados = [];
+      const changedStockIds = [];
       if (status === 'cancelado' && prevStatus !== 'cancelado' && prevStatus !== 'rascunho') {
         const itensRes = await tx("SELECT i.menu_id, i.quantidade, i.status, COALESCE(m.nome, 'Item') as nome FROM pedido_itens i LEFT JOIN menu m ON i.menu_id = m.id WHERE i.pedido_id = ?", [id]);
         itensCancelados = normalizarItensParaNotificacao(itensRes.rows);
         for (const item of itensRes.rows) {
-          await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade, tx);
+          const idsRet = await retornarEstoquePorFichaTecnica(item.menu_id, item.quantidade, tx);
+          changedStockIds.push(...idsRet);
         }
         // Só notifica cozinha ou churrasqueiro se havia itens pendentes (em preparo, não prontos/entregues)
         const itensPendentesIds = itensRes.rows
@@ -7899,7 +8019,7 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         await tx("UPDATE pedido_itens SET status = 'cancelado' WHERE pedido_id = ?", [id]);
       }
 
-      return { code: 200, prevStatus, temCozinhaPendente, temChurrascoPendente, itensCancelados, valorFechamento, formaPagamentoFinal };
+      return { code: 200, prevStatus, temCozinhaPendente, temChurrascoPendente, itensCancelados, valorFechamento, formaPagamentoFinal, changedStockIds };
     });
 
     if (txResult.error) {
@@ -7988,7 +8108,9 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
         };
     await notifyStatus(id, pm ? pm.mesa_id : null, status, mesaNum, null, null, null, extraStatusPayload);
     
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+    if (status === 'cancelado') {
+      await emitirAtualizacaoEstoqueSeNecessario(txResult.changedStockIds);
+    }
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
@@ -8128,10 +8250,12 @@ app.post('/api/estoque/movimentacao', isAdmin, async (req, res) => {
     if (!p) return res.status(404).json({ error: 'Produto não encontrado' });
 
     // Atualiza estoque se não for ilimitado (-1)
+    let estoqueAlterado = false;
     if (p.estoque !== -1) {
       const fator = tipo === 'entrada' ? 1 : -1;
       const novoEstoque = Math.max(0, p.estoque + (qtd * fator));
       await query('UPDATE menu SET estoque = ? WHERE id = ?', [novoEstoque, menuId]);
+      estoqueAlterado = true;
     }
 
     // Registra a movimentação
@@ -8140,7 +8264,9 @@ app.post('/api/estoque/movimentacao', isAdmin, async (req, res) => {
       [menuId, qtd, tipo, motivo || (tipo === 'entrada' ? 'Entrada manual' : 'Perda manual')]
     );
 
-    await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+    if (estoqueAlterado) {
+      await emitirAtualizacaoEstoqueSeNecessario([menuId]);
+    }
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -8290,7 +8416,10 @@ const routerCtx = {
   }),
   purgarHistoricoAntigo30Dias,
   cachedOrdemCategorias: null,
-  enviarFcmStatusColaborador
+  enviarFcmStatusColaborador,
+  getSqlMenuImagemExpr,
+  normalizarUrlImagemMenu,
+  emitirAtualizacaoEstoqueSeNecessario
 };
 
 // 1. Caixa
@@ -8359,8 +8488,11 @@ app.get('/api/pedidos/mesa/:mesaId', ensureDbInitialized, isAuthenticated, async
         console.warn('⚠️ Aviso ao consolidar itens em /api/pedidos/mesa/:mesaId:', eCons.message);
       }
       try {
-        const itensRes = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, m.imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]));
-        pedido.itens = normalizarTimestampsItens(itensRes.rows);
+        const imgExprMesa = getSqlMenuImagemExpr('m.imagem', 'm.id');
+        const itensRes = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprMesa} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprMesa} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]));
+        const itensNorm = normalizarTimestampsItens(itensRes.rows);
+        itensNorm.forEach(r => normalizarUrlImagemMenu(r, req, 'imagem'));
+        pedido.itens = itensNorm;
       } catch (itemErr) {
         console.error('❌ Erro ao anexar itens ao pedido de mesa:', itemErr.message);
         throw itemErr;
@@ -8437,14 +8569,16 @@ app.post('/api/cliente/meus-pedidos', async (req, res) => {
     // 4. Busca todos os itens de todos os pedidos da sessão
     const pedidoIds = pedidosSessao.map(p => p.id);
     const placeholders = pedidoIds.map(() => '?').join(',');
+    const imgExprCli = getSqlMenuImagemExpr('m.imagem', 'm.id');
     const itens = (await query(`
-      SELECT pi.*, m.nome as menu_nome, m.imagem as menu_imagem, m.preco as menu_preco
+      SELECT pi.*, m.nome as menu_nome, ${imgExprCli} as menu_imagem, m.preco as menu_preco
       FROM pedido_itens pi
       JOIN menu m ON pi.menu_id = m.id
       WHERE pi.pedido_id IN (${placeholders})
       AND pi.status != 'cancelado'
       ORDER BY pi.id DESC
     `, pedidoIds)).rows;
+    itens.forEach(r => normalizarUrlImagemMenu(r, req, 'menu_imagem'));
 
     // 5. Consolida os dados e calcula o total real
     // Usamos o último pedido da lista para as flags de status (fechamento, etc)

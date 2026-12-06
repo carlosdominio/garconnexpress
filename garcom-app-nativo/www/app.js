@@ -1188,9 +1188,14 @@ async function iniciarApp() {
       atualizarCronometrosItensModalGarcom();
     }, 1000);
 
-    // Recarrega os dados das mesas a cada 60 segundos para garantir sincronia
+    // Recarrega os dados das mesas a cada 60s apenas se Pusher estiver desconectado; com Pusher ativo, faz sync de segurança a cada 3 min
+    let _garcomMesasPollTicks = 0;
     setInterval(() => {
-      carregarMesas();
+      _garcomMesasPollTicks++;
+      const pusherConectado = typeof pusherInstancia !== 'undefined' && pusherInstancia && pusherInstancia.connection && pusherInstancia.connection.state === 'connected';
+      if (!pusherConectado || (_garcomMesasPollTicks % 3 === 0)) {
+        carregarMesas();
+      }
     }, 60000);
   } catch (err) {
     console.error('❌ Erro ao inicializar Garçom:', err);
@@ -2044,8 +2049,29 @@ async function configurarPusher() {
 
     channel.bind('menu-atualizado', (data) => {
       console.log('📢 Evento recebido: menu-atualizado', data);
+      if (data && data.onlyStock && Array.isArray(data.stocks) && Array.isArray(menu)) {
+        let alterou = false;
+        data.stocks.forEach(s => {
+          if (!s || s.id === undefined || s.id === null) return;
+          const itemMenu = menu.find(m => m && String(m.id) === String(s.id));
+          if (itemMenu) {
+            itemMenu.estoque = s.estoque;
+            alterou = true;
+          }
+        });
+        if (alterou) {
+          const pedidoScreen = document.getElementById('pedido');
+          if (pedidoScreen && !pedidoScreen.classList.contains('hidden')) {
+            exibirMenu(categoriaAtual);
+          }
+        }
+        return;
+      }
       carregarMenu();
-      carregarMesas(); // Sincroniza mesas também pois estoque pode afetar visual da mesa
+    });
+
+    channel.bind('mesas-atualizadas', () => {
+      carregarMesas();
     });
 
     channel.bind('rascunho-recebido', (data) => {

@@ -50,7 +50,6 @@ module.exports = (ctx) => {
         await notifyStatus(item.pedido_id, null, 'itens_atualizados', null, detalhesEntrega);
       }
       
-      await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { 
       console.error('Erro ao marcar item pronto/entregue:', error);

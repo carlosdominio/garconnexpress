@@ -607,7 +607,7 @@ const App = {
         }
 
         try {
-            const res = await fetch(`${API_BASE_URL}/api/pedidos/ativos-detalhado`, {
+            const res = await fetch(`${API_BASE_URL}/api/pedidos/ativos-detalhado?delivery=true`, {
                 headers: { 'Authorization': `Bearer ${this.state.token}` }
             });
             
