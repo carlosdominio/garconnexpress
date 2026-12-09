@@ -1,4 +1,9 @@
 const express = require('express');
+const {
+  getCachedSistemaConfig,
+  invalidateSistemaConfigCache,
+  invalidateMenuCache
+} = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -14,11 +19,11 @@ module.exports = (ctx) => {
   // GET /api/config/ordem-categorias
   router.get('/config/ordem-categorias', async (req, res) => {
     try {
-      const ordemRes = await query("SELECT valor FROM sistema_config WHERE chave = 'ordem_categorias'");
+      const raw = await getCachedSistemaConfig(query, 'ordem_categorias', 60);
       let ordem = [];
-      if (ordemRes.rows.length > 0 && ordemRes.rows[0].valor) {
+      if (raw) {
         try {
-          ordem = JSON.parse(ordemRes.rows[0].valor);
+          ordem = JSON.parse(raw);
         } catch (e) {
           ordem = [];
         }
@@ -38,6 +43,8 @@ module.exports = (ctx) => {
         await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('ordem_categorias', ?)", [valor]);
       }
       if (ctx) ctx.cachedOrdemCategorias = Array.isArray(ordem) ? ordem.map(c => String(c).trim().toUpperCase()) : null;
+      invalidateSistemaConfigCache('ordem_categorias');
+      invalidateMenuCache();
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
@@ -81,6 +88,7 @@ module.exports = (ctx) => {
       }
       await query('INSERT INTO estoque_movimentacoes (menu_id, quantidade, tipo, motivo) VALUES (?, ?, ?, ?)', [menuId, qtd, tipo, motivo || (tipo === 'entrada' ? 'Entrada manual' : 'Perda manual')]);
       if (estoqueAlterado) {
+        invalidateMenuCache();
         if (typeof emitirAtualizacaoEstoqueSeNecessario === 'function') {
           await emitirAtualizacaoEstoqueSeNecessario([menuId]);
         } else {
@@ -99,6 +107,7 @@ module.exports = (ctx) => {
       await query("DELETE FROM pagamentos");
       await query("DELETE FROM pedido_itens");
       await query("DELETE FROM pedidos");
+      invalidateMenuCache();
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       await safePusherTrigger('garconnexpress', 'pedido-atualizado', {});
       res.json({ success: true, message: 'Todo o histórico de estoque, vendas e pagamentos foi resetado com sucesso.' });

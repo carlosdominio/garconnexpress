@@ -78,7 +78,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Verifica versão do sistema contra descompasso de deploy
   verificarVersaoSistema();
-  setInterval(verificarVersaoSistema, 5 * 60 * 1000);
+  setInterval(() => {
+    if (document.hidden) return;
+    verificarVersaoSistema();
+  }, 5 * 60 * 1000);
 
   // Verifica atualização do APK nativo (Apenas no Android)
   const isAndroidDevice = (window.Capacitor && typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() === 'android') ||
@@ -230,7 +233,7 @@ async function verificarAtualizacaoApk(appTipo, isFromPusher = false) {
 const CLIENT_VERSION = '4.0.0';
 async function verificarVersaoSistema() {
   try {
-    const res = await fetch('/api/versao?_t=' + Date.now(), { cache: 'no-store' });
+    const res = await fetch('/api/versao');
     if (!res.ok) return;
     const data = await res.json();
     if (data && data.versao) {
@@ -1168,7 +1171,7 @@ async function iniciarApp() {
       carregarConfigMesasCompartilhadas(),
       carregarSomGlobalGarcom(),
       carregarConfiguracoesToasts(),
-      atualizarStatusCaixa(),
+      atualizarStatusCaixa(false),
       calcularClockOffset()
     ]);
 
@@ -1247,7 +1250,7 @@ async function carregarConfigMesasCompartilhadas() {
     } catch (e) { console.error("Erro ao carregar configs mesas compartilhadas:", e); }
 }
 
-async function atualizarStatusCaixa() {
+async function atualizarStatusCaixa(recarregarMesas = true) {
   try {
     const res = await fetch('/api/caixa/status');
     const caixa = await res.json();
@@ -1278,7 +1281,7 @@ async function atualizarStatusCaixa() {
       }
     }
     // Sempre recarrega as mesas para aplicar o visual correto (bloqueado ou liberado)
-    if (typeof carregarMesas === 'function') {
+    if (recarregarMesas && typeof carregarMesas === 'function') {
       carregarMesas(true);
     }
   } catch (e) { console.error('Erro status caixa:', e); }
@@ -1539,10 +1542,14 @@ async function configurarPusher() {
       forceTLS: true
     });
     pusherInstancia = pusher;
+    let _garcomPusherJaConectou = false;
     pusher.connection.bind('connected', () => {
       console.log('✅ Conectado ao Pusher com sucesso!');
       atualizarIconeSom();
-      carregarMesas();
+      if (_garcomPusherJaConectou || (Date.now() - _lastMesasLoadedAt > 3000)) {
+        carregarMesas();
+      }
+      _garcomPusherJaConectou = true;
     });
 
     pusher.connection.bind('error', function(err) {
@@ -2508,6 +2515,7 @@ async function carregarMenu() {
 
 let isFetchingMesas = false;
 let carregarMesasTimeout = null;
+let _lastMesasLoadedAt = 0;
 
 async function carregarMesas(forcar = false) {
   if (isFetchingMesas) return;
@@ -2523,6 +2531,7 @@ async function carregarMesas(forcar = false) {
     if (!res.ok) return; 
     const rawMesas = await res.json();
     if (Array.isArray(rawMesas)) {
+      _lastMesasLoadedAt = Date.now();
       balcaoMesaIdsGarcom = new Set(rawMesas.filter(isMesaBalcaoGarcom).map(m => String(m.id)));
       funcionarioMesaIdsGarcom = new Set(rawMesas.filter(m => !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '')).map(m => String(m.id)));
       mesas = rawMesas.filter(m => !isMesaBalcaoGarcom(m));
@@ -3872,7 +3881,7 @@ async function verItensDaMesa(isSilencioso = false) {
   if (!mesaAtual) return;
   if (!isSilencioso) showLoading(true, 'Carregando itens...');
   try {
-    const resPedido = await fetch(`/api/pedidos/mesa/${mesaAtual.id}?t=` + Date.now(), { cache: 'no-store' });
+    const resPedido = await fetch(`/api/pedidos/mesa/${mesaAtual.id}`, { cache: 'no-cache' });
     if (!resPedido.ok) throw new Error(`HTTP ${resPedido.status}`);
     pedidoAbertoNaMesa = await resPedido.json();
     if (!pedidoAbertoNaMesa || !pedidoAbertoNaMesa.id) {
@@ -3884,7 +3893,7 @@ async function verItensDaMesa(isSilencioso = false) {
     if (pedidoAbertoNaMesa.itens && Array.isArray(pedidoAbertoNaMesa.itens)) {
       itens = pedidoAbertoNaMesa.itens;
     } else {
-      const resItens = await fetch(`/api/pedidos/${pedidoAbertoNaMesa.id}/itens?t=` + Date.now(), { cache: 'no-store' });
+      const resItens = await fetch(`/api/pedidos/${pedidoAbertoNaMesa.id}/itens`, { cache: 'no-cache' });
       if (!resItens.ok) throw new Error(`HTTP ${resItens.status}`);
       itens = await resItens.json();
     }

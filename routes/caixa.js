@@ -1,4 +1,9 @@
 const express = require('express');
+const {
+  operationalCache,
+  invalidateCaixaCache,
+  sendJsonWithEtag
+} = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -17,9 +22,17 @@ module.exports = (ctx) => {
   // GET /api/caixa/status
   router.get('/status', ensureDbInitialized, async (req, res) => {
     try {
-      const result = await query("SELECT * FROM fluxo_caixa WHERE status = 'aberto' ORDER BY id DESC LIMIT 1");
-      const caixa = result.rows[0];
-      if (!caixa) return res.json(null);
+      const bypassCache = req.query.fresh === '1';
+      let cached = !bypassCache ? operationalCache.get('caixa_status') : undefined;
+      if (cached === undefined) {
+        const result = await query("SELECT * FROM fluxo_caixa WHERE status = 'aberto' ORDER BY id DESC LIMIT 1");
+        cached = { caixa: result.rows[0] || null };
+        operationalCache.set('caixa_status', cached, 5);
+      }
+      const caixa = cached.caixa;
+      if (!caixa) {
+        return sendJsonWithEtag(req, res, null, { cacheControl: 'private, no-cache' });
+      }
 
       let isUserAdmin = false;
       const token = req.headers.authorization?.split(' ')[1] || req.cookies.admin_token || req.cookies.token;
@@ -30,11 +43,8 @@ module.exports = (ctx) => {
         } catch (err) {}
       }
 
-      if (isUserAdmin) {
-        res.json(caixa);
-      } else {
-        res.json({ id: caixa.id, status: caixa.status, aberto: true });
-      }
+      const payload = isUserAdmin ? caixa : { id: caixa.id, status: caixa.status, aberto: true };
+      return sendJsonWithEtag(req, res, payload, { cacheControl: 'private, no-cache' });
     } catch (error) {
       res.status(500).json({ error: error.message });
     }
@@ -51,6 +61,7 @@ module.exports = (ctx) => {
       const spDate = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
       const dataLocal = spDate.getFullYear() + '-' + String(spDate.getMonth() + 1).padStart(2, '0') + '-' + String(spDate.getDate()).padStart(2, '0') + ' ' + String(spDate.getHours()).padStart(2, '0') + ':' + String(spDate.getMinutes()).padStart(2, '0') + ':' + String(spDate.getSeconds()).padStart(2, '0');
       await query("INSERT INTO fluxo_caixa (valor_inicial, status, data_abertura) VALUES (?, 'aberto', ?)", [valInicialNum, dataLocal]);
+      invalidateCaixaCache();
       await safePusherTrigger('garconnexpress', 'status-caixa-atualizado', { status: 'aberto' });
       await sendWhatsAppMessage(`💰 *CAIXA ABERTO*\n🕒 Horário: ${new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' })}\n💵 Valor Inicial: R$ ${Number(valInicialNum).toFixed(2)}`).catch(e => console.error('Erro Wpp:', e.message));
       res.json({ success: true });
@@ -68,6 +79,7 @@ module.exports = (ctx) => {
       const spDate = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
       const dataLocal = spDate.getFullYear() + '-' + String(spDate.getMonth() + 1).padStart(2, '0') + '-' + String(spDate.getDate()).padStart(2, '0') + ' ' + String(spDate.getHours()).padStart(2, '0') + ':' + String(spDate.getMinutes()).padStart(2, '0') + ':' + String(spDate.getSeconds()).padStart(2, '0');
       await query("UPDATE fluxo_caixa SET valor_final = ?, status = 'fechado', data_fechamento = ? WHERE id = ?", [valor_final, dataLocal, id]);
+      invalidateCaixaCache();
       await query("UPDATE codigos_acesso SET status = 'expirado' WHERE status = 'ativo'");
 
       // Limpa todas as comandas descartáveis livres (mesa e balcão) ao fechar o caixa (mantém mesas físicas fixas)
@@ -121,6 +133,7 @@ module.exports = (ctx) => {
       await query("INSERT INTO caixa_movimentacoes (caixa_id, tipo, valor, motivo) VALUES (?, ?, ?, ?)", [caixa_id, tipo, valNum, motivo || '']);
       const operador = tipo === 'sangria' ? '-' : '+';
       await query(`UPDATE fluxo_caixa SET total_dinheiro = total_dinheiro ${operador} ? WHERE id = ?`, [valNum, caixa_id]);
+      invalidateCaixaCache();
       await safePusherTrigger('garconnexpress', 'status-caixa-atualizado', { status: 'aberto' });
 
       const emoji = tipo === 'sangria' ? '📤' : '📥';
@@ -138,7 +151,7 @@ module.exports = (ctx) => {
     const { id } = req.params;
     try {
       const result = await query("SELECT * FROM caixa_movimentacoes WHERE caixa_id = ? ORDER BY data DESC", [id]);
-      res.json(result.rows);
+      return sendJsonWithEtag(req, res, result.rows, { cacheControl: 'private, no-cache' });
     } catch (error) {
       res.status(500).json({ error: error.message });
     }

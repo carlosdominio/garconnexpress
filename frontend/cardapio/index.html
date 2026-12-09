@@ -568,6 +568,7 @@
             
             // Fallback resiliente: só faz polling se o Pusher estiver desconectado/indisponível
             setInterval(() => {
+                if (document.hidden) return;
                 const pusherConectado = pusher && pusher.connection && pusher.connection.state === 'connected';
                 if (!pusherConectado) {
                     verificarCaixa();
@@ -689,7 +690,10 @@
             }
         }
 
+        let _ultimaVerificacaoCaixaAt = 0;
+
         async function verificarCaixa() {
+            _ultimaVerificacaoCaixaAt = Date.now();
             try { 
                 const [resCaixa, resCardapio] = await Promise.all([
                     fetch('/api/caixa/status'),
@@ -790,7 +794,7 @@
                 });
                 
                 pusher.connection.bind('connected', () => {
-                    if(!isClosingSession) verificarCaixa();
+                    if(!isClosingSession && (Date.now() - _ultimaVerificacaoCaixaAt >= 5000)) verificarCaixa();
                 });
                 
                 attachSessionBindings();

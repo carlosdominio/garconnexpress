@@ -533,6 +533,9 @@ const _churrascoAlertasRecentes = new Map();
 let _carregandoPedidosInFlight = null;
 let _recarregarPedidosPendente = false;
 let _pendenteVerificarNovosChurrasco = false;
+const _churrascoRetryDelays = [10000, 20000, 40000, 60000];
+let _churrascoRetryAttempt = 0;
+let _churrascoRetryTimeout = null;
 
 function jaAlertouPedidoRecentemente(chave, janelaMs = 8000) {
     if (!chave) return false;
@@ -584,6 +587,8 @@ async function carregarPedidos(opcoes = {}) {
     }
 
     _carregandoPedidosInFlight = (async () => {
+    clearTimeout(_churrascoRetryTimeout);
+    _churrascoRetryTimeout = null;
     try {
         const [caixaRes, pedidosRes] = await Promise.all([
             fetch('/api/caixa/status'),
@@ -596,6 +601,7 @@ async function carregarPedidos(opcoes = {}) {
         if (caixaRes.ok) {
             const caixa = await caixaRes.json();
             if (!caixa) {
+                _churrascoRetryAttempt = 0;
                 if (container) container.style.display = 'none';
                 if (closedScreen) closedScreen.style.display = 'flex';
                 if (header) header.style.display = 'none';
@@ -614,6 +620,7 @@ async function carregarPedidos(opcoes = {}) {
         document.body.style.overflow = '';
         
         if (pedidosRes.ok) {
+            if (caixaRes.ok) _churrascoRetryAttempt = 0;
             const itens = await pedidosRes.json();
             const itensValidos = Array.isArray(itens) ? itens : [];
 
@@ -659,7 +666,16 @@ async function carregarPedidos(opcoes = {}) {
         if (container && container.innerHTML.includes('Carregando pedidos...')) {
             renderizarPedidos([]);
         }
-        setTimeout(carregarPedidos, 5000);
+        clearTimeout(_churrascoRetryTimeout);
+        _churrascoRetryTimeout = null;
+        if (!document.hidden) {
+            const delay = _churrascoRetryDelays[Math.min(_churrascoRetryAttempt, _churrascoRetryDelays.length - 1)];
+            _churrascoRetryAttempt = Math.min(_churrascoRetryAttempt + 1, _churrascoRetryDelays.length - 1);
+            _churrascoRetryTimeout = setTimeout(() => {
+                _churrascoRetryTimeout = null;
+                if (!document.hidden) carregarPedidos();
+            }, delay);
+        }
     } finally {
         _primeiroCarregamentoChurrasco = false;
         _carregandoPedidosInFlight = null;
@@ -1280,18 +1296,21 @@ async function configurarPusher() {
 
         canal.bind('status-caixa-atualizado', (data) => {
             console.log('📢 Status do Caixa atualizado:', data);
-            verificarCaixa();
             if (churrasqueiroPausado) {
+                verificarCaixa();
                 console.log('⏸️ [Churrasqueiro] Alerta de caixa suprimido: Churrasqueiro em PAUSA (fora da fila).');
                 return;
             }
-            if (data.status === 'fechado') {
+            if (data && data.status === 'fechado') {
+                verificarCaixa();
                 if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
                 dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa foi fechado! Bom descanso.", 'error');
-            } else if (data.status === 'aberto') {
+            } else if (data && data.status === 'aberto') {
                 tocarCampainha();
                 dispararToastSistema('status-caixa-atualizado', { status: 'ABERTO' }, "O caixa foi aberto! Bom trabalho.", 'success');
                 carregarPedidos();
+            } else {
+                verificarCaixa();
             }
         });
 
@@ -1931,11 +1950,15 @@ document.addEventListener('visibilitychange', () => {
   if (isNativeApp && (document.visibilityState === 'visible' || document.visibilityState === 'hidden')) {
     limparNotificacoesNativas();
   }
+  if (document.visibilityState === 'visible' && localStorage.getItem('churrasqueiro_token') && localStorage.getItem('churrasqueiro_logado') && !churrasqueiroPausado) {
+    agendarCarregarPedidos();
+  }
 });
 
 setInterval(atualizarCronometros, 1000);
 let _churrascoPollTicks = 0;
 setInterval(() => {
+    if (document.hidden) return;
     _churrascoPollTicks++;
     const pusherConectado = typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state === 'connected';
     if (!pusherConectado || (_churrascoPollTicks % 3 === 0)) {
@@ -2046,7 +2069,7 @@ async function verificarVersaoSistema() {
         const baseVersao = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:')
             ? API_BASE_URL
             : '';
-        const res = await fetch(`${baseVersao}/api/versao?_t=${Date.now()}`, { cache: 'no-store' });
+        const res = await fetch(`${baseVersao}/api/versao`);
         if (!res.ok) return;
         const data = await res.json();
         if (data && data.versao) {
@@ -2071,7 +2094,10 @@ async function verificarVersaoSistema() {
     }
 }
 verificarVersaoSistema();
-setInterval(verificarVersaoSistema, 5 * 60 * 1000);
+setInterval(() => {
+    if (document.hidden) return;
+    verificarVersaoSistema();
+}, 5 * 60 * 1000);
 
 document.addEventListener('click', () => {
     if (audioDesbloqueado) return;

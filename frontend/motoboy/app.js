@@ -334,7 +334,10 @@ const App = {
         localStorage.setItem('audio_unlocked', 'true');
 
         this.verificarVersaoSistema();
-        setInterval(() => this.verificarVersaoSistema(), 5 * 60 * 1000);
+        setInterval(() => {
+            if (document.hidden) return;
+            this.verificarVersaoSistema();
+        }, 5 * 60 * 1000);
 
         if (isNativeApp) {
             verificarAtualizacaoApk('motoboy');
@@ -354,7 +357,7 @@ const App = {
         const CLIENT_VERSION = '4.0.0';
         if (this._recarregandoPorVersao) return;
         try {
-            const res = await fetch(`${API_BASE_URL}/api/versao?_t=${new Date().getTime()}`, { cache: 'no-store' });
+            const res = await fetch(`${API_BASE_URL}/api/versao`);
             if (!res.ok) return;
             const data = await res.json();
             if (data && data.versao) {
@@ -911,20 +914,31 @@ const App = {
                     if (!this._appListenersRegistrados) {
                         this._appListenersRegistrados = true;
                         // Sincroniza status e limpa notificações ao mudar visibilidade do app (primeiro/segundo plano)
+                        let _lastAppResumeTs = 0;
+                        let _appResumeInFlight = null;
                         const handleAppStateResume = async () => {
-                            exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
-                            try {
-                                await this.clearNotifications();
-                                await App.checkCaixaStatus();
-                                const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-                                if (App.state.caixaAberto && !isPausadoAtual) {
-                                    await App.loadPedidos();
+                            const agora = Date.now();
+                            if (_appResumeInFlight) return _appResumeInFlight;
+                            if (agora - _lastAppResumeTs < 3000) return;
+                            _lastAppResumeTs = agora;
+
+                            _appResumeInFlight = (async () => {
+                                exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
+                                try {
+                                    await this.clearNotifications();
+                                    await App.checkCaixaStatus();
+                                    const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                                    if (App.state.caixaAberto && !isPausadoAtual) {
+                                        await App.loadPedidos();
+                                    }
+                                } catch (err) {
+                                    console.warn('⚠️ Falha ao sincronizar Motoboy ao retomar tela:', err);
+                                } finally {
+                                    _appResumeInFlight = null;
+                                    setTimeout(() => ocultarTelaCarregamentoSistema(), 300);
                                 }
-                            } catch (err) {
-                                console.warn('⚠️ Falha ao sincronizar Motoboy ao retomar tela:', err);
-                            } finally {
-                                setTimeout(() => ocultarTelaCarregamentoSistema(), 300);
-                            }
+                            })();
+                            return _appResumeInFlight;
                         };
 
                         document.addEventListener('visibilitychange', async () => {

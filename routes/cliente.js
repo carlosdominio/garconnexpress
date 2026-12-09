@@ -1,4 +1,5 @@
 const express = require('express');
+const { getMenuImageMap } = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -135,20 +136,24 @@ module.exports = (ctx) => {
 
       const pedidoIds = pedidosSessao.map(p => p.id);
       const placeholders = pedidoIds.map(() => '?').join(',');
-      const imgExprCli = typeof getSqlMenuImagemExpr === 'function'
-        ? getSqlMenuImagemExpr('m.imagem', 'm.id')
-        : "CASE WHEN m.imagem LIKE 'data:%' THEN ('/api/menu/' || CAST(m.id AS TEXT) || '/imagem/' || CAST(LENGTH(m.imagem) AS TEXT)) ELSE m.imagem END";
-      const itens = (await query(`
-        SELECT pi.*, m.nome as menu_nome, ${imgExprCli} as menu_imagem, m.preco as menu_preco
-        FROM pedido_itens pi
-        JOIN menu m ON pi.menu_id = m.id
-        WHERE pi.pedido_id IN (${placeholders})
-        AND pi.status != 'cancelado'
-        ORDER BY pi.id DESC
-      `, pedidoIds)).rows;
-      if (typeof normalizarUrlImagemMenu === 'function') {
-        itens.forEach(r => normalizarUrlImagemMenu(r, req, 'menu_imagem'));
-      }
+      const [itensRes, imgMap] = await Promise.all([
+        query(`
+          SELECT pi.*, m.nome as menu_nome, m.preco as menu_preco
+          FROM pedido_itens pi
+          JOIN menu m ON pi.menu_id = m.id
+          WHERE pi.pedido_id IN (${placeholders})
+          AND pi.status != 'cancelado'
+          ORDER BY pi.id DESC
+        `, pedidoIds),
+        getMenuImageMap(query)
+      ]);
+      const itens = itensRes.rows;
+      itens.forEach(r => {
+        r.menu_imagem = imgMap.get(String(r.menu_id)) || null;
+        if (typeof normalizarUrlImagemMenu === 'function') {
+          normalizarUrlImagemMenu(r, req, 'menu_imagem');
+        }
+      });
 
       const ultimoPedido = pedidosSessao[pedidosSessao.length - 1];
       const temPendente = pedidosSessao.some(p => p.status === 'rascunho') || itens.some(i => i.status === 'rascunho');

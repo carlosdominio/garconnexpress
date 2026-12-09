@@ -4,6 +4,7 @@ const {
   normalizarDataIsoUtc,
   resumirSetoresItens
 } = require('../utils/setores');
+const { sendJsonWithEtag } = require('../utils/cache');
 
 module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, checkAndNotifyDelayedOrders, isAdmin, isAuthenticated, isPostgres) => {
   const router = express.Router();
@@ -224,7 +225,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
 
   async function limparComandasOrfasEmBackground() {
     const agora = Date.now();
-    if (limpandoComandas || (agora - ultimaLimpezaComandas < 300000)) return;
+    if (limpandoComandas || (agora - ultimaLimpezaComandas < 600000)) return;
     limpandoComandas = true;
     ultimaLimpezaComandas = agora;
     try {
@@ -235,6 +236,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         comandasLivre = await query("SELECT id, numero, tipo, is_comanda FROM mesas WHERE status = 'livre' AND (COALESCE(is_comanda, 0) = 1 OR tipo = 'comanda' OR tipo = 'balcao' OR LOWER(CAST(numero AS TEXT)) LIKE 'comanda%' OR LOWER(CAST(numero AS TEXT)) LIKE 'balc%') ORDER BY id ASC");
       }
       let limpouAlguma = false;
+      const paraVerificar = [];
 
       for (const c of (comandasLivre.rows || [])) {
         const numTrim = String(c.numero || '').trim();
@@ -243,53 +245,98 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
           await query("UPDATE mesas SET is_comanda = 0, tipo = 'mesa' WHERE id = ?", [c.id]);
           continue;
         }
-        // Para comandas descartáveis:
-        const ativos = await query("SELECT id FROM pedidos WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status NOT IN ('entregue', 'cancelado', 'rascunho')", [c.id]);
-        const rascunhos = await query("SELECT id FROM pedidos WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status = 'rascunho'", [c.id]);
-        const codigos = await query("SELECT id FROM codigos_acesso WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status = 'ativo'", [c.id]);
-        const finalizados = await query("SELECT id FROM pedidos WHERE CAST(mesa_id AS TEXT) = CAST(? AS TEXT) AND status IN ('entregue', 'cancelado')", [c.id]);
+        paraVerificar.push(c);
+      }
 
-        const temAtivos = (ativos.rows || []).length > 0;
-        const temRascunhos = (rascunhos.rows || []).length > 0;
-        const temCodigos = (codigos.rows || []).length > 0;
-        const temFinalizados = (finalizados.rows || []).length > 0;
+      if (paraVerificar.length > 0) {
+        const idsStr = [...new Set(paraVerificar.map(c => String(c.id)))];
+        const placeholders = idsStr.map(() => '?').join(', ');
 
-        if (!temAtivos && !temRascunhos && !temCodigos) {
-          let deveExcluir = false;
+        const [pedidosBatch, codigosBatch] = await Promise.all([
+          query(
+            `SELECT DISTINCT CAST(mesa_id AS TEXT) AS mesa_id_txt, status
+             FROM pedidos
+             WHERE CAST(mesa_id AS TEXT) IN (${placeholders})`,
+            idsStr
+          ),
+          query(
+            `SELECT DISTINCT CAST(mesa_id AS TEXT) AS mesa_id_txt
+             FROM codigos_acesso
+             WHERE CAST(mesa_id AS TEXT) IN (${placeholders}) AND status = 'ativo'`,
+            idsStr
+          )
+        ]);
 
-          if (temFinalizados) {
-            // Teve pedidos e todos foram entregues ou cancelados -> exclui imediatamente
-            deveExcluir = true;
+        const ativosSet = new Set();
+        const rascunhosSet = new Set();
+        const finalizadosSet = new Set();
+        for (const r of (pedidosBatch.rows || [])) {
+          const mid = String(r.mesa_id_txt);
+          const st = r.status;
+          if (!st) continue;
+          if (st === 'rascunho') {
+            rascunhosSet.add(mid);
+          } else if (st === 'entregue' || st === 'cancelado') {
+            finalizadosSet.add(mid);
           } else {
-            // Comanda criada sem nenhum item:
-            // Exclui se foi criada há mais de 5 minutos ou se não tem timestamp registrado (antigas órfãs)
-            let criadoHaMinutos = 999;
-            if (c.created_at) {
-              try {
-                let dStr = String(c.created_at);
-                if (!dStr.endsWith('Z') && dStr.includes('-') && dStr.includes(':')) {
-                  dStr = dStr.replace(' ', 'T') + 'Z';
+            ativosSet.add(mid);
+          }
+        }
+
+        const codigosSet = new Set(
+          (codigosBatch.rows || []).map(r => String(r.mesa_id_txt))
+        );
+
+        const idsParaExcluir = [];
+        for (const c of paraVerificar) {
+          const cidStr = String(c.id);
+          const temAtivos = ativosSet.has(cidStr);
+          const temRascunhos = rascunhosSet.has(cidStr);
+          const temCodigos = codigosSet.has(cidStr);
+          const temFinalizados = finalizadosSet.has(cidStr);
+
+          if (!temAtivos && !temRascunhos && !temCodigos) {
+            let deveExcluir = false;
+
+            if (temFinalizados) {
+              // Teve pedidos e todos foram entregues ou cancelados -> exclui imediatamente
+              deveExcluir = true;
+            } else {
+              // Comanda criada sem nenhum item:
+              // Exclui se foi criada há mais de 5 minutos ou se não tem timestamp registrado (antigas órfãs)
+              let criadoHaMinutos = 999;
+              if (c.created_at) {
+                try {
+                  let dStr = String(c.created_at);
+                  if (!dStr.endsWith('Z') && dStr.includes('-') && dStr.includes(':')) {
+                    dStr = dStr.replace(' ', 'T') + 'Z';
+                  }
+                  const d = new Date(dStr);
+                  const agoraD = new Date();
+                  const diffMs = agoraD.getTime() - d.getTime();
+                  if (!isNaN(diffMs)) {
+                    criadoHaMinutos = Math.max(0, Math.floor(diffMs / 60000));
+                  }
+                } catch (e) {
+                  criadoHaMinutos = 999;
                 }
-                const d = new Date(dStr);
-                const agoraD = new Date();
-                const diffMs = agoraD.getTime() - d.getTime();
-                if (!isNaN(diffMs)) {
-                  criadoHaMinutos = Math.max(0, Math.floor(diffMs / 60000));
-                }
-              } catch (e) {
-                criadoHaMinutos = 999;
+              }
+
+              if (criadoHaMinutos >= 5) {
+                deveExcluir = true;
               }
             }
 
-            if (criadoHaMinutos >= 5) {
-              deveExcluir = true;
+            if (deveExcluir) {
+              idsParaExcluir.push(c.id);
             }
           }
+        }
 
-          if (deveExcluir) {
-            await query("DELETE FROM mesas WHERE id = ?", [c.id]);
-            limpouAlguma = true;
-          }
+        if (idsParaExcluir.length > 0) {
+          const delPlaceholders = idsParaExcluir.map(() => '?').join(', ');
+          await query(`DELETE FROM mesas WHERE id IN (${delPlaceholders})`, idsParaExcluir);
+          limpouAlguma = true;
         }
       }
 
@@ -304,12 +351,6 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
   }
 
   router.get('/', ensureDbInitialized, isAuthenticated, async (req, res) => { 
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-    if (typeof checkAndNotifyDelayedOrders === 'function') {
-      checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro background em checkAndNotifyDelayedOrders:', err.message));
-    }
     // Dispara a limpeza de comandas órfãs em segundo plano (não bloqueia a resposta das mesas)
     limparComandasOrfasEmBackground().catch(() => {});
     try {
@@ -476,7 +517,7 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         return String(a.numero || '').localeCompare(String(b.numero || ''));
       });
 
-      res.json(mesasRows);
+      return sendJsonWithEtag(req, res, mesasRows, { cacheControl: 'private, no-cache' });
     } catch (error) { 
       console.error('❌ ERRO EM GET /api/mesas:', error);
       res.status(500).json({ error: error.message }); 

@@ -285,6 +285,7 @@ function aplicarAtualizacaoIncrementalEstoqueAdmin(stocks) {
     }
   });
   if (!alterou) return;
+  invalidarCacheMenuAdmin();
   if (abaAtiva === 'configuracoes') {
     exibirMenuConfig();
   }
@@ -1168,7 +1169,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Carrega configurações de versão e verifica versão do sistema
   carregarVersaoApp();
   verificarVersaoSistema();
-  setInterval(verificarVersaoSistema, 5 * 60 * 1000);
+  setInterval(() => {
+    if (document.hidden) return;
+    verificarVersaoSistema();
+  }, 5 * 60 * 1000);
 });
 
 let recargaEmAndamento = false;
@@ -1218,7 +1222,7 @@ function executarRecargaPorAtualizacao(novaVersao) {
 
 async function verificarVersaoSistema() {
   try {
-    const res = await fetch('/api/versao?_t=' + Date.now(), { cache: 'no-store' });
+    const res = await fetch('/api/versao');
     if (!res.ok) return;
     const data = await res.json();
     if (data && data.versao) {
@@ -2119,7 +2123,7 @@ async function iniciarPainelAdmin() {
   // Define o estado inicial padrão
   abaAtiva = 'ativos';
   subAbaAtiva = 'garcom';
-  switchTab('ativos'); 
+  switchTab('ativos', { skipFetch: true }); 
   switchSubTab('garcom');
 
   await carregarConfigCategoriasCozinha(); 
@@ -2131,7 +2135,10 @@ async function iniciarPainelAdmin() {
   carregarStatusCardapio();
   carregarStatusMesasCompartilhadas();
   carregarStatusWhatsApp(); 
-  setInterval(carregarStatusWhatsApp, 300000); // Sincroniza o status da conexão a cada 5 minutos
+  setInterval(() => {
+    if (document.hidden) return;
+    carregarStatusWhatsApp();
+  }, 300000); // Sincroniza o status da conexão a cada 5 minutos
 
   // Listener para sincronizar o estado da aba assim que o iframe do WhatsApp carregar
   const zapIframe = document.getElementById('whatsapp-iframe');
@@ -2619,7 +2626,7 @@ function limparBuscaWhatsApp() {
 }
 window.limparBuscaWhatsApp = limparBuscaWhatsApp;
 
-async function switchTab(tab) {
+async function switchTab(tab, opcoes = {}) {
   // Se está na aba de lançamento com itens no carrinho e quer sair para outra aba
   if (abaAtiva === 'lancar' && tab !== 'lancar' && carrinhoLancar && carrinhoLancar.length > 0) {
     const continuar = await perguntarAcaoAoTrocarAbaComCarrinho(tab);
@@ -2742,7 +2749,7 @@ async function switchTab(tab) {
   // Restaura a posição do scroll para evitar pulos
   window.scrollTo(0, scrollPos);
 
-  if (tab === 'ativos') carregarPedidos();
+  if (tab === 'ativos' && !opcoes.skipFetch) carregarPedidos();
   else if (tab === 'historico') carregarHistorico();
   else if (tab === 'configuracoes') {
     carregarDadosConfig();
@@ -3151,6 +3158,7 @@ async function registrarMovimentacao() {
     document.getElementById('mov-motivo').value = '';
     
     // Recarrega relatórios
+    invalidarCacheMenuAdmin();
     await carregarRelatoriosEstoque();
   } catch (err) {
     console.warn('⚠️ Erro ao registrar movimentação:', err.message);
@@ -4533,6 +4541,41 @@ async function confirmarFechamentoCaixa() {
   }
 }
 
+let _menuAdminInFlight = null;
+let _menuAdminCacheData = null;
+let _menuAdminCacheTs = 0;
+
+function invalidarCacheMenuAdmin() {
+  _menuAdminCacheData = null;
+  _menuAdminCacheTs = 0;
+}
+
+async function fetchMenuAdminDeduplicado(forcar = false) {
+  const agora = Date.now();
+  if (!forcar && _menuAdminCacheData && (agora - _menuAdminCacheTs) < 5000) {
+    return _menuAdminCacheData;
+  }
+  if (!forcar && _menuAdminInFlight) {
+    return await _menuAdminInFlight;
+  }
+  const reqPromise = (async () => {
+    const res = await fetch('/api/menu?admin=true');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    _menuAdminCacheData = data;
+    _menuAdminCacheTs = Date.now();
+    return data;
+  })();
+  _menuAdminInFlight = reqPromise;
+  try {
+    return await reqPromise;
+  } finally {
+    if (_menuAdminInFlight === reqPromise) {
+      _menuAdminInFlight = null;
+    }
+  }
+}
+
 async function carregarDadosConfig() {
   await Promise.all([exibirMesasConfig(), exibirGarconsConfig(), exibirMenuConfig(), exibirConfigCategoriasCozinha(), exibirConfigCategoriasChurrasco(), exibirConfigOrdemCategorias()]);
 }
@@ -4568,7 +4611,7 @@ async function exibirConfigOrdemCategorias() {
 
   try {
     const [resMenu, resOrdem] = await Promise.all([
-      fetch('/api/menu?admin=true').then(r => r.json()).catch(() => []),
+      fetchMenuAdminDeduplicado().catch(() => []),
       fetch('/api/config/ordem-categorias').then(r => r.json()).catch(() => [])
     ]);
 
@@ -4697,8 +4740,7 @@ async function exibirConfigCategoriasCozinha() {
 
   try {
     // Busca todas as categorias existentes no menu
-    const resMenu = await fetch('/api/menu?admin=true');
-    const menu = await resMenu.json();
+    const menu = await fetchMenuAdminDeduplicado();
     const categorias = [...new Set(menu.map(item => item.categoria.trim().toUpperCase()))].sort();
 
     // Busca as categorias configuradas para a cozinha
@@ -4787,8 +4829,7 @@ async function exibirConfigCategoriasChurrasco() {
   }
 
   try {
-    const resMenu = await fetch('/api/menu?admin=true');
-    const menu = await resMenu.json();
+    const menu = await fetchMenuAdminDeduplicado();
     const categorias = [...new Set(menu.map(item => item.categoria.trim().toUpperCase()))].sort();
 
     await carregarConfigCategoriasChurrasco();
@@ -6103,9 +6144,9 @@ async function exibirMenuConfig() {
   if (!container) return;
 
   try {
-    const res = await fetch('/api/menu?admin=true');
-    if (!res.ok) return;
-    cardapio = await res.json(); // Atualiza variável global
+    const dadosMenu = await fetchMenuAdminDeduplicado();
+    if (!Array.isArray(dadosMenu)) return;
+    cardapio = dadosMenu; // Atualiza variável global
     renderizarListaMenuConfig(true); // Popula o select de categorias na primeira vez
   } catch (e) {
     console.error("Erro ao carregar cardápio admin:", e);
@@ -7482,13 +7523,15 @@ async function carregarPedidos() {
   } catch (error) { console.error(error); }
 }
 
-async function atualizarModaisAdminAbertosEmTempoReal() {
-  // 1. Modal de Edição / Visualização do Pedido (#modal-edicao)
+async function atualizarModaisAdminAbertosEmTempoReal(opcoes = {}) {
+  const apenasCronometro = Boolean(opcoes && opcoes.apenasCronometro);
+  if (!apenasCronometro) {
+    // 1. Modal de Edição / Visualização do Pedido (#modal-edicao)
   const modalEdicao = document.getElementById('modal-edicao');
   if (modalEdicao && modalEdicao.style.display === 'flex' && pedidoEmEdicao && pedidoEmEdicao.id) {
     const pedId = pedidoEmEdicao.id;
     try {
-      const resItens = await fetch(`/api/pedidos/${pedId}/itens?t=` + Date.now());
+      const resItens = await fetch(`/api/pedidos/${pedId}/itens`, { cache: 'no-cache' });
       if (resItens.ok) {
         const novosItens = (await resItens.json()) || [];
         
@@ -7594,7 +7637,7 @@ async function atualizarModaisAdminAbertosEmTempoReal() {
             fecharModalOpcoes();
             return;
           }
-          const resItens = await fetch(`/api/pedidos/${pAtual.id}/itens?t=` + Date.now());
+          const resItens = await fetch(`/api/pedidos/${pAtual.id}/itens`, { cache: 'no-cache' });
           if (resItens.ok) {
             if (pedidosCanceladosRecentemente.has(Number(pAtual.id)) || !pedidoEmOpcoes || pedidoEmOpcoes.id != pAtual.id) {
               fecharModalOpcoes();
@@ -7613,8 +7656,6 @@ async function atualizarModaisAdminAbertosEmTempoReal() {
                 pAtual.itens = novosItens;
                 abrirModalOpcoes(pAtual.id);
               }
-            } else {
-              atualizarCronometrosModaisAdmin();
             }
           }
         } else {
@@ -7624,6 +7665,9 @@ async function atualizarModaisAdminAbertosEmTempoReal() {
       } catch(e){}
     }
   }
+  }
+
+  atualizarCronometrosModaisAdmin();
 
   // 3. Modal de Mesa Aguardando Cliente (#modal-mesa-aguardando)
   const modalMesaAguardando = document.getElementById('modal-mesa-aguardando');
@@ -7639,10 +7683,14 @@ async function atualizarModaisAdminAbertosEmTempoReal() {
 }
 
 let intervalModalAdminAutoRefresh = null;
+let _modalAdminAutoRefreshTicks = 0;
 
 function iniciarAutoRefreshModalAdmin() {
   if (intervalModalAdminAutoRefresh) return;
+  _modalAdminAutoRefreshTicks = 0;
   intervalModalAdminAutoRefresh = setInterval(() => {
+    if (document.hidden) return;
+
     const modalEdicao = document.getElementById('modal-edicao');
     const modalOpcoes = document.getElementById('modal-opcoes-mesa');
     const modalMesaAguardando = document.getElementById('modal-mesa-aguardando');
@@ -7652,7 +7700,12 @@ function iniciarAutoRefreshModalAdmin() {
     const isAguardandoAberto = modalMesaAguardando && modalMesaAguardando.style.display === 'flex';
 
     if (isEdicaoAberto || isOpcoesAberto || isAguardandoAberto) {
-      atualizarModaisAdminAbertosEmTempoReal();
+      _modalAdminAutoRefreshTicks++;
+      const pusherConectado = (typeof pusherInstancia !== 'undefined' && pusherInstancia && pusherInstancia.connection && pusherInstancia.connection.state === 'connected') ||
+        (typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state === 'connected');
+      const intervaloTicks = pusherConectado ? 8 : 4; // 20s com Pusher conectado, 10s se desconectado
+      const deveSincronizarHttp = (_modalAdminAutoRefreshTicks % intervaloTicks === 0);
+      atualizarModaisAdminAbertosEmTempoReal({ apenasCronometro: !deveSincronizarHttp });
     } else {
       pararAutoRefreshModalAdmin();
     }
@@ -7664,6 +7717,7 @@ function pararAutoRefreshModalAdmin() {
     clearInterval(intervalModalAdminAutoRefresh);
     intervalModalAdminAutoRefresh = null;
   }
+  _modalAdminAutoRefreshTicks = 0;
 }
 
 function atualizarContadorAtivos() {
@@ -11403,8 +11457,8 @@ function calcularTrocoMultiPag(index, valorCota) {
 }
 
 async function carregarCardapio() {
-  const res = await fetch('/api/menu?admin=true');
-  cardapio = await res.json();
+  invalidarCacheMenuAdmin();
+  cardapio = await fetchMenuAdminDeduplicado(true);
   const select = document.getElementById('menu-select');
   if (select) {
     const cardapioAtivo = cardapio.filter(i => i.visivel !== false && i.visivel !== 0);
@@ -12428,9 +12482,12 @@ async function configurarPusher() {
         setTimeout(async () => {
           // Recarrega a variável global cardapio forçando bypass de qualquer cache
           try {
+            invalidarCacheMenuAdmin();
             const res = await fetch('/api/menu?admin=true&t=' + Date.now());
             if (res.ok) {
               cardapio = await res.json();
+              _menuAdminCacheData = cardapio;
+              _menuAdminCacheTs = Date.now();
 
               // Se estiver na aba de configurações, redesenha a lista
               if (abaAtiva === 'configuracoes') {
@@ -17326,7 +17383,10 @@ async function pingWhatsAppBot() {
 pingWhatsAppBot();
 
 // Agenda os próximos pings para rodarem a cada 5 minutos
-setInterval(pingWhatsAppBot, 5 * 60 * 1000);
+setInterval(() => {
+  if (document.hidden) return;
+  pingWhatsAppBot();
+}, 5 * 60 * 1000);
 
 // ==========================================
 // LÓGICA DO WIDGET DE CHAT FLUTUANTE DO WHATSAPP
@@ -17441,6 +17501,8 @@ async function inicializarWhatsAppWidget() {
                     dot.style.border = '1.5px solid #075e54';
                 }
                 if (txt) txt.innerText = 'Online (Tempo Real)';
+                iniciarPollingChatsWidget();
+                if (waWidgetActiveJid) iniciarPollingMensagensWidget(waWidgetActiveJid);
                 carregarWidgetChats();
             });
 
@@ -17449,6 +17511,8 @@ async function inicializarWhatsAppWidget() {
                 const txt = document.getElementById('wa-widget-status-text');
                 if (dot) dot.style.background = '#ef4444';
                 if (txt) txt.innerText = 'Desconectado (Reconectando...)';
+                iniciarPollingChatsWidget();
+                if (waWidgetActiveJid) iniciarPollingMensagensWidget(waWidgetActiveJid);
             });
 
             waWidgetSocket.on('new_msg', (data) => {
@@ -17557,11 +17621,17 @@ async function inicializarWhatsAppWidget() {
 
     carregarWidgetChats();
 
-    // Polling redundante em segundo plano para manter a lista e os badges atualizados (cada 6 segundos)
+    // Polling redundante em segundo plano para manter a lista e os badges atualizados (30s com socket ativo, 15s se desconectado)
+    iniciarPollingChatsWidget();
+}
+
+function iniciarPollingChatsWidget() {
     if (waWidgetChatsPollInterval) clearInterval(waWidgetChatsPollInterval);
+    const intervaloChats = (waWidgetSocket && waWidgetSocket.connected) ? 30000 : 15000;
     waWidgetChatsPollInterval = setInterval(() => {
+        if (document.hidden) return;
         carregarWidgetChats(true);
-    }, 6000);
+    }, intervaloChats);
 }
 
 async function carregarWidgetChats(isBackground = false) {
@@ -17730,37 +17800,8 @@ async function abrirConversaWidget(chat) {
     atualizarModoAtendimentoTela(chat.atendimentoManual);
     zerarNotificacoesChat(chat.jid);
 
-    // Limpa qualquer polling anterior ativo
-    if (waWidgetPollInterval) {
-        clearInterval(waWidgetPollInterval);
-    }
-
-    // Polling de fallback em segundo plano a cada 3 segundos
-    waWidgetPollInterval = setInterval(async () => {
-        if (waWidgetActiveJid === chat.jid) {
-            try {
-                const res = await fetch(`${waWidgetBotBaseUrl}/api/chats/${chat.jid}/messages?token=${waWidgetBotToken}`);
-                if (res.ok) {
-                    const messages = await res.json();
-                    const mc = document.getElementById('wa-widget-messages-container');
-                    if (mc) {
-                        // Se era o indicador de carregamento, limpa
-                        if (mc.innerHTML.includes('fa-spinner')) {
-                            mc.innerHTML = '';
-                        }
-                        if (messages.length === 0 && mc.children.length === 0) {
-                            mc.innerHTML = `<div style="text-align: center; font-size: 0.75rem; color: #748897; background: #ffeaa7; padding: 6px 12px; border-radius: 8px; margin: 10px auto; max-width: 80%;">Sem mensagens no histórico. Digite abaixo para iniciar!</div>`;
-                        } else {
-                            // Se houver mensagens novas, adiciona na tela sem duplicar
-                            messages.forEach(msg => adicionarMensagemWidgetNaTela(msg, true));
-                        }
-                    }
-                }
-            } catch (e) {
-                console.warn('Erro ao atualizar histórico em background:', e.message);
-            }
-        }
-    }, 3000);
+    // Polling de fallback em segundo plano (15s com socket conectado, 6s se desconectado)
+    iniciarPollingMensagensWidget(chat.jid);
 
     try {
         const res = await fetch(`${waWidgetBotBaseUrl}/api/chats/${chat.jid}/messages?token=${waWidgetBotToken}`);
@@ -17800,6 +17841,41 @@ function voltarParaListaChats() {
     if (chatEl) chatEl.style.display = 'none';
     if (listEl) listEl.style.display = 'flex';
     carregarWidgetChats();
+}
+
+function iniciarPollingMensagensWidget(jid) {
+    if (waWidgetPollInterval) {
+        clearInterval(waWidgetPollInterval);
+        waWidgetPollInterval = null;
+    }
+    if (!jid) return;
+    const intervaloMsgs = (waWidgetSocket && waWidgetSocket.connected) ? 15000 : 6000;
+    waWidgetPollInterval = setInterval(async () => {
+        if (document.hidden) return;
+        if (waWidgetActiveJid === jid) {
+            try {
+                const res = await fetch(`${waWidgetBotBaseUrl}/api/chats/${jid}/messages?token=${waWidgetBotToken}`);
+                if (res.ok) {
+                    const messages = await res.json();
+                    const mc = document.getElementById('wa-widget-messages-container');
+                    if (mc) {
+                        // Se era o indicador de carregamento, limpa
+                        if (mc.innerHTML.includes('fa-spinner')) {
+                            mc.innerHTML = '';
+                        }
+                        if (messages.length === 0 && mc.children.length === 0) {
+                            mc.innerHTML = `<div style="text-align: center; font-size: 0.75rem; color: #748897; background: #ffeaa7; padding: 6px 12px; border-radius: 8px; margin: 10px auto; max-width: 80%;">Sem mensagens no histórico. Digite abaixo para iniciar!</div>`;
+                        } else {
+                            // Se houver mensagens novas, adiciona na tela sem duplicar
+                            messages.forEach(msg => adicionarMensagemWidgetNaTela(msg, true));
+                        }
+                    }
+                }
+            } catch (e) {
+                console.warn('Erro ao atualizar histórico em background:', e.message);
+            }
+        }
+    }, intervaloMsgs);
 }
 
 let waWidgetMsgToDelete = null;

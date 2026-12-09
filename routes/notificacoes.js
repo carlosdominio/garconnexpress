@@ -4,6 +4,12 @@ const {
   verificarDisponibilidadeCadastroSubscribe,
   removerPushSubscriptionsUsuario
 } = require('../utils/pushEligibility');
+const {
+  getCachedSistemaConfigMap,
+  invalidateSistemaConfigCache,
+  invalidatePushSubsCache,
+  sendJsonWithEtag
+} = require('../utils/cache');
 
 const FCM_DEFAULTS = [
   { evento: 'novo_pedido', tituloPadrao: '🍕 NOVO PEDIDO RECEBIDO!', corpoPadrao: 'Mesa {mesa} fez um novo pedido (#{pedido_id}).', label: 'Novo Pedido', destinatario: 'garcom', variaveis: ['mesa', 'cliente', 'itens', 'pedido_id'] },
@@ -101,6 +107,7 @@ module.exports = (ctx) => {
       } else {
         await execSub(query);
       }
+      invalidatePushSubsCache();
 
       res.status(201).json({ success: true });
     } catch (error) {
@@ -136,6 +143,7 @@ module.exports = (ctx) => {
       } else {
         await execSub(query);
       }
+      invalidatePushSubsCache();
       res.status(201).json({ success: true });
     } catch (error) {
       console.error("Erro ao salvar inscrição motoboy:", error);
@@ -170,6 +178,7 @@ module.exports = (ctx) => {
       } else {
         await execSub(query);
       }
+      invalidatePushSubsCache();
       res.status(201).json({ success: true });
     } catch (error) {
       console.error("Erro ao salvar inscrição cozinha:", error);
@@ -185,9 +194,13 @@ module.exports = (ctx) => {
   // POST /api/fcm-config/listar
   router.post('/fcm-config/listar', ensureDbInitialized, isAdmin, async (req, res) => {
     try {
-      const configData = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'fcm_%'")).rows;
-      const configMap = {};
-      for (const r of configData) configMap[r.chave] = r.valor;
+      const configMap = await getCachedSistemaConfigMap(
+        query,
+        'fcm_listar',
+        "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'fcm_%'",
+        [],
+        60
+      );
 
       const sistema = FCM_DEFAULTS.map(d => ({
         ...d,
@@ -209,7 +222,9 @@ module.exports = (ctx) => {
       const { templates } = req.body;
       if (!templates || !Array.isArray(templates)) return res.json({ success: false, error: 'Templates inválidos' });
       
+      const changedKeys = [];
       for (const t of templates) {
+        changedKeys.push(`fcm_title_${t.evento}`, `fcm_body_${t.evento}`, `fcm_sound_${t.evento}`);
         if (t.restaurar) {
           if (isPostgres) {
             await query("DELETE FROM sistema_config WHERE chave = $1 OR chave = $2 OR chave = $3", [`fcm_title_${t.evento}`, `fcm_body_${t.evento}`, `fcm_sound_${t.evento}`]);
@@ -229,6 +244,7 @@ module.exports = (ctx) => {
           }
         }
       }
+      if (changedKeys.length > 0) invalidateSistemaConfigCache(...changedKeys);
       res.json({ success: true });
     } catch (error) { 
       res.json({ success: false, error: 'Erro ao salvar configurações do sistema', detalhes: error.message }); 
@@ -289,6 +305,7 @@ module.exports = (ctx) => {
       } else {
         await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('fcm_custom_events', ?)", [valorFinal]);
       }
+      invalidateSistemaConfigCache('fcm_custom_events');
 
       res.json({ success: true, lista });
     } catch (error) { 
@@ -299,11 +316,13 @@ module.exports = (ctx) => {
   // GET /api/toast-config/listar
   router.get('/toast-config/listar', ensureDbInitialized, async (req, res) => {
     try {
-      const configRows = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'toast_%'")).rows;
-      const configMap = {};
-      for (const r of configRows) {
-        configMap[r.chave] = r.valor;
-      }
+      const configMap = await getCachedSistemaConfigMap(
+        query,
+        'toast_listar',
+        "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'toast_%'",
+        [],
+        60
+      );
 
       const templates = TOAST_DEFAULTS.map(d => {
         const customText = configMap[`toast_text_${d.evento}`];
@@ -317,7 +336,7 @@ module.exports = (ctx) => {
         };
       });
 
-      res.json({ success: true, templates });
+      return sendJsonWithEtag(req, res, { success: true, templates }, { cacheControl: 'private, no-cache' });
     } catch (error) {
       res.json({ success: false, error: 'Falha ao buscar configurações de Toasts', detalhes: error.message });
     }
@@ -329,9 +348,11 @@ module.exports = (ctx) => {
       const { templates } = req.body;
       if (!templates || !Array.isArray(templates)) return res.json({ success: false, error: 'Templates inválidos' });
 
+      const changedKeys = [];
       for (const t of templates) {
         const activeVal = t.ativo !== false ? 'true' : 'false';
         const soundVal = t.som !== false ? 'true' : 'false';
+        changedKeys.push(`toast_text_${t.evento}`, `toast_enabled_${t.evento}`, `toast_sound_${t.evento}`);
         if (isPostgres) {
           await query("INSERT INTO sistema_config (chave, valor) VALUES ($1, $2) ON CONFLICT(chave) DO UPDATE SET valor = EXCLUDED.valor", [`toast_text_${t.evento}`, t.texto || '']);
           await query("INSERT INTO sistema_config (chave, valor) VALUES ($1, $2) ON CONFLICT(chave) DO UPDATE SET valor = EXCLUDED.valor", [`toast_enabled_${t.evento}`, activeVal]);
@@ -342,6 +363,7 @@ module.exports = (ctx) => {
           await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES (?, ?)", [`toast_sound_${t.evento}`, soundVal]);
         }
       }
+      if (changedKeys.length > 0) invalidateSistemaConfigCache(...changedKeys);
       if (typeof safePusherTrigger !== 'undefined') {
         await safePusherTrigger('garconnexpress', 'toast-config-atualizado', {});
       }
@@ -360,6 +382,7 @@ module.exports = (ctx) => {
       } else {
         await query("DELETE FROM sistema_config WHERE chave = ? OR chave = ? OR chave = ?", [`toast_text_${evento}`, `toast_enabled_${evento}`, `toast_sound_${evento}`]);
       }
+      invalidateSistemaConfigCache(`toast_text_${evento}`, `toast_enabled_${evento}`, `toast_sound_${evento}`);
       if (typeof safePusherTrigger !== 'undefined') {
         await safePusherTrigger('garconnexpress', 'toast-config-atualizado', {});
       }

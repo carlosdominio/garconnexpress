@@ -699,7 +699,7 @@
                     section.innerHTML += `
                         <div class="menu-item">
                             <div class="item-img-container">
-                                ${i.imagem ? `<img src="${i.imagem}" class="item-img" onerror="this.onerror=null;this.src='https://placehold.co/100x100?text=${i.nome[0]}'">` : `<div class="item-placeholder">${i.nome[0]}</div>`}
+                                ${i.imagem ? `<img src="${i.imagem}" class="item-img" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='https://placehold.co/100x100?text=${i.nome[0]}'">` : `<div class="item-placeholder">${i.nome[0]}</div>`}
                                 ${emPromo ? '<div class="promo-badge">PROMOÇÃO</div>' : ''}
                             </div>
                             <div class="item-info">

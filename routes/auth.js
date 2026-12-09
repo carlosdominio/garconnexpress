@@ -1,5 +1,6 @@
 const express = require('express');
 const { removerPushSubscriptionsUsuario } = require('../utils/pushEligibility');
+const { invalidateGarconsCache } = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -154,6 +155,7 @@ module.exports = (ctx) => {
           await query("UPDATE garcons SET is_online = ?, last_assigned_at = ? WHERE id = ?", [isPostgres ? true : 1, agora, garcom.id]).catch(() => {});
         });
         await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [estadoPausaReal ? 1 : 0, String(garcom.id), String(garcom.usuario)]).catch(() => {});
+        invalidateGarconsCache();
 
         garcom.pausado = estadoPausaReal;
         garcom.is_online = true;

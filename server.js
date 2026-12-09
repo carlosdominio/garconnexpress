@@ -43,6 +43,19 @@ const {
   removerPushSubscriptionsUsuario,
   expandAppTypes
 } = require('./utils/pushEligibility');
+const {
+  operationalCache,
+  invalidateSistemaConfigCache,
+  getCachedSistemaConfig,
+  getCachedSistemaConfigMap,
+  invalidateMenuCache,
+  getMenuImageMap,
+  invalidatePushSubsCache,
+  invalidateCaixaCache,
+  invalidateGarconsCache,
+  sendJsonWithEtag,
+  isTransientPgError
+} = require('./utils/cache');
 
 // Configuração de ambiente
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -251,9 +264,11 @@ app.use((req, res, next) => {
 });
 app.use(cookieParser());
 
-// Log global de todas as requisições (antes do ensureDbInitialized para garantir ordem correta nos logs)
+// Log global de todas as requisições (habilitado apenas com DEBUG_HTTP_LOGS=true para reduzir ingestão de logs)
 app.use((req, res, next) => {
-  console.log(`📡 [${new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' })}] ${req.method} ${req.url} - Origin: ${req.headers.origin}`);
+  if (process.env.DEBUG_HTTP_LOGS === 'true') {
+    console.log(`📡 [${new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' })}] ${req.method} ${req.url} - Origin: ${req.headers.origin}`);
+  }
   next();
 });
 
@@ -266,9 +281,11 @@ app.use('/api/', ensureDbInitialized);
 // --- CONFIGURAÇÕES DE CARDAPIO E DELIVERY (CONTROLE INDEPENDENTE) ---
 app.get('/api/configs/cardapio-status', ensureDbInitialized, async (req, res) => {
   try {
-    const result = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_aberto'");
-    const status = result.rows && result.rows.length > 0 ? result.rows[0].valor === 'true' : true; // Por padrao é true
-    res.json({ cardapio_aberto: status });
+    const val = await getCachedSistemaConfig(query, 'cardapio_aberto', 60);
+    const status = val !== null ? val === 'true' : true; // Por padrao é true
+    return sendJsonWithEtag(req, res, { cardapio_aberto: status }, {
+      cacheControl: 'public, max-age=15, s-maxage=30, stale-while-revalidate=60'
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -283,7 +300,7 @@ app.post('/api/configs/cardapio-toggle', ensureDbInitialized, isAdmin, async (re
     } else {
       await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('cardapio_aberto', ?)", [valor]);
     }
-    
+    invalidateSistemaConfigCache('cardapio_aberto');
     await safePusherTrigger('garconnexpress', 'cardapio-status-atualizado', { cardapio_aberto: enabled });
     res.json({ success: true, cardapio_aberto: enabled });
   } catch (error) {
@@ -294,9 +311,11 @@ app.post('/api/configs/cardapio-toggle', ensureDbInitialized, isAdmin, async (re
 // --- CONFIGURAÇÃO: LIBERAR MESAS PARA TODOS OS GARÇONS NA FILA ---
 app.get('/api/configs/mesas-compartilhadas-status', ensureDbInitialized, async (req, res) => {
   try {
-    const result = await query("SELECT valor FROM sistema_config WHERE chave = 'mesas_compartilhadas_garcons'");
-    const status = result.rows && result.rows.length > 0 ? result.rows[0].valor === 'true' : false; // Padrão é false (modo estrito)
-    res.json({ mesas_compartilhadas: status });
+    const val = await getCachedSistemaConfig(query, 'mesas_compartilhadas_garcons', 60);
+    const status = val !== null ? val === 'true' : false; // Padrão é false (modo estrito)
+    return sendJsonWithEtag(req, res, { mesas_compartilhadas: status }, {
+      cacheControl: 'public, max-age=15, s-maxage=30, stale-while-revalidate=60'
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -311,7 +330,7 @@ app.post('/api/configs/mesas-compartilhadas-toggle', ensureDbInitialized, isAdmi
     } else {
       await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('mesas_compartilhadas_garcons', ?)", [valor]);
     }
-    
+    invalidateSistemaConfigCache('mesas_compartilhadas_garcons');
     await safePusherTrigger('garconnexpress', 'config-mesas-compartilhadas-atualizada', { mesas_compartilhadas: !!enabled });
     res.json({ success: true, mesas_compartilhadas: !!enabled });
   } catch (error) {
@@ -322,15 +341,18 @@ app.post('/api/configs/mesas-compartilhadas-toggle', ensureDbInitialized, isAdmi
 // --- AGENDAMENTO AUTOMÁTICO DO CARDÁPIO ---
 app.get('/api/configs/cardapio-horarios', ensureDbInitialized, async (req, res) => {
   try {
-    const rAuto = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_auto'");
-    const rAbrir = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_hora_abrir'");
-    const rFechar = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_hora_fechar'");
-    
-    res.json({
-      cardapio_auto: rAuto.rows && rAuto.rows.length > 0 ? rAuto.rows[0].valor === 'true' : false,
-      hora_abrir: rAbrir.rows && rAbrir.rows.length > 0 ? rAbrir.rows[0].valor : '',
-      hora_fechar: rFechar.rows && rFechar.rows.length > 0 ? rFechar.rows[0].valor : ''
-    });
+    const cfg = await getCachedSistemaConfigMap(
+      query,
+      'cardapio_horarios',
+      "SELECT chave, valor FROM sistema_config WHERE chave IN ('cardapio_auto', 'cardapio_hora_abrir', 'cardapio_hora_fechar')",
+      [],
+      60
+    );
+    return sendJsonWithEtag(req, res, {
+      cardapio_auto: cfg.cardapio_auto === 'true',
+      hora_abrir: cfg.cardapio_hora_abrir || '',
+      hora_fechar: cfg.cardapio_hora_fechar || ''
+    }, { cacheControl: 'private, no-cache' });
   } catch(e) {
     res.status(500).json({ error: e.message });
   }
@@ -350,6 +372,7 @@ app.post('/api/configs/cardapio-horarios', ensureDbInitialized, isAdmin, async (
     await salvar('cardapio_auto', auto ? 'true' : 'false');
     await salvar('cardapio_hora_abrir', hora_abrir || '');
     await salvar('cardapio_hora_fechar', hora_fechar || '');
+    invalidateSistemaConfigCache('cardapio_auto', 'cardapio_hora_abrir', 'cardapio_hora_fechar');
     
     if(auto) {
        verificarHorarioCardapio(hora_abrir, hora_fechar); 
@@ -388,6 +411,7 @@ async function verificarHorarioCardapio(hora_abrir, hora_fechar) {
         } else {
             await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('cardapio_aberto', ?)", [valor]);
         }
+        invalidateSistemaConfigCache('cardapio_aberto');
         
         if (typeof safePusherTrigger !== 'undefined') {
             await safePusherTrigger('garconnexpress', 'cardapio-status-atualizado', { cardapio_aberto: deveEstarAberto });
@@ -406,16 +430,15 @@ if (!process.env.VERCEL) {
 
       // 2. Horário do Cardápio Automático
       try {
-          const rAuto = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_auto'");
-          if (!rAuto.rows || rAuto.rows.length === 0 || rAuto.rows[0].valor !== 'true') return;
-
-          const rAbrir = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_hora_abrir'");
-          const rFechar = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_hora_fechar'");
-          
-          const hora_abrir = rAbrir.rows && rAbrir.rows.length > 0 ? rAbrir.rows[0].valor : null;
-          const hora_fechar = rFechar.rows && rFechar.rows.length > 0 ? rFechar.rows[0].valor : null;
-          
-          verificarHorarioCardapio(hora_abrir, hora_fechar);
+          const cfg = await getCachedSistemaConfigMap(
+            query,
+            'cardapio_horarios',
+            "SELECT chave, valor FROM sistema_config WHERE chave IN ('cardapio_auto', 'cardapio_hora_abrir', 'cardapio_hora_fechar')",
+            [],
+            60
+          );
+          if (cfg.cardapio_auto !== 'true') return;
+          verificarHorarioCardapio(cfg.cardapio_hora_abrir || null, cfg.cardapio_hora_fechar || null);
       } catch(e) { }
   }, 60000);
 }
@@ -519,9 +542,11 @@ app.get('/api/cron/cardapio', async (req, res) => {
 
 app.get('/api/configs/delivery-status', ensureDbInitialized, async (req, res) => {
   try {
-    const result = await query("SELECT valor FROM sistema_config WHERE chave = 'delivery_aberto'");
-    const status = result.rows && result.rows.length > 0 ? result.rows[0].valor === 'true' : true;
-    res.json({ delivery_aberto: status });
+    const val = await getCachedSistemaConfig(query, 'delivery_aberto', 60);
+    const status = val !== null ? val === 'true' : true;
+    return sendJsonWithEtag(req, res, { delivery_aberto: status }, {
+      cacheControl: 'public, max-age=15, s-maxage=30, stale-while-revalidate=60'
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -536,7 +561,7 @@ app.post('/api/configs/delivery-toggle', ensureDbInitialized, isAdmin, async (re
     } else {
       await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('delivery_aberto', ?)", [valor]);
     }
-    
+    invalidateSistemaConfigCache('delivery_aberto');
     await safePusherTrigger('garconnexpress', 'delivery-status-atualizado', { delivery_aberto: enabled });
     res.json({ success: true, delivery_aberto: enabled });
   } catch (error) {
@@ -624,22 +649,11 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
   }
 });
 
-// Cache simples para configurações
-let configCache = {
-  whatsapp_enabled: null,
-  lastUpdate: 0
-};
-
+// Cache simples para configurações via node-cache
 async function isWhatsAppEnabled() {
-  const now = Date.now();
-  if (configCache.whatsapp_enabled !== null && (now - configCache.lastUpdate < 60000)) {
-    return configCache.whatsapp_enabled;
-  }
   try {
-    const config = await query("SELECT valor FROM sistema_config WHERE chave = 'whatsapp_enabled'");
-    configCache.whatsapp_enabled = config.rows[0]?.valor === 'true';
-    configCache.lastUpdate = now;
-    return configCache.whatsapp_enabled;
+    const val = await getCachedSistemaConfig(query, 'whatsapp_enabled', 60);
+    return val === 'true';
   } catch (e) {
     return true; // Default
   }
@@ -691,9 +705,9 @@ async function sendWhatsAppMessage(text, targetNumber = null, pedidoId = 9999) {
       numbersList = [targetNumber];
     } else {
       try {
-        const configNums = await query("SELECT valor FROM sistema_config WHERE chave = 'whatsapp_notify_numbers'");
-        if (configNums.rows && configNums.rows.length > 0 && configNums.rows[0].valor) {
-          numbersList = configNums.rows[0].valor.split(',').map(n => n.trim()).filter(Boolean);
+        const valNums = await getCachedSistemaConfig(query, 'whatsapp_notify_numbers', 60);
+        if (valNums) {
+          numbersList = valNums.split(',').map(n => n.trim()).filter(Boolean);
         }
       } catch (dbErr) {
         console.warn('⚠️ [WhatsApp] Não foi possível buscar número no banco:', dbErr.message);
@@ -717,8 +731,8 @@ async function sendWhatsAppMessage(text, targetNumber = null, pedidoId = 9999) {
 
       let webVersion = '4.0.0';
       try {
-        const vRow = (await query("SELECT valor FROM sistema_config WHERE chave = 'config_web_version'")).rows[0];
-        if (vRow && vRow.valor) webVersion = vRow.valor;
+        const vVal = await getCachedSistemaConfig(query, 'config_web_version', 60);
+        if (vVal) webVersion = vVal;
       } catch(e) {}
 
       // Se for notificação para o contato do admin, inclui o cabeçalho Notificação Painel - V.{versão}
@@ -845,8 +859,8 @@ if (isPostgres) {
       },
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
-      max: process.env.VERCEL ? 10 : 15, // Permite conexões suficientes no pooler para transações e consultas simultâneas
-      idleTimeoutMillis: process.env.VERCEL ? 3000 : 30000, 
+      max: process.env.VERCEL ? 5 : 15, // Limite equilibrado no pooler para reduzir churn de conexões em serverless
+      idleTimeoutMillis: process.env.VERCEL ? 15000 : 30000,
       connectionTimeoutMillis: 15000, // Timeout de 15s para garantir resposta do Supabase sob alta demanda
       allowExitOnIdle: process.env.VERCEL ? true : false,
     });
@@ -919,14 +933,16 @@ async function query(text, params) {
   };
 
   try {
-    // Para Postgres, usa retry automático em caso de timeout
+    // Para Postgres, usa retry automático SOMENTE em erros transientes de rede/conexão/timeout (nunca em coluna inexistente/sintaxe)
     if (isPostgres) {
-      return await retryWithDelay(executeQuery, 3, 500);
+      return await retryWithDelay(executeQuery, 3, 500, isTransientPgError);
     } else {
       return await executeQuery();
     }
   } catch (err) {
-    console.error('DATABASE ERROR:', err.message);
+    if (isTransientPgError(err)) {
+      console.error('DATABASE ERROR:', err.message);
+    }
     throw err;
   }
 }
@@ -1055,6 +1071,15 @@ async function safePusherTrigger(channel, event, data) {
     // Calcula previamente se é para a cozinha ou churrasco para injetar no websocket
     let enviaCozinha = false;
     let enviaChurrasco = false;
+    let cachedPedidoItensIds = null;
+    const getPedidoItensIdsOnce = async (pedidoIdVal, ignoreProntos = false) => {
+      if (cachedPedidoItensIds !== null && !ignoreProntos) return cachedPedidoItensIds;
+      const statusClause = ignoreProntos ? "('pronto', 'entregue', 'servido', 'cancelado')" : "('entregue', 'servido', 'cancelado')";
+      const r = await query(`SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(COALESCE(status, 'pendente')) NOT IN ${statusClause}`, [pedidoIdVal]);
+      const ids = (r.rows || []).map(i => i.menu_id);
+      if (!ignoreProntos) cachedPedidoItensIds = ids;
+      return ids;
+    };
     if (event === 'novo-pedido' || event === 'pedido-cancelado' || event === 'status-atualizado') {
       const pId = data.pedido_id || data.id || (data.pedido ? data.pedido.id : null);
       if (pId) {
@@ -1067,8 +1092,7 @@ async function safePusherTrigger(channel, event, data) {
               enviaCozinha = await checkTemItemCozinha(itensIds);
             } else {
               try {
-                const itensRes = await query("SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(status) NOT IN ('entregue', 'servido', 'cancelado')", [pId]);
-                const ids = itensRes.rows.map(i => i.menu_id);
+                const ids = await getPedidoItensIdsOnce(pId, false);
                 enviaCozinha = await checkTemItemCozinha(ids);
               } catch (e) {
                 enviaCozinha = false;
@@ -1083,8 +1107,7 @@ async function safePusherTrigger(channel, event, data) {
               enviaChurrasco = await checkTemItemChurrasco(itensIds);
             } else {
               try {
-                const itensRes = await query("SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(status) NOT IN ('entregue', 'servido', 'cancelado')", [pId]);
-                const ids = itensRes.rows.map(i => i.menu_id);
+                const ids = await getPedidoItensIdsOnce(pId, false);
                 enviaChurrasco = await checkTemItemChurrasco(ids);
               } catch (e) {
                 enviaChurrasco = false;
@@ -1097,9 +1120,7 @@ async function safePusherTrigger(channel, event, data) {
             enviaChurrasco = Boolean(data.para_churrasco);
           } else {
             try {
-              // Só notifica cozinha ou churrasco se havia itens pendentes (em preparo, ou seja, NÃO estavam prontos/entregues)
-              const itensCancelados = (await query("SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(COALESCE(status, 'pendente')) NOT IN ('pronto', 'entregue', 'servido', 'cancelado')", [pId])).rows;
-              const itensIds = itensCancelados.map(i => i.menu_id);
+              const itensIds = await getPedidoItensIdsOnce(pId, true);
               enviaCozinha = itensIds.length > 0 ? await checkTemItemCozinha(itensIds) : false;
               enviaChurrasco = itensIds.length > 0 ? await checkTemItemChurrasco(itensIds) : false;
             } catch (e) {
@@ -1129,12 +1150,8 @@ async function safePusherTrigger(channel, event, data) {
           const pId = data.pedido_id || data.id || (data.pedido ? (data.pedido.id || data.pedido.pedido_id) : '');
           if (pId) {
             try {
-              const statusIgnorados = (event === 'pedido-cancelado') ? "('pronto', 'entregue', 'servido', 'cancelado')" : "('entregue', 'servido', 'cancelado')";
-              const itensRes = await query(`SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(COALESCE(status, 'pendente')) NOT IN ${statusIgnorados}`, [pId]);
-              if (itensRes.rows && itensRes.rows.length > 0) {
-                const menuIds = itensRes.rows.map(i => i.menu_id);
-                enviaCozinha = await checkTemItemCozinha(menuIds);
-              }
+              const menuIds = await getPedidoItensIdsOnce(pId, event === 'pedido-cancelado');
+              if (menuIds.length > 0) enviaCozinha = await checkTemItemCozinha(menuIds);
             } catch (err) {
               console.error("Erro ao verificar itens da cozinha para push:", err);
             }
@@ -1147,12 +1164,8 @@ async function safePusherTrigger(channel, event, data) {
           const pId = data.pedido_id || data.id || (data.pedido ? (data.pedido.id || data.pedido.pedido_id) : '');
           if (pId) {
             try {
-              const statusIgnorados = (event === 'pedido-cancelado') ? "('pronto', 'entregue', 'servido', 'cancelado')" : "('entregue', 'servido', 'cancelado')";
-              const itensRes = await query(`SELECT menu_id FROM pedido_itens WHERE pedido_id = ? AND LOWER(COALESCE(status, 'pendente')) NOT IN ${statusIgnorados}`, [pId]);
-              if (itensRes.rows && itensRes.rows.length > 0) {
-                const menuIds = itensRes.rows.map(i => i.menu_id);
-                enviaChurrasco = await checkTemItemChurrasco(menuIds);
-              }
+              const menuIds = await getPedidoItensIdsOnce(pId, event === 'pedido-cancelado');
+              if (menuIds.length > 0) enviaChurrasco = await checkTemItemChurrasco(menuIds);
             } catch (err) {
               console.error("Erro ao verificar itens do churrasco para push:", err);
             }
@@ -1165,9 +1178,13 @@ async function safePusherTrigger(channel, event, data) {
         const mesaRaw = data.mesa_numero || (data.pedido ? data.pedido.mesa_numero : 'BALCÃO');
         const mesaFormatada = formatarNomeMesaOuComanda(mesaRaw, isComFlag ? 1 : 0);
  
-        const configData = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'fcm_title_%' OR chave LIKE 'fcm_body_%' OR chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_motoboy', 'config_som_churrasco')")).rows;
-        const configMap = {};
-        for (const r of configData) configMap[r.chave] = r.valor;
+        const configMap = await getCachedSistemaConfigMap(
+          query,
+          'fcm_push',
+          "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'fcm_title_%' OR chave LIKE 'fcm_body_%' OR chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_motoboy', 'config_som_churrasco')",
+          [],
+          60
+        );
 
         // Recupera ou busca itens do pedido para montar o resumo inteligente nas notificações
         let listaItensPush = data.itens;
@@ -1641,7 +1658,7 @@ async function safePusherTrigger(channel, event, data) {
                };
                console.log(`📡 [Push Dispatch][WebPush] event=${event} pId=${pId || '-'} app=${targetApp} subId=${sub.id} garcom_id=${sub.garcom_id} endpoint=${String(sub.endpoint).slice(0, 32)}...`);
                pushPromises.push(
-                 webpush.sendNotification(pushSubscription, payload).catch(e => { if (e.statusCode === 410 || e.statusCode === 404 || e.message.includes('unexpected response code') || e.message.includes('unsubscribed')) { console.log('Removendo endpoint inativo (WebPush)'); query('DELETE FROM push_subscriptions WHERE endpoint = ?', [sub.endpoint]).catch(err => console.error(err.message)); } })
+                 webpush.sendNotification(pushSubscription, payload).catch(e => { if (e.statusCode === 410 || e.statusCode === 404 || e.message.includes('unexpected response code') || e.message.includes('unsubscribed')) { console.log('Removendo endpoint inativo (WebPush)'); query('DELETE FROM push_subscriptions WHERE endpoint = ?', [sub.endpoint]).then(() => invalidatePushSubsCache()).catch(err => console.error(err.message)); } })
                );
             } else {
                // Tratamento para Token Nativo (Capacitor/Firebase SDK)
@@ -1757,6 +1774,7 @@ async function safePusherTrigger(channel, event, data) {
                           if (error.code === 'messaging/invalid-registration-token' || error.code === 'messaging/registration-token-not-registered') {
                              console.log('🗑️ Removendo token FCM inativo:', sub.endpoint);
                              await query("DELETE FROM push_subscriptions WHERE id = ?", [sub.id]);
+                             invalidatePushSubsCache();
                           }
                         })
                     );
@@ -1815,6 +1833,7 @@ app.post('/api/subscribe', isAuthenticated, async (req, res) => {
       await tx("INSERT INTO push_subscriptions (garcom_id, endpoint, p256dh, auth, app_type, is_native, pausado) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [garcomId, subscription.endpoint, p256dh, auth, appType, isNative, pausado]);
     });
+    invalidatePushSubsCache();
 
     res.status(201).json({ success: true });
   } catch (error) {
@@ -1848,6 +1867,7 @@ app.post('/api/subscribe-motoboy', isAuthenticated, async (req, res) => {
       });
       await tx("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'motoboy', ?, ?)", [garcomId, endpoint, isNative, pausado]);
     });
+    invalidatePushSubsCache();
 
     res.status(201).json({ success: true });
   } catch (error) {
@@ -1881,6 +1901,7 @@ app.post('/api/subscribe-cozinha', isAuthenticated, async (req, res) => {
       });
       await tx("INSERT INTO push_subscriptions (garcom_id, endpoint, app_type, is_native, pausado) VALUES (?, ?, 'cozinha', ?, ?)", [garcomId, endpoint, isNative, pausado]);
     });
+    invalidatePushSubsCache();
     res.status(201).json({ success: true });
   } catch (error) {
     console.error("Erro ao salvar inscrição cozinha:", error);
@@ -1892,7 +1913,7 @@ app.post('/api/subscribe-cozinha', isAuthenticated, async (req, res) => {
 let lastDelayedCheckMemory = 0;
 async function checkAndNotifyDelayedOrders() {
   const agoraMem = Date.now();
-  if (agoraMem - lastDelayedCheckMemory < 60000) {
+  if (agoraMem - lastDelayedCheckMemory < 180000) {
     return;
   }
   lastDelayedCheckMemory = agoraMem;
@@ -1901,7 +1922,7 @@ async function checkAndNotifyDelayedOrders() {
     const rCheck = await query("SELECT valor FROM sistema_config WHERE chave = 'last_delayed_check'");
     const lastCheckTime = rCheck.rows && rCheck.rows.length > 0 ? parseInt(rCheck.rows[0].valor) || 0 : 0;
     
-    if (agora - lastCheckTime < 120000) { // Checa no máximo 1 vez a cada 2 minutos globalmente
+    if (agora - lastCheckTime < 180000) { // Checa no máximo 1 vez a cada 3 minutos globalmente
       return;
     }
     
@@ -1915,26 +1936,46 @@ async function checkAndNotifyDelayedOrders() {
   }
   
   try {
-    // 1. Busca pedidos ativos ainda pendentes de notificação de atraso (geral ou por setor)
-    const activeOrdersRes = await query(`
-      SELECT p.id, p.garcom_id, p.mesa_id, p.is_comanda, p.is_funcionario, p.funcionario_nome,
-             COALESCE(NULLIF(p.mesa_numero, ''), m.numero) as mesa_numero,
-             m.tipo as m_mesa_tipo, m.is_comanda as m_is_comanda,
-             CAST(p.created_at AS TEXT) as created_str,
-             COALESCE(p.notificado_atraso, 0) as notificado_atraso,
-             COALESCE(p.notificado_atraso_cozinha, 0) as notificado_atraso_cozinha,
-             COALESCE(p.notificado_atraso_churrasco, 0) as notificado_atraso_churrasco
-      FROM pedidos p
-      LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
-      WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho', 'servido', 'aguardando_fechamento')
-        AND LOWER(COALESCE(CAST(p.is_funcionario AS TEXT), '0')) NOT IN ('1', 'true', 't')
-        AND LOWER(COALESCE(m.tipo, '')) != 'funcionario'
-        AND (
-          COALESCE(p.notificado_atraso, 0) = 0
-          OR COALESCE(p.notificado_atraso_cozinha, 0) = 0
-          OR COALESCE(p.notificado_atraso_churrasco, 0) = 0
-        )
-    `);
+    // 1. Busca em paralelo apenas pendências que possam estar atrasadas (ANTES de ler configs/push_subscriptions)
+    const [activeOrdersRes, delayedClosureRes, delayedAcessoRes] = await Promise.all([
+      query(`
+        SELECT p.id, p.garcom_id, p.mesa_id, p.is_comanda, p.is_funcionario, p.funcionario_nome,
+               COALESCE(NULLIF(p.mesa_numero, ''), m.numero) as mesa_numero,
+               m.tipo as m_mesa_tipo, m.is_comanda as m_is_comanda,
+               CAST(p.created_at AS TEXT) as created_str,
+               COALESCE(p.notificado_atraso, 0) as notificado_atraso,
+               COALESCE(p.notificado_atraso_cozinha, 0) as notificado_atraso_cozinha,
+               COALESCE(p.notificado_atraso_churrasco, 0) as notificado_atraso_churrasco
+        FROM pedidos p
+        LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT))
+        WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho', 'servido', 'aguardando_fechamento')
+          AND LOWER(COALESCE(CAST(p.is_funcionario AS TEXT), '0')) NOT IN ('1', 'true', 't')
+          AND LOWER(COALESCE(m.tipo, '')) != 'funcionario'
+          AND (
+            COALESCE(p.notificado_atraso, 0) = 0
+            OR COALESCE(p.notificado_atraso_cozinha, 0) = 0
+            OR COALESCE(p.notificado_atraso_churrasco, 0) = 0
+          )
+      `),
+      query("SELECT p.id, p.garcom_id, (SELECT CAST(id AS TEXT) FROM garcons WHERE usuario = p.garcom_id OR CAST(id AS TEXT) = p.garcom_id LIMIT 1) as garcom_pk, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, m.tipo as m_mesa_tipo, p.solicitou_fechamento FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho') AND (p.status = 'aguardando_fechamento' OR p.solicitou_fechamento = TRUE OR p.solicitou_fechamento = 'true') AND p.fechamento_solicitado_em IS NOT NULL AND (p.notificado_atraso_fechamento = 0 OR p.notificado_atraso_fechamento IS NULL)"),
+      query(`
+        SELECT ca.id, ca.mesa_id, ca.codigo, CAST(ca.criado_at AS TEXT) as criado_str, m.numero as mesa_numero, m.garcom_id,
+               (SELECT CAST(id AS TEXT) FROM garcons WHERE usuario = m.garcom_id OR CAST(id AS TEXT) = m.garcom_id LIMIT 1) as garcom_pk
+        FROM codigos_acesso ca
+        JOIN mesas m ON CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT)
+        WHERE ca.status = 'ativo' 
+          AND m.status = 'ocupada'
+          AND COALESCE(m.tipo, 'mesa') != 'balcao'
+          AND LOWER(CAST(m.numero AS TEXT)) NOT LIKE 'balc%'
+          AND LOWER(CAST(m.numero AS TEXT)) NOT LIKE 'comanda balc%'
+          AND (ca.notificado_atraso_registro = 0 OR ca.notificado_atraso_registro IS NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM pedidos p 
+            WHERE CAST(p.mesa_id AS TEXT) = CAST(ca.mesa_id AS TEXT)
+              AND p.status NOT IN ('entregue', 'cancelado', 'rascunho')
+          )
+      `)
+    ]);
 
     const now = new Date();
     const delayedOrders = activeOrdersRes.rows.filter(p => {
@@ -1949,9 +1990,32 @@ async function checkAndNotifyDelayedOrders() {
       return diffMinutes >= 10;
     });
 
-    const configData = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'fcm_title_%' OR chave LIKE 'fcm_body_%' OR chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_motoboy', 'config_som_churrasco')")).rows;
-    const configMap = {};
-    for (const r of configData) configMap[r.chave] = r.valor;
+    const delayedClosures = delayedClosureRes.rows.filter(p => {
+      let dateStr = p.fechamento_str || '';
+      if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
+      const requestedAt = new Date(dateStr);
+      return ((now - requestedAt) / 60000) >= 5;
+    });
+
+    const delayedAcessos = delayedAcessoRes.rows.filter(ca => {
+      let dateStr = ca.criado_str || '';
+      if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
+      const createdAt = new Date(dateStr);
+      return ((now - createdAt) / 60000) >= 5;
+    });
+
+    // Curto-circuito: se não há nenhum atraso, evita consultar sistema_config e push_subscriptions
+    if (delayedOrders.length === 0 && delayedClosures.length === 0 && delayedAcessos.length === 0) {
+      return;
+    }
+
+    const configMap = await getCachedSistemaConfigMap(
+      query,
+      'fcm_push',
+      "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'fcm_title_%' OR chave LIKE 'fcm_body_%' OR chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_motoboy', 'config_som_churrasco')",
+      [],
+      60
+    );
 
     const resolveAtrasoTemplate = (evt, defaultT, defaultB, mesaFormatada, pId, limiteMinutos = 10) => {
       const altEvt = evt.replace(/-/g, '_');
@@ -1979,18 +2043,10 @@ async function checkAndNotifyDelayedOrders() {
       return { title: mapVars(t, false), body: mapVars(b, true) };
     };
 
-    // 2. Busca inscrições push de dispositivos com status atualizado do colaborador
+    // 2. Busca inscrições push de dispositivos com status atualizado do colaborador (via cache)
     const subs = await fetchPushSubscriptionsWithStatus(query);
 
     // === NOVAS NOTIFICACOES: FECHAMENTO ATRASADO / AGUARDANDO CLIENTE ===
-    const delayedClosureRes = await query("SELECT p.id, p.garcom_id, (SELECT CAST(id AS TEXT) FROM garcons WHERE usuario = p.garcom_id OR CAST(id AS TEXT) = p.garcom_id LIMIT 1) as garcom_pk, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, m.tipo as m_mesa_tipo, p.solicitou_fechamento FROM pedidos p LEFT JOIN mesas m ON CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) WHERE p.status NOT IN ('entregue', 'cancelado', 'rascunho') AND (p.status = 'aguardando_fechamento' OR p.solicitou_fechamento = TRUE OR p.solicitou_fechamento = 'true') AND p.fechamento_solicitado_em IS NOT NULL AND (p.notificado_atraso_fechamento = 0 OR p.notificado_atraso_fechamento IS NULL)");
-    const delayedClosures = delayedClosureRes.rows.filter(p => {
-      // Força a string a ser tratada como UTC adicionando o Z, assim previne o driver pg de usar o fuso local da máquina na Vercel
-      let dateStr = p.fechamento_str || '';
-      if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
-      const requestedAt = new Date(dateStr);
-      return ((now - requestedAt) / 60000) >= 5;
-    });
 
     for (const p of delayedClosures) {
       const isDeliveryOrder = p.garcom_id === 'DELIVERY';
@@ -2106,33 +2162,6 @@ async function checkAndNotifyDelayedOrders() {
     }
 
     // === NOVAS NOTIFICACOES: MESA EM AGUARDANDO CLIENTE SEM PEDIDO ATRASADA ===
-    // Buscamos códigos de acesso ativos que foram gerados há mais de 5 minutos, onde o status da mesa seja 'ocupada'
-    // e que NÃO possuam nenhum pedido (rascunho ou ativo) criado após a geração do código
-    const delayedAcessoRes = await query(`
-      SELECT ca.id, ca.mesa_id, ca.codigo, CAST(ca.criado_at AS TEXT) as criado_str, m.numero as mesa_numero, m.garcom_id,
-             (SELECT CAST(id AS TEXT) FROM garcons WHERE usuario = m.garcom_id OR CAST(id AS TEXT) = m.garcom_id LIMIT 1) as garcom_pk
-      FROM codigos_acesso ca
-      JOIN mesas m ON CAST(ca.mesa_id AS TEXT) = CAST(m.id AS TEXT)
-      WHERE ca.status = 'ativo' 
-        AND m.status = 'ocupada'
-        AND COALESCE(m.tipo, 'mesa') != 'balcao'
-        AND LOWER(CAST(m.numero AS TEXT)) NOT LIKE 'balc%'
-        AND LOWER(CAST(m.numero AS TEXT)) NOT LIKE 'comanda balc%'
-        AND (ca.notificado_atraso_registro = 0 OR ca.notificado_atraso_registro IS NULL)
-        AND NOT EXISTS (
-          SELECT 1 FROM pedidos p 
-          WHERE CAST(p.mesa_id AS TEXT) = CAST(ca.mesa_id AS TEXT)
-            AND p.status NOT IN ('entregue', 'cancelado', 'rascunho')
-        )
-    `);
-
-    const delayedAcessos = delayedAcessoRes.rows.filter(ca => {
-      let dateStr = ca.criado_str || '';
-      if (!dateStr.endsWith('Z')) dateStr = dateStr.replace(' ', 'T') + 'Z';
-      const createdAt = new Date(dateStr);
-      return ((now - createdAt) / 60000) >= 5;
-    });
-
     for (const ca of delayedAcessos) {
       const mesaName = ca.mesa_numero ? (String(ca.mesa_numero).toUpperCase().includes('MESA') ? ca.mesa_numero : 'Mesa ' + ca.mesa_numero) : 'BALCAO';
       const updateRes = await query("UPDATE codigos_acesso SET notificado_atraso_registro = 1 WHERE id = ? AND (notificado_atraso_registro = 0 OR notificado_atraso_registro IS NULL)", [ca.id]);
@@ -2466,6 +2495,27 @@ async function checkAndNotifyDelayedOrders() {
 }
 
 async function checkAndSendScheduledFCM() {
+  // Verifica rapidamente via cache se há algum evento agendado vencido antes de adquirir lock no banco
+  try {
+    const rawEvents = await getCachedSistemaConfig(query, 'fcm_custom_events', 60);
+    if (!rawEvents) return;
+    const preLista = JSON.parse(rawEvents);
+    if (!Array.isArray(preLista) || preLista.length === 0) return;
+    const preNow = new Date();
+    const temPendente = preLista.some(ev => {
+      if (!ev || !ev.ativo || !ev.agendadoPara) return false;
+      let jaDisparadoHoje = false;
+      if (ev.recorrente && ev.ultimoDisparo) {
+        jaDisparadoHoje = new Date(ev.ultimoDisparo).toDateString() === preNow.toDateString();
+      }
+      if (ev.enviado && !(ev.recorrente && !jaDisparadoHoje)) return false;
+      return new Date(ev.agendadoPara) <= preNow;
+    });
+    if (!temPendente) return;
+  } catch (preErr) {
+    // Segue para leitura direta se houver JSON inválido em cache
+  }
+
   const nowMs = Date.now();
   let lockAcquired;
   try {
@@ -2492,31 +2542,21 @@ async function checkAndSendScheduledFCM() {
   }
 
   try {
-    const configRes = await query("SELECT chave, valor FROM sistema_config");
-    const configMap = {};
-    configRes.rows.forEach(row => {
-      configMap[row.chave] = row.valor;
-    });
+    const configMap = await getCachedSistemaConfigMap(
+      query,
+      'som_global',
+      "SELECT chave, valor FROM sistema_config WHERE chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_motoboy', 'config_som_churrasco', 'config_som_admin', 'config_som_whatsapp')",
+      [],
+      60
+    );
 
     const r = (await query("SELECT valor FROM sistema_config WHERE chave = 'fcm_custom_events'")).rows;
     if (!r || r.length === 0 || !r[0].valor) {
-      // Libera o lock se não tiver nada para fazer
-      if (isPostgres) {
-        await query("INSERT INTO sistema_config (chave, valor) VALUES ('fcm_agenda_lock', '0') ON CONFLICT(chave) DO UPDATE SET valor = EXCLUDED.valor");
-      } else {
-        await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('fcm_agenda_lock', '0')");
-      }
       return;
     }
     
     let lista = JSON.parse(r[0].valor);
     if (!Array.isArray(lista) || lista.length === 0) {
-      // Libera o lock
-      if (isPostgres) {
-        await query("INSERT INTO sistema_config (chave, valor) VALUES ('fcm_agenda_lock', '0') ON CONFLICT(chave) DO UPDATE SET valor = EXCLUDED.valor");
-      } else {
-        await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('fcm_agenda_lock', '0')");
-      }
       return;
     }
     
@@ -2648,6 +2688,7 @@ async function checkAndSendScheduledFCM() {
       } else {
         await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('fcm_custom_events', ?)", [valor]);
       }
+      invalidateSistemaConfigCache('fcm_custom_events');
       console.log(`⏰ [Agendador FCM] Lista de agendados atualizada no banco.`);
     }
   } catch (error) {
@@ -2670,7 +2711,7 @@ async function checkAndSendScheduledFCM() {
 app.get('/api/debug/push-subs', isAdmin, ensureDbInitialized, async (req, res) => {
   try {
     const subs = (await query(
-      "SELECT id, garcom_id, app_type, is_native, COALESCE(pausado, 0) as pausado, LENGTH(endpoint) as endpoint_len, SUBSTR(endpoint, 1, 30) as endpoint_preview, created_at FROM push_subscriptions ORDER BY created_at DESC"
+      "SELECT id, garcom_id, app_type, is_native, COALESCE(pausado, 0) as pausado, LENGTH(endpoint) as endpoint_len, SUBSTR(endpoint, 1, 30) as endpoint_preview, created_at FROM push_subscriptions ORDER BY created_at DESC LIMIT 50"
     )).rows;
     const resumoMap = {};
     for (const s of subs) {
@@ -2696,6 +2737,7 @@ app.delete('/api/debug/push-subs/:id', isAdmin, ensureDbInitialized, async (req,
       return res.status(400).json({ error: 'ID de inscrição inválido.' });
     }
     const delRes = await query("DELETE FROM push_subscriptions WHERE id = ?", [id]);
+    invalidatePushSubsCache();
     res.json({ success: true, id, deleted: delRes.changes || 0 });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -2770,12 +2812,12 @@ app.post('/api/whatsapp/test-delay', isAdmin, async (req, res) => {
   }
 });
 
-// Helper para buscar taxa de serviço dinamicamente
+// Helper para buscar taxa de serviço dinamicamente (com cache de 60s)
 async function getTaxaServicoMultiplicador() {
   try {
-    const res = await query("SELECT valor FROM sistema_config WHERE chave = 'taxa_servico'");
-    if (res.rows && res.rows.length > 0 && res.rows[0].valor) {
-      const taxa = parseFloat(res.rows[0].valor);
+    const val = await getCachedSistemaConfig(query, 'taxa_servico', 60);
+    if (val) {
+      const taxa = parseFloat(val);
       if (!isNaN(taxa)) return 1 + (taxa / 100);
     }
   } catch (e) {
@@ -3015,6 +3057,7 @@ async function retornarEstoquePorFichaTecnica(menuId, quantidadeRetornada, tx = 
 async function emitirAtualizacaoEstoqueSeNecessario(changedMenuIds) {
   const uniqueIds = [...new Set((changedMenuIds || []).filter(Boolean).map(id => Number(id)).filter(n => !isNaN(n)))];
   if (uniqueIds.length === 0) return false;
+  invalidateMenuCache();
   try {
     const placeholders = uniqueIds.map(() => '?').join(',');
     const res = await query(`SELECT id, estoque FROM menu WHERE id IN (${placeholders})`, uniqueIds);
@@ -3680,6 +3723,7 @@ async function initDb() {
     `CREATE TABLE IF NOT EXISTS push_subscriptions (id SERIAL PRIMARY KEY, garcom_id TEXT, endpoint TEXT, p256dh TEXT, auth TEXT, app_type TEXT DEFAULT 'garcom', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
     `CREATE TABLE IF NOT EXISTS ficha_tecnica (id SERIAL PRIMARY KEY, menu_id INTEGER NOT NULL, ingrediente_id INTEGER NOT NULL, quantidade REAL NOT NULL, unidade TEXT DEFAULT 'un')`,
     `CREATE TABLE IF NOT EXISTS estoque_movimentacoes (id SERIAL PRIMARY KEY, menu_id INTEGER NOT NULL, quantidade REAL NOT NULL, tipo TEXT NOT NULL, motivo TEXT, criado_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+    `CREATE TABLE IF NOT EXISTS sentinel_logs (id SERIAL PRIMARY KEY, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, modulo VARCHAR(50) NOT NULL, gravidade VARCHAR(20) DEFAULT 'atencao', mensagem TEXT NOT NULL, detalhes TEXT, diagnostico_ia TEXT, resolvido INTEGER DEFAULT 0)`,
     `CREATE INDEX IF NOT EXISTS idx_pedido_itens_pedido_id ON pedido_itens(pedido_id)`,
     `CREATE INDEX IF NOT EXISTS idx_pedidos_mesa_id ON pedidos(mesa_id)`,
     `CREATE INDEX IF NOT EXISTS idx_pedidos_status ON pedidos(status)`,
@@ -3957,12 +4001,15 @@ async function initDb() {
   }
 }
 
-// Função de retry com delay exponencial
-async function retryWithDelay(fn, maxRetries = 3, delay = 1000) {
+// Função de retry com delay exponencial (respeita predicate shouldRetry para não retentar erros de SQL permanentes)
+async function retryWithDelay(fn, maxRetries = 3, delay = 1000, shouldRetry = null) {
   for (let i = 0; i < maxRetries; i++) {
     try {
       return await fn();
     } catch (error) {
+      if (typeof shouldRetry === 'function' && !shouldRetry(error)) {
+        throw error;
+      }
       console.warn(`Tentativa ${i + 1} falhou:`, error.message);
       if (i === maxRetries - 1) throw error;
       await new Promise(resolve => setTimeout(resolve, delay * Math.pow(2, i)));
@@ -4000,7 +4047,7 @@ async function lazyInitDb() {
         }, 3, 1000);
       } else {
         console.log('⚡ Tabelas já existentes. DDL ignorado para acelerar cold start.');
-        const SCHEMA_MIG_VERSION = '2026-12-06-v1';
+        const SCHEMA_MIG_VERSION = '2026-12-09-v1';
         let schemaMigrado = false;
         if (isPostgres) {
           try {
@@ -4013,6 +4060,16 @@ async function lazyInitDb() {
         if (isPostgres && !schemaMigrado) {
           try {
             await db.query(`
+              CREATE TABLE IF NOT EXISTS sentinel_logs (
+                id SERIAL PRIMARY KEY,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                modulo VARCHAR(50) NOT NULL,
+                gravidade VARCHAR(20) DEFAULT 'atencao',
+                mensagem TEXT NOT NULL,
+                detalhes TEXT,
+                diagnostico_ia TEXT,
+                resolvido INTEGER DEFAULT 0
+              );
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS mesa_numero TEXT;
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS is_comanda INTEGER DEFAULT 0;
               ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS abertura_mesa TIMESTAMP;
@@ -4383,6 +4440,7 @@ app.post('/api/logout', async (req, res) => {
           garcomId: `admin:${decoded.usuario || decoded.id || 'admin'}`,
           appType: appTypeReq
         });
+        invalidatePushSubsCache();
         console.log(`👋 Admin ${decoded.usuario || decoded.id} deslogado (push limpo).`);
       } else if (decoded && (decoded.role === 'garcom' || decoded.id)) {
         let estadoPausaReal = false;
@@ -4407,6 +4465,7 @@ app.post('/api/logout', async (req, res) => {
           usuario: garcomInfo.usuario || decoded.usuario,
           appType: appTypeReq || (cargo !== 'todos' ? cargo : null)
         });
+        invalidateGarconsCache();
         console.log(`👋 Colaborador ${garcomInfo.usuario || decoded.usuario} offline (deslogado, pausado=${estadoPausaReal}, push removido).`);
         await safePusherTrigger('garconnexpress', 'garcom-status-alterado', {
           garcom_id: decoded.id,
@@ -4465,6 +4524,7 @@ app.post('/api/garcom/pausar', isAuthenticated, async (req, res) => {
     if (endpoint) {
       await query("UPDATE push_subscriptions SET pausado = ? WHERE endpoint = ?", [valPausado ? 1 : 0, endpoint]).catch(() => {});
     }
+    invalidateGarconsCache();
 
     console.log(`👤 Colaborador ${usuario} (${cargo}) agora está ${valPausado ? 'PAUSADO' : 'DISPONÍVEL'}.`);
 
@@ -4509,11 +4569,13 @@ app.post('/api/garcom/pausar', isAuthenticated, async (req, res) => {
 // Dispara notificação push FCM / WebPush quando o Administrador altera status de disponibilidade de um colaborador
 async function enviarFcmStatusColaborador({ garcomId, usuario, cargo, pausado }) {
   try {
-    const configRes = await query("SELECT chave, valor FROM sistema_config WHERE chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_motoboy', 'config_som_churrasco')");
-    const configMap = {};
-    if (configRes && configRes.rows) {
-      configRes.rows.forEach(r => { configMap[r.chave] = r.valor; });
-    }
+    const configMap = await getCachedSistemaConfigMap(
+      query,
+      'som_global',
+      "SELECT chave, valor FROM sistema_config WHERE chave IN ('config_som_garcom', 'config_som_cozinha', 'config_som_motoboy', 'config_som_churrasco', 'config_som_admin', 'config_som_whatsapp')",
+      [],
+      60
+    );
 
     const subsAll = await fetchPushSubscriptionsWithStatus(query);
     if (!subsAll || subsAll.length === 0) return;
@@ -4745,6 +4807,7 @@ app.post('/api/admin/garcons/:id/toggle-status', isAdmin, async (req, res) => {
     try {
       await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [novoPausado ? 1 : 0, String(id), String(garcom.usuario)]);
     } catch(e) {}
+    invalidateGarconsCache();
 
     if (cargo === 'cozinha' || cargo === 'churrasqueiro' || cargo === 'motoboy') {
       // Dispara evento para o App do setor
@@ -4831,6 +4894,7 @@ app.post('/api/admin/garcons/:id/toggle-bloqueio', isAdmin, async (req, res) => 
     } else {
       await query("UPDATE push_subscriptions SET pausado = 0 WHERE CAST(garcom_id AS TEXT) = ? OR CAST(garcom_id AS TEXT) = ?", [String(id), String(garcom.usuario || '')]).catch(() => {});
     }
+    invalidateGarconsCache();
 
     res.json({ success: true, ativo: novoAtivo, bloqueado: bloqueado });
   } catch (error) {
@@ -4934,6 +4998,7 @@ app.post('/api/setor/toggle-fila', isAuthenticated, async (req, res) => {
         }
       }
     }
+    invalidateGarconsCache();
 
     console.log(`👤 Fila [${app_type}]: Usuário ${userId || endpoint} (${tipo_acao || 'toggle'}) isOnline=${!isLogout}, pausado=${estadoPausaFinal}.`);
 
@@ -5171,18 +5236,13 @@ app.put('/api/pedidos/:id/churrasco-pronto', statusLimiter, isAuthenticated, asy
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
-// Helper para gerar a cláusula WHERE de itens da cozinha de forma consistente
+// Helper para gerar a cláusula WHERE de itens da cozinha de forma consistente (usa cache de setores)
 async function getFilterCozinha() {
-  const safeParseArr = (raw) => {
-    try { return JSON.parse(raw); } catch (e) { return null; }
-  };
-  const config = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_cozinha'");
-  const hasCozinhaConfig = config.rows && config.rows[0] && config.rows[0].valor !== null;
-  const categoriasCozinha = hasCozinhaConfig ? safeParseArr(config.rows[0].valor) : null;
-  
-  const configChurr = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_churrasco'");
-  const hasChurrConfig = configChurr.rows && configChurr.rows[0] && configChurr.rows[0].valor !== null;
-  const categoriasChurrasco = hasChurrConfig ? safeParseArr(configChurr.rows[0].valor) : null;
+  const cfgSetores = await carregarConfigSetores(query);
+  const hasCozinhaConfig = Boolean(cfgSetores.hasCozinhaConfig);
+  const categoriasCozinha = cfgSetores.categoriasCozinha || [];
+  const hasChurrConfig = Boolean(cfgSetores.hasChurrascoConfig);
+  const categoriasChurrasco = cfgSetores.categoriasChurrasco || [];
   
   const sqlTrue = isPostgres ? 'TRUE' : '1';
   const sqlFalse = isPostgres ? 'FALSE' : '0';
@@ -5246,9 +5306,9 @@ async function getFilterCozinha() {
 
 async function getFilterChurrasco() {
   try {
-    const config = await query("SELECT valor FROM sistema_config WHERE chave = 'categorias_churrasco'");
-    const hasConfig = config.rows && config.rows[0] && config.rows[0].valor !== null;
-    const categoriasChurrasco = hasConfig ? JSON.parse(config.rows[0].valor) : null;
+    const cfgSetores = await carregarConfigSetores(query);
+    const hasConfig = Boolean(cfgSetores.hasChurrascoConfig);
+    const categoriasChurrasco = cfgSetores.categoriasChurrasco || [];
     
     const sqlTrue = isPostgres ? 'TRUE' : '1';
     const sqlFalse = isPostgres ? 'FALSE' : '0';
@@ -5638,10 +5698,22 @@ app.put('/api/pedidos/:id/ajustes', isAuthenticated, async (req, res) => {
 
 app.get('/api/caixa/status', ensureDbInitialized, async (req, res) => {
   try {
-    const result = await query("SELECT * FROM fluxo_caixa WHERE status = 'aberto' ORDER BY id DESC LIMIT 1");
-    const caixa = result.rows[0];
+    let caixa;
+    const forceFresh = req.query.fresh === '1';
+    if (!forceFresh) {
+      const cached = operationalCache.get('caixa_status');
+      if (cached !== undefined) {
+        caixa = cached;
+      }
+    }
+    if (caixa === undefined) {
+      const result = await query("SELECT * FROM fluxo_caixa WHERE status = 'aberto' ORDER BY id DESC LIMIT 1");
+      caixa = result.rows[0] || null;
+      operationalCache.set('caixa_status', caixa, 5);
+    }
+
     if (!caixa) {
-      return res.json(null);
+      return sendJsonWithEtag(req, res, null, { cacheControl: 'private, no-cache' });
     }
     
     // Verifica se a requisição tem um token válido de admin
@@ -5659,10 +5731,10 @@ app.get('/api/caixa/status', ensureDbInitialized, async (req, res) => {
     }
 
     if (isUserAdmin) {
-      res.json(caixa);
+      return sendJsonWithEtag(req, res, caixa, { cacheControl: 'private, no-cache' });
     } else {
       // Retorna apenas se o caixa está aberto para clientes e colaboradores comuns, ocultando faturamento
-      res.json({ id: caixa.id, status: caixa.status, aberto: true });
+      return sendJsonWithEtag(req, res, { id: caixa.id, status: caixa.status, aberto: true }, { cacheControl: 'private, no-cache' });
     }
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -5681,6 +5753,7 @@ app.post('/api/caixa/abrir', isAdmin, async (req, res) => {
     const spDate = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
     const dataLocal = spDate.getFullYear() + '-' + String(spDate.getMonth() + 1).padStart(2, '0') + '-' + String(spDate.getDate()).padStart(2, '0') + ' ' + String(spDate.getHours()).padStart(2, '0') + ':' + String(spDate.getMinutes()).padStart(2, '0') + ':' + String(spDate.getSeconds()).padStart(2, '0');
     await query("INSERT INTO fluxo_caixa (valor_inicial, status, data_abertura) VALUES (?, 'aberto', ?)", [valInicialNum, dataLocal]);
+    invalidateCaixaCache();
     await safePusherTrigger('garconnexpress', 'status-caixa-atualizado', { status: 'aberto' });
     
     // Notificação WhatsApp com AWAIT obrigatório para Serverless
@@ -5702,6 +5775,7 @@ app.post('/api/caixa/fechar', isAdmin, async (req, res) => {
     const spDate = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
     const dataLocal = spDate.getFullYear() + '-' + String(spDate.getMonth() + 1).padStart(2, '0') + '-' + String(spDate.getDate()).padStart(2, '0') + ' ' + String(spDate.getHours()).padStart(2, '0') + ':' + String(spDate.getMinutes()).padStart(2, '0') + ':' + String(spDate.getSeconds()).padStart(2, '0');
     await query("UPDATE fluxo_caixa SET valor_final = ?, status = 'fechado', data_fechamento = ? WHERE id = ?", [valor_final, dataLocal, id]);
+    invalidateCaixaCache();
 
     // Expira todos os códigos de acesso ativos ao fechar o caixa
     await query("UPDATE codigos_acesso SET status = 'expirado' WHERE status = 'ativo'");
@@ -5774,6 +5848,7 @@ app.post('/api/caixa/movimentacao', isAdmin, async (req, res) => {
     // Atualizar saldo em dinheiro do caixa
     const operador = tipo === 'sangria' ? '-' : '+';
     await query(`UPDATE fluxo_caixa SET total_dinheiro = total_dinheiro ${operador} ? WHERE id = ?`, [valNum, caixa_id]);
+    invalidateCaixaCache();
 
     await safePusherTrigger('garconnexpress', 'status-caixa-atualizado', { status: 'aberto' });
 
@@ -5802,7 +5877,6 @@ app.get('/api/caixa/:id/movimentacoes', isAdmin, async (req, res) => {
 // --- LIMPANDO DELIVERY ---
 
 app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
     const filtroDeliverySql = req.query.delivery === 'true' ? " AND p.garcom_id = 'DELIVERY'" : '';
     let pedidosRes;
@@ -5895,17 +5969,17 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
       itens: itensMap[p.id] || []
     }));
 
-    res.json(resultado);
+    return sendJsonWithEtag(req, res, resultado, { cacheControl: 'private, no-cache' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
 app.get('/api/pedidos', ensureDbInitialized, isAuthenticated, async (req, res) => {
-  if (typeof checkAndNotifyDelayedOrders === 'function') {
-    checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
-  }
   if (req.query.ping === '1') {
+    if (typeof checkAndNotifyDelayedOrders === 'function') {
+      checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
+    }
     return res.json({ ok: true });
   }
   try {
@@ -5957,7 +6031,7 @@ app.get('/api/pedidos', ensureDbInitialized, isAuthenticated, async (req, res) =
         `);
       }
     }
-    res.json(result.rows || []);
+    return sendJsonWithEtag(req, res, result.rows || [], { cacheControl: 'private, no-cache' });
   } catch (error) {
     console.error('❌ Erro em GET /api/pedidos:', error.message);
     res.status(500).json({ error: error.message });
@@ -5965,17 +6039,16 @@ app.get('/api/pedidos', ensureDbInitialized, isAuthenticated, async (req, res) =
 });
 
 app.get('/api/pedidos/cozinha', ensureDbInitialized, isAuthenticated, async (req, res) => {
-  if (typeof checkAndNotifyDelayedOrders === 'function') {
-    checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
-  }
   res.setHeader('X-Debug-Version', '1.0.3');
   try {
     const filterCozinha = await getFilterCozinha();
     
-    // Lógica super restrita: SÃ“ mostra o que for recebido, aguardando fechamento, pronto ou funcionário em consumo ('servido')
+    // Lógica super restrita: SÓ mostra o que for recebido, aguardando fechamento, pronto ou funcionário em consumo ('servido')
     const whereClause = getWherePedidosSetorSql();
 
-    console.log(`🔎 [Cozinha] Filtro SQL: ${filterCozinha}`);
+    if (process.env.DEBUG_HTTP_LOGS === 'true') {
+      console.log(`🔎 [Cozinha] Filtro SQL: ${filterCozinha}`);
+    }
 
     const result = await query(`
       SELECT 
@@ -6005,20 +6078,17 @@ app.get('/api/pedidos/cozinha', ensureDbInitialized, isAuthenticated, async (req
       ORDER BY p.created_at ASC
     `);
     
-    if (result.rows.length > 0) {
+    if (process.env.DEBUG_HTTP_LOGS === 'true' && result.rows.length > 0) {
       console.log(`👨‍🍳 [Cozinha] Enviando ${result.rows.length} itens. IDs de pedidos:`, [...new Set(result.rows.map(r => r.pedido_id))]);
     }
     
-    res.json(result.rows);
+    return sendJsonWithEtag(req, res, result.rows, { cacheControl: 'private, no-cache' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
 app.get('/api/pedidos/churrasco', ensureDbInitialized, isAuthenticated, async (req, res) => {
-  if (typeof checkAndNotifyDelayedOrders === 'function') {
-    checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
-  }
   try {
     const filterChurrasco = await getFilterChurrasco();
     const whereClause = getWherePedidosSetorSql();
@@ -6051,11 +6121,11 @@ app.get('/api/pedidos/churrasco', ensureDbInitialized, isAuthenticated, async (r
       ORDER BY p.created_at ASC
     `);
     
-    if (result.rows.length > 0) {
+    if (process.env.DEBUG_HTTP_LOGS === 'true' && result.rows.length > 0) {
       console.log(`🍢 [Churrasqueiro] Enviando ${result.rows.length} itens. IDs de pedidos:`, [...new Set(result.rows.map(r => r.pedido_id))]);
     }
     
-    res.json(result.rows);
+    return sendJsonWithEtag(req, res, result.rows, { cacheControl: 'private, no-cache' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -6076,8 +6146,6 @@ app.get('/api/pedidos/:id/pagamentos', isAuthenticated, async (req, res) => {
 });
 
 app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated, async (req, res) => {
-  // Dispara purga automática de pedidos com mais de 30 dias em background (não trava a resposta)
-  purgarHistoricoAntigo30Dias().catch(console.error);
   try {
     let pedidosRes;
     try {
@@ -6315,19 +6383,24 @@ app.get('/api/pedidos/:id', ensureDbInitialized, async (req, res) => {
 });
 
 app.get('/api/pedidos/:id/itens', ensureDbInitialized, isAuthenticated, async (req, res) => { 
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
     const pedidoRes = await query("SELECT garcom_id FROM pedidos WHERE id = ?", [req.params.id]);
     if (pedidoRes.rows.length === 0) {
       return res.status(404).json({ error: 'Pedido não encontrado' });
     }
-    await consolidarItensPedido(req.params.id);
-    // FIX #4: LEFT JOIN para não esconder itens cujo menu foi removido
-    const imgExprItens = getSqlMenuImagemExpr('m.imagem', 'm.id');
-    const result = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprItens} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprItens} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]));
+    // Sem consolidarItensPedido nem leitura de m.imagem no GET (evita escrita e leitura TOAST em polling)
+    const [result, imgMap] = await Promise.all([
+      query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id])),
+      getMenuImageMap(query).catch(() => new Map())
+    ]);
     const rowsItens = normalizarTimestampsItens(result.rows);
-    rowsItens.forEach(r => normalizarUrlImagemMenu(r, req, 'imagem'));
-    res.json(rowsItens);
+    rowsItens.forEach(r => {
+      if (r.menu_id !== undefined && r.menu_id !== null) {
+        r.imagem = imgMap.get(String(r.menu_id)) || null;
+      }
+      normalizarUrlImagemMenu(r, req, 'imagem');
+    });
+    return sendJsonWithEtag(req, res, rowsItens, { cacheControl: 'private, no-cache' });
   } catch (error) {
     console.error('Erro ao buscar itens do pedido:', error);
     res.status(500).json({ error: error.message });
@@ -6535,8 +6608,8 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
       return res.status(403).json({ error: 'Operação não permitida. Pedidos de Delivery não podem especificar mesa_id.' });
     }
     try {
-      const configRes = await query("SELECT valor FROM sistema_config WHERE chave = 'delivery_aberto'");
-      const deliveryAberto = configRes.rows && configRes.rows[0] ? configRes.rows[0].valor === 'true' : false;
+      const valDeliv = await getCachedSistemaConfig(query, 'delivery_aberto', 60);
+      const deliveryAberto = valDeliv !== null ? valDeliv === 'true' : false;
       if (!deliveryAberto) {
         return res.status(400).json({ error: 'DELIVERY_FECHADO', message: 'O canal de Delivery está temporariamente fechado.' });
       }
@@ -6586,8 +6659,8 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
         const isAdmin = req.user && req.user.role === 'admin';
         const isClient = req.user && req.user.role === 'cliente';
         if (!isAdmin && !isClient && mesaObj.garcom_id !== garcom_id) {
-          const cfgComp = (await query("SELECT valor FROM sistema_config WHERE chave = 'mesas_compartilhadas_garcons'")).rows[0];
-          const mesasCompartilhadas = cfgComp && (cfgComp.valor === 'true' || cfgComp.valor === true);
+          const valComp = await getCachedSistemaConfig(query, 'mesas_compartilhadas_garcons', 60);
+          const mesasCompartilhadas = valComp === 'true' || valComp === true;
           if (!mesasCompartilhadas) {
             console.log(`🔒 [BLOQUEIO DE ACESSO] Garçom ${garcom_id} tentou acessar a mesa ${mesa_id} que está bloqueada para o garçom ${mesaObj.garcom_id}`);
             return res.status(403).json({
@@ -6662,9 +6735,13 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
     let distKm = 0;
 
     if (garcom_id === 'DELIVERY') {
-      const configsRows = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'")).rows;
-      const cfgMap = {};
-      for (const r of configsRows) cfgMap[r.chave] = r.valor;
+      const cfgMap = await getCachedSistemaConfigMap(
+        query,
+        'frete',
+        "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'",
+        [],
+        60
+      );
 
       const taxaBase = parseFloat(cfgMap['frete_taxa_base']) || 5.00;
       const kmBaseIncluso = parseFloat(cfgMap['frete_km_base_incluso']) || 2.0;
@@ -6939,8 +7016,16 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
     const jaTinhaPendenteAntes = (itensAtuais || []).some(i => i.status === 'pendente' || i.status === 'pronto');
     const pedidoAtualRes = (await query("SELECT observacao, cobrar_taxa, status FROM pedidos WHERE id = ?", [id])).rows[0];
     
-    // Calcula as alterações detalhadas da edição realizada
-    const menuItems = (await query("SELECT id, nome, preco, categoria, enviar_cozinha, enviar_churrasco FROM menu")).rows;
+    // Calcula as alterações detalhadas da edição realizada (busca apenas os menu_id envolvidos em vez de dump integral da tabela)
+    const relevantMenuIds = [...new Set([
+      ...(itensAtuais || []).map(i => i && i.menu_id).filter(Boolean),
+      ...itens.map(i => i && i.menu_id).filter(Boolean)
+    ])];
+    let menuItems = [];
+    if (relevantMenuIds.length > 0) {
+      const menuPlaceholders = relevantMenuIds.map(() => '?').join(',');
+      menuItems = (await query(`SELECT id, nome, preco, categoria, enviar_cozinha, enviar_churrasco FROM menu WHERE id IN (${menuPlaceholders})`, relevantMenuIds)).rows;
+    }
     const menuMap = {};
     menuItems.forEach(m => { menuMap[m.id] = m; });
 
@@ -7196,8 +7281,8 @@ app.put('/api/pedidos/:id/adicionar', ensureDbInitialized, isAuthenticated, asyn
         const isClient = req.user && req.user.role === 'cliente';
         const garcom_id = req.user ? (req.user.usuario || req.user.nome) : null;
         if (!isAdmin && !isClient && pOrig.garcom_id !== garcom_id) {
-          const cfgComp = (await query("SELECT valor FROM sistema_config WHERE chave = 'mesas_compartilhadas_garcons'")).rows[0];
-          const mesasCompartilhadas = cfgComp && (cfgComp.valor === 'true' || cfgComp.valor === true);
+          const valComp = await getCachedSistemaConfig(query, 'mesas_compartilhadas_garcons', 60);
+          const mesasCompartilhadas = valComp === 'true' || valComp === true;
           if (!mesasCompartilhadas) {
             console.log(`🔒 [BLOQUEIO DE ACESSO] Garçom ${garcom_id} tentou adicionar itens ao pedido ${id} bloqueado para o garçom ${pOrig.garcom_id}`);
             return res.status(403).json({
@@ -8130,16 +8215,16 @@ app.put('/api/pedidos/:id/status', statusLimiter, isAuthenticated, async (req, r
 
 app.get('/api/config/ordem-categorias', async (req, res) => {
   try {
-    const ordemRes = await query("SELECT valor FROM sistema_config WHERE chave = 'ordem_categorias'");
+    const val = await getCachedSistemaConfig(query, 'ordem_categorias', 60);
     let ordem = [];
-    if (ordemRes.rows.length > 0 && ordemRes.rows[0].valor) {
+    if (val) {
       try {
-        ordem = JSON.parse(ordemRes.rows[0].valor);
+        ordem = JSON.parse(val);
       } catch (e) {
         ordem = [];
       }
     }
-    res.json(ordem);
+    return sendJsonWithEtag(req, res, ordem, { cacheControl: 'public, max-age=30, s-maxage=60, stale-while-revalidate=120' });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
@@ -8156,6 +8241,8 @@ app.post('/api/config/ordem-categorias', isAdmin, async (req, res) => {
     if (typeof routerCtx !== 'undefined' && routerCtx) {
       routerCtx.cachedOrdemCategorias = novaOrdem;
     }
+    invalidateSistemaConfigCache('ordem_categorias');
+    invalidateMenuCache();
     await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: error.message }); }
@@ -8304,6 +8391,10 @@ app.post('/api/estoque/resetar-movimentacoes', isAdmin, async (req, res) => {
 
 app.get('/api/garcons', ensureDbInitialized, isAuthenticated, async (req, res) => {
   try {
+    const cached = operationalCache.get('garcons_list');
+    if (cached !== undefined) {
+      return sendJsonWithEtag(req, res, cached, { cacheControl: 'private, no-cache' });
+    }
     let result;
     try {
       result = await query('SELECT id, nome, usuario, telefone, comissao, diaria, is_online, pausado, cargo, ativo FROM garcons ORDER BY nome');
@@ -8322,7 +8413,9 @@ app.get('/api/garcons', ensureDbInitialized, isAuthenticated, async (req, res) =
         }
       }
     }
-    res.json(result.rows);
+    const rows = result.rows || [];
+    operationalCache.set('garcons_list', rows, 30);
+    return sendJsonWithEtag(req, res, rows, { cacheControl: 'private, no-cache' });
   } catch (error) { 
     console.error('❌ ERRO NA ROTA /api/garcons:', error);
     res.status(500).json({ error: error.message }); 
@@ -8339,6 +8432,7 @@ app.post('/api/garcons', isAdmin, async (req, res) => {
     } catch (errCol) {
       await query('INSERT INTO garcons (nome, usuario, senha, telefone, comissao, diaria) VALUES (?, ?, ?, ?, ?, ?)', [nome, usuario, hashed, telefone, comissao || 0, diaria]); 
     }
+    invalidateGarconsCache();
     res.json({ success: true }); 
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
@@ -8361,14 +8455,19 @@ app.put('/api/garcons/:id', isAdmin, async (req, res) => {
         await query('UPDATE garcons SET nome = ?, usuario = ?, telefone = ?, comissao = ?, diaria = ? WHERE id = ?', [nome, usuario, telefone, comissao || 0, diaria, req.params.id]);
       }
     }
+    invalidateGarconsCache();
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
 app.delete('/api/garcons/:id', isAdmin, async (req, res) => { 
   try {
     const garcom = await query('SELECT usuario FROM garcons WHERE id = ?', [req.params.id]);
-    if (garcom.rows && garcom.rows.length > 0) await query("UPDATE mesas SET status = 'livre', garcom_id = NULL WHERE garcom_id = ?", [garcom.rows[0].usuario]);
+    if (garcom.rows && garcom.rows.length > 0) {
+      await query("UPDATE mesas SET status = 'livre', garcom_id = NULL WHERE garcom_id = ?", [garcom.rows[0].usuario]);
+      await removerPushSubscriptionsUsuario(query, { garcomId: req.params.id, usuario: garcom.rows[0].usuario });
+    }
     await query('DELETE FROM garcons WHERE id = ?', [req.params.id]); 
+    invalidateGarconsCache();
     res.json({ success: true }); 
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
@@ -8430,7 +8529,8 @@ const routerCtx = {
   enviarFcmStatusColaborador,
   getSqlMenuImagemExpr,
   normalizarUrlImagemMenu,
-  emitirAtualizacaoEstoqueSeNecessario
+  emitirAtualizacaoEstoqueSeNecessario,
+  invalidateWhatsappConfigCache: () => invalidateSistemaConfigCache('whatsapp_enabled', 'whatsapp_notify_numbers')
 };
 
 // 1. Caixa
@@ -10351,7 +10451,7 @@ app.post('/api/config/broadcast', ensureDbInitialized, isAdmin, async (req, res)
   }
 });
 
-app.get('/api/debug-migrate', async (req, res) => {
+app.get('/api/debug-migrate', isAdmin, async (req, res) => {
     try {
         const result = [];
         if (isPostgres) {
@@ -10378,7 +10478,7 @@ app.get('/api/debug-migrate', async (req, res) => {
     }
 });
 
-app.get('/api/debug-fechamentos', ensureDbInitialized, async (req, res) => {
+app.get('/api/debug-fechamentos', isAdmin, ensureDbInitialized, async (req, res) => {
     try {
       const now = new Date();
       const delayedClosureRes = await query("SELECT p.id, p.garcom_id, CAST(p.fechamento_solicitado_em AS TEXT) as fechamento_str, m.numero as mesa_numero, p.notificado_atraso_fechamento FROM pedidos p LEFT JOIN mesas m ON (CAST(p.mesa_id AS TEXT) = CAST(m.id AS TEXT) OR CAST(p.mesa_id AS TEXT) = CAST(m.numero AS TEXT)) WHERE (p.status = 'aguardando_fechamento' OR p.solicitou_fechamento = TRUE OR p.solicitou_fechamento = 'true') AND p.fechamento_solicitado_em IS NOT NULL");
@@ -10410,13 +10510,12 @@ app.get('/api/debug-fechamentos', ensureDbInitialized, async (req, res) => {
 
 const SYSTEM_VERSION = '4.0.0';
 app.get('/api/versao', ensureDbInitialized, async (req, res) => {
-  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
-  res.set('Pragma', 'no-cache');
-  res.set('Expires', '0');
   try {
-    const row = (await query("SELECT valor FROM sistema_config WHERE chave = 'config_web_version'")).rows[0];
-    const versao = (row && row.valor && row.valor !== '1.0.0' && row.valor !== '1.3.1' && row.valor !== '5.0.5') ? row.valor : SYSTEM_VERSION;
-    res.json({ versao });
+    const val = await getCachedSistemaConfig(query, 'config_web_version', 60);
+    const versao = (val && val !== '1.0.0' && val !== '1.3.1' && val !== '5.0.5') ? val : SYSTEM_VERSION;
+    return sendJsonWithEtag(req, res, { versao }, {
+      cacheControl: 'public, max-age=60, s-maxage=60, stale-while-revalidate=300'
+    });
   } catch (e) {
     res.json({ versao: SYSTEM_VERSION });
   }
@@ -10481,6 +10580,7 @@ app.get('/api/diag', isAdmin, async (req, res) => {
         `CREATE TABLE IF NOT EXISTS push_subscriptions (id SERIAL PRIMARY KEY, garcom_id TEXT, endpoint TEXT, p256dh TEXT, auth TEXT, app_type TEXT DEFAULT 'garcom', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
         `CREATE TABLE IF NOT EXISTS ficha_tecnica (id SERIAL PRIMARY KEY, menu_id INTEGER NOT NULL, ingrediente_id INTEGER NOT NULL, quantidade REAL NOT NULL, unidade TEXT DEFAULT 'un')`,
         `CREATE TABLE IF NOT EXISTS estoque_movimentacoes (id SERIAL PRIMARY KEY, menu_id INTEGER NOT NULL, quantidade REAL NOT NULL, tipo TEXT NOT NULL, motivo TEXT, criado_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+        `CREATE TABLE IF NOT EXISTS sentinel_logs (id SERIAL PRIMARY KEY, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, modulo VARCHAR(50) NOT NULL, gravidade VARCHAR(20) DEFAULT 'atencao', mensagem TEXT NOT NULL, detalhes TEXT, diagnostico_ia TEXT, resolvido INTEGER DEFAULT 0)`,
         `CREATE INDEX IF NOT EXISTS idx_pedido_itens_pedido_id ON pedido_itens(pedido_id)`,
         `CREATE INDEX IF NOT EXISTS idx_pedidos_mesa_id ON pedidos(mesa_id)`,
         `CREATE INDEX IF NOT EXISTS idx_pedidos_status ON pedidos(status)`,
@@ -10507,9 +10607,13 @@ app.get('/api/diag', isAdmin, async (req, res) => {
     try {
       const { endereco, cep, lat_cliente, lng_cliente } = req.body;
       
-      const configsRows = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'")).rows;
-      const cfgMap = {};
-      for (const r of configsRows) cfgMap[r.chave] = r.valor;
+      const cfgMap = await getCachedSistemaConfigMap(
+        query,
+        'frete',
+        "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'",
+        [],
+        60
+      );
 
       const modo = cfgMap['frete_modo'] || 'por_km';
       const taxaBase = parseFloat(cfgMap['frete_taxa_base']) || 5.00;
@@ -10599,10 +10703,14 @@ app.get('/api/diag', isAdmin, async (req, res) => {
 
   app.get('/api/configuracao-entrega', ensureDbInitialized, async (req, res) => {
     try {
-      const rows = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'")).rows;
-      const configMap = {};
-      for (const r of rows) configMap[r.chave] = r.valor;
-      res.json({
+      const configMap = await getCachedSistemaConfigMap(
+        query,
+        'frete',
+        "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'",
+        [],
+        60
+      );
+      return sendJsonWithEtag(req, res, {
         frete_modo: configMap['frete_modo'] || 'por_km',
         frete_taxa_base: parseFloat(configMap['frete_taxa_base']) || 5.00,
         frete_km_base_incluso: parseFloat(configMap['frete_km_base_incluso']) || 2.0,
@@ -10611,7 +10719,7 @@ app.get('/api/diag', isAdmin, async (req, res) => {
         frete_endereco_restaurante: configMap['frete_endereco_restaurante'] || 'Rua Santo Antônio, 132 - Ponta Grossa, Maceió - AL, 57014-290',
         frete_lat_restaurante: parseFloat(configMap['frete_lat_restaurante']) || -9.6600395,
         frete_lng_restaurante: parseFloat(configMap['frete_lng_restaurante']) || -35.7515460
-      });
+      }, { cacheControl: 'public, max-age=30, s-maxage=60, stale-while-revalidate=120' });
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
@@ -10638,6 +10746,7 @@ app.get('/api/diag', isAdmin, async (req, res) => {
           await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES (?, ?)", [cfg.chave, cfg.valor]);
         }
       }
+      invalidateSistemaConfigCache(...configs.map(c => c.chave));
       res.json({ success: true, message: 'Configurações de frete salvas.' });
     } catch (e) {
       res.status(500).json({ error: e.message });

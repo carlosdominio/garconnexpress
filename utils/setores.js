@@ -3,6 +3,8 @@
  * Centraliza as regras usadas no backend, notificações e API de mesas para evitar divergências.
  */
 
+const { getCachedSistemaConfigMap } = require('./cache');
+
 const BEBIDAS_OU_BAR_KEYWORDS = [
   'BEBIDA', 'CERVEJA', 'REFRIGERANTE', 'SUCO', 'DRINK',
   'AGUA', 'ÁGUA', 'DOSE', 'BAR', 'VINHO', 'WHISKY',
@@ -39,17 +41,15 @@ function parseCategoriasJson(rawValor) {
 }
 
 async function carregarConfigSetores(queryFn) {
-  const res = await queryFn(
-    "SELECT chave, valor FROM sistema_config WHERE chave IN ('categorias_cozinha', 'categorias_churrasco')"
+  const map = await getCachedSistemaConfigMap(
+    queryFn,
+    'setores',
+    "SELECT chave, valor FROM sistema_config WHERE chave IN ('categorias_cozinha', 'categorias_churrasco')",
+    [],
+    60
   );
-  const rows = (res && res.rows) ? res.rows : [];
-  let rawCozinha = null;
-  let rawChurrasco = null;
-
-  for (const r of rows) {
-    if (r.chave === 'categorias_cozinha') rawCozinha = r.valor;
-    else if (r.chave === 'categorias_churrasco') rawChurrasco = r.valor;
-  }
+  const rawCozinha = map && map.categorias_cozinha !== undefined ? map.categorias_cozinha : null;
+  const rawChurrasco = map && map.categorias_churrasco !== undefined ? map.categorias_churrasco : null;
 
   const parsedCozinha = parseCategoriasJson(rawCozinha);
   const parsedChurrasco = parseCategoriasJson(rawChurrasco);

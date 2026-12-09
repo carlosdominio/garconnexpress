@@ -1,4 +1,13 @@
+const crypto = require('crypto');
 const express = require('express');
+const {
+  menuCache,
+  menuImgBufferCache,
+  getCachedSistemaConfig,
+  invalidateMenuCache,
+  invalidateSistemaConfigCache,
+  sendJsonWithEtag
+} = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -18,104 +27,150 @@ module.exports = (ctx) => {
   router.get('/', ensureDbInitialized, async (req, res) => {
     try {
       const { admin, garcom, delivery } = req.query;
-      const imgExpr = buildImgExpr('imagem', 'id');
-      let querySql = `SELECT id, nome, categoria, preco, preco_original, descricao, ${imgExpr} AS imagem, estoque, validade, enviar_cozinha, enviar_churrasco, visivel, visivel_delivery, em_promocao, unidade, preco_custo FROM menu`;
+      const variant = admin === 'true' ? 'admin' : (garcom === 'true' ? 'garcom' : (delivery === 'true' ? 'delivery' : 'public'));
+      const cacheKey = `menu:${variant}`;
+      const bypassCache = req.query.fresh === '1';
 
-      if (admin !== 'true') {
-        const visivelValue = isPostgres ? 'TRUE' : '1';
-        if (garcom === 'true') {
-          querySql += ` WHERE visivel = ${visivelValue}`;
-        } else if (delivery === 'true') {
-          querySql += ` WHERE visivel = ${visivelValue} AND (visivel_delivery IS NULL OR visivel_delivery = ${visivelValue}) AND (estoque = -1 OR (estoque IS NOT NULL AND estoque > 0))`;
-        } else {
-          querySql += ` WHERE visivel = ${visivelValue} AND (estoque = -1 OR (estoque IS NOT NULL AND estoque > 0))`;
-        }
-      }
+      let baseMenu = !bypassCache ? menuCache.get(cacheKey) : undefined;
+      if (baseMenu === undefined) {
+        const imgExpr = buildImgExpr('imagem', 'id');
+        let querySql = `SELECT id, nome, categoria, preco, preco_original, descricao, ${imgExpr} AS imagem, estoque, validade, enviar_cozinha, enviar_churrasco, visivel, visivel_delivery, em_promocao, unidade, preco_custo FROM menu`;
 
-      querySql += ' ORDER BY categoria ASC, nome ASC';
-
-      const menuRes = await query(querySql);
-      let menu = menuRes.rows;
-
-      if (admin !== 'true' && garcom !== 'true') {
-        menu = menu.filter(item => {
-          const est = parseInt(item.estoque);
-          const okEstoque = (est === -1 || est > 0);
-          if (!item.visivel || !okEstoque) return false;
-          if (delivery === 'true') {
-            return item.visivel_delivery === undefined || item.visivel_delivery === null || item.visivel_delivery === true || item.visivel_delivery === 1 || item.visivel_delivery === 'true';
-          }
-          return true;
-        });
-      }
-
-      let ordem = null;
-      if (ctx.cachedOrdemCategorias) {
-        ordem = ctx.cachedOrdemCategorias;
-      } else {
-        const ordemRes = await query("SELECT valor FROM sistema_config WHERE chave = 'ordem_categorias'");
-        if (ordemRes.rows.length > 0 && ordemRes.rows[0].valor) {
-          try {
-            ordem = JSON.parse(ordemRes.rows[0].valor).map(c => c.trim().toUpperCase());
-            ctx.cachedOrdemCategorias = ordem;
-          } catch (e) {
-            console.error("Erro ao fazer parse de ordem_categorias:", e.message);
-          }
-        }
-      }
-
-      if (ordem && ordem.length > 0) {
-        menu.sort((a, b) => {
-          const catA = (a.categoria || '').trim().toUpperCase();
-          const catB = (b.categoria || '').trim().toUpperCase();
-          const indexA = ordem.indexOf(catA);
-          const indexB = ordem.indexOf(catB);
-          if (indexA !== -1 && indexB !== -1) {
-            if (indexA !== indexB) return indexA - indexB;
-          } else if (indexA !== -1) {
-            return -1;
-          } else if (indexB !== -1) {
-            return 1;
+        if (admin !== 'true') {
+          const visivelValue = isPostgres ? 'TRUE' : '1';
+          if (garcom === 'true') {
+            querySql += ` WHERE visivel = ${visivelValue}`;
+          } else if (delivery === 'true') {
+            querySql += ` WHERE visivel = ${visivelValue} AND (visivel_delivery IS NULL OR visivel_delivery = ${visivelValue}) AND (estoque = -1 OR (estoque IS NOT NULL AND estoque > 0))`;
           } else {
-            const comp = catA.localeCompare(catB);
-            if (comp !== 0) return comp;
+            querySql += ` WHERE visivel = ${visivelValue} AND (estoque = -1 OR (estoque IS NOT NULL AND estoque > 0))`;
           }
-          return (a.nome || '').localeCompare(b.nome || '');
-        });
+        }
+
+        querySql += ' ORDER BY categoria ASC, nome ASC';
+
+        const menuRes = await query(querySql);
+        let menu = menuRes.rows;
+
+        if (admin !== 'true' && garcom !== 'true') {
+          menu = menu.filter(item => {
+            const est = parseInt(item.estoque);
+            const okEstoque = (est === -1 || est > 0);
+            if (!item.visivel || !okEstoque) return false;
+            if (delivery === 'true') {
+              return item.visivel_delivery === undefined || item.visivel_delivery === null || item.visivel_delivery === true || item.visivel_delivery === 1 || item.visivel_delivery === 'true';
+            }
+            return true;
+          });
+        }
+
+        let ordem = null;
+        if (ctx.cachedOrdemCategorias) {
+          ordem = ctx.cachedOrdemCategorias;
+        } else {
+          const rawOrdem = await getCachedSistemaConfig(query, 'ordem_categorias', 60);
+          if (rawOrdem) {
+            try {
+              ordem = JSON.parse(rawOrdem).map(c => c.trim().toUpperCase());
+              ctx.cachedOrdemCategorias = ordem;
+            } catch (e) {
+              console.error("Erro ao fazer parse de ordem_categorias:", e.message);
+            }
+          }
+        }
+
+        if (ordem && ordem.length > 0) {
+          menu.sort((a, b) => {
+            const catA = (a.categoria || '').trim().toUpperCase();
+            const catB = (b.categoria || '').trim().toUpperCase();
+            const indexA = ordem.indexOf(catA);
+            const indexB = ordem.indexOf(catB);
+            if (indexA !== -1 && indexB !== -1) {
+              if (indexA !== indexB) return indexA - indexB;
+            } else if (indexA !== -1) {
+              return -1;
+            } else if (indexB !== -1) {
+              return 1;
+            } else {
+              const comp = catA.localeCompare(catB);
+              if (comp !== 0) return comp;
+            }
+            return (a.nome || '').localeCompare(b.nome || '');
+          });
+        }
+
+        baseMenu = menu;
+        menuCache.set(cacheKey, baseMenu, admin === 'true' ? 5 : 30);
       }
 
+      const menuResponse = baseMenu.map(r => ({ ...r }));
       if (typeof normalizarUrlImagemMenu === 'function') {
-        menu.forEach(item => normalizarUrlImagemMenu(item, req, 'imagem'));
+        menuResponse.forEach(item => normalizarUrlImagemMenu(item, req, 'imagem'));
       }
 
-      res.json(menu);
+      return sendJsonWithEtag(req, res, menuResponse, {
+        cacheControl: admin === 'true' ? 'private, no-cache' : 'private, max-age=15, must-revalidate'
+      });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
   // GET /api/menu/:id/imagem (e /:id/imagem/:v) - Proxy cacheado para imagens Base64 salvas no banco, evitando Egress repetido
   router.get(['/:id/imagem', '/:id/imagem/:v'], ensureDbInitialized, async (req, res) => {
     try {
-      const result = await query('SELECT imagem FROM menu WHERE id = ?', [req.params.id]);
-      const img = result.rows && result.rows[0] ? result.rows[0].imagem : null;
-      if (!img || typeof img !== 'string') return res.status(404).end();
+      const cacheKey = `img:${req.params.id}:${req.params.v || 'latest'}`;
+      let entry = menuImgBufferCache.get(cacheKey);
 
-      const trimmed = img.trim();
-      if (trimmed.startsWith('data:')) {
-        const match = trimmed.match(/^data:([^;]+);base64,(.+)$/s);
-        if (!match) return res.status(404).end();
-        const mimeType = (match[1] || 'image/jpeg').trim();
-        const buffer = Buffer.from(match[2], 'base64');
-        res.setHeader('Content-Type', mimeType);
-        res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800');
-        return res.send(buffer);
+      if (!entry) {
+        const result = await query('SELECT imagem FROM menu WHERE id = ?', [req.params.id]);
+        const img = result.rows && result.rows[0] ? result.rows[0].imagem : null;
+        if (!img || typeof img !== 'string') return res.status(404).end();
+
+        const trimmed = img.trim();
+        if (trimmed.startsWith('data:')) {
+          const match = trimmed.match(/^data:([^;]+);base64,(.+)$/s);
+          if (!match) return res.status(404).end();
+          const mimeType = (match[1] || 'image/jpeg').trim();
+          const buffer = Buffer.from(match[2], 'base64');
+          const etag = `"${crypto.createHash('sha1').update(buffer).digest('base64url')}"`;
+          entry = { buffer, mimeType, redirectUrl: null, etag };
+        } else if (/^https?:\/\//i.test(trimmed) && !/\/api\/menu\/\d+\/imagem(?:\/[^/?#]*)?(?:\?.*)?$/i.test(trimmed)) {
+          entry = { buffer: null, mimeType: null, redirectUrl: trimmed, etag: null };
+        } else {
+          return res.status(404).end();
+        }
+
+        try {
+          menuImgBufferCache.set(cacheKey, entry, 3600);
+        } catch (eCache) {
+          try {
+            const firstKey = menuImgBufferCache.keys()[0];
+            if (firstKey) menuImgBufferCache.del(firstKey);
+            menuImgBufferCache.set(cacheKey, entry, 3600);
+          } catch (_) {}
+        }
       }
 
-      if (/^https?:\/\//i.test(trimmed) && !/\/api\/menu\/\d+\/imagem(?:\/[^/?#]*)?(?:\?.*)?$/i.test(trimmed)) {
+      if (entry.redirectUrl) {
         res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
-        return res.redirect(302, trimmed);
+        return res.redirect(302, entry.redirectUrl);
       }
 
-      return res.status(404).end();
+      const cacheControl = req.params.v
+        ? 'public, max-age=86400, s-maxage=604800, immutable, stale-while-revalidate=604800'
+        : 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800';
+
+      if (entry.etag) {
+        res.setHeader('ETag', entry.etag);
+        const ifNoneMatch = req.headers['if-none-match'];
+        if (ifNoneMatch && (ifNoneMatch === entry.etag || String(ifNoneMatch).split(',').map(s => s.trim()).includes(entry.etag))) {
+          res.setHeader('Cache-Control', cacheControl);
+          return res.status(304).end();
+        }
+      }
+
+      res.setHeader('Content-Type', entry.mimeType);
+      res.setHeader('Cache-Control', cacheControl);
+      return res.send(entry.buffer);
     } catch (error) {
       res.status(500).json({ error: error.message });
     }
@@ -161,6 +216,7 @@ module.exports = (ctx) => {
     const { categoria } = req.params;
     try {
       await query('DELETE FROM menu WHERE UPPER(categoria) = UPPER(?)', [categoria]);
+      invalidateMenuCache(req.params.id || null);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
@@ -211,6 +267,8 @@ module.exports = (ctx) => {
         }
       }
 
+      invalidateMenuCache(req.params.id || null);
+      invalidateSistemaConfigCache('categorias_cozinha', 'categorias_churrasco');
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) {
@@ -261,6 +319,7 @@ module.exports = (ctx) => {
           throw errCol;
         }
       }
+      invalidateMenuCache(req.params.id || null);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
@@ -310,6 +369,7 @@ module.exports = (ctx) => {
         }
       }
 
+      invalidateMenuCache(req.params.id || null);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true, id: newId });
     } catch (error) { res.status(500).json({ error: error.message }); }
@@ -319,6 +379,7 @@ module.exports = (ctx) => {
   router.delete('/:id', isAdmin, async (req, res) => {
     try {
       await query('DELETE FROM menu WHERE id = ?', [req.params.id]);
+      invalidateMenuCache(req.params.id || null);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }

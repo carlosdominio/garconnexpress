@@ -7,6 +7,11 @@ const {
   mapearCreatedAtParaReinsercao,
   getWherePedidosSetorSql
 } = require('../utils/setores');
+const {
+  getMenuImageMap,
+  invalidateMenuCache,
+  sendJsonWithEtag
+} = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -48,6 +53,9 @@ module.exports = (ctx) => {
   } = ctx;
   const buildImgExpr = getSqlMenuImagemExpr || ((col = 'm.imagem', idCol = 'm.id') => `CASE WHEN ${col} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idCol} AS TEXT) || '/imagem/' || CAST(LENGTH(${col}) AS TEXT)) ELSE ${col} END`);
   const emitirEstoque = async (changedIds) => {
+    if (Array.isArray(changedIds) && changedIds.length > 0) {
+      invalidateMenuCache();
+    }
     if (typeof emitirAtualizacaoEstoqueSeNecessario === 'function') {
       return emitirAtualizacaoEstoqueSeNecessario(changedIds);
     }
@@ -304,9 +312,6 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos
   router.get('/', ensureDbInitialized, isAuthenticated, async (req, res) => {
-    if (typeof checkAndNotifyDelayedOrders === 'function') {
-      checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
-    }
     if (req.query.ping === '1') {
       return res.json({ ok: true });
     }
@@ -356,9 +361,6 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos/cozinha
   router.get('/cozinha', ensureDbInitialized, isAuthenticated, async (req, res) => {
-    if (typeof checkAndNotifyDelayedOrders === 'function') {
-      checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
-    }
     res.setHeader('X-Debug-Version', '1.0.3');
     try {
       const filterCozinha = await getFilterCozinha();
@@ -400,9 +402,6 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos/churrasco
   router.get('/churrasco', ensureDbInitialized, isAuthenticated, async (req, res) => {
-    if (typeof checkAndNotifyDelayedOrders === 'function') {
-      checkAndNotifyDelayedOrders().catch(err => console.warn('⚠️ Erro ao verificar atrasos (background):', err.message));
-    }
     try {
       const filterChurrasco = await getFilterChurrasco();
       const whereClause = getWherePedidosSetorSql();
@@ -603,7 +602,6 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos/mesa/:mesaId
   router.get('/mesa/:mesaId', ensureDbInitialized, isAuthenticated, async (req, res) => { 
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     try {
       const pedidoRes = await query(`SELECT p.*, CAST(p.created_at AS TEXT) as created_str FROM pedidos p WHERE mesa_id = ? AND status NOT IN ('entregue', 'cancelado', 'rascunho') ORDER BY created_at DESC LIMIT 1`, [req.params.mesaId]);
       const pedido = pedidoRes.rows[0] || null;
@@ -612,19 +610,19 @@ module.exports = (ctx) => {
           pedido.created_at = normalizarDataIsoUtc(pedido.created_str || pedido.created_at) || pedido.created_at;
           delete pedido.created_str;
         }
-        if (typeof consolidarItensPedido === 'function') {
-          try { await consolidarItensPedido(pedido.id); } catch (eCons) {
-            console.warn('⚠️ Aviso ao consolidar itens em /mesa/:mesaId:', eCons.message);
-          }
-        }
         try {
           // FIX #4: LEFT JOIN para não esconder itens cujo menu foi removido
-          const imgExprMesa = buildImgExpr('m.imagem', 'm.id');
-          const itensRes = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprMesa} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprMesa} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]));
+          const [itensRes, imgMap] = await Promise.all([
+            query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [pedido.id])),
+            getMenuImageMap(query)
+          ]);
           const itensNorm = normalizarTimestampsItens(itensRes.rows);
-          if (typeof normalizarUrlImagemMenu === 'function') {
-            itensNorm.forEach(r => normalizarUrlImagemMenu(r, req, 'imagem'));
-          }
+          itensNorm.forEach(r => {
+            r.imagem = imgMap.get(String(r.menu_id)) || null;
+            if (typeof normalizarUrlImagemMenu === 'function') {
+              normalizarUrlImagemMenu(r, req, 'imagem');
+            }
+          });
           pedido.itens = itensNorm;
         } catch (itemErr) {
           // FIX #3: nunca mascarar falha de SQL com pedido.itens = [] quando há itens
@@ -632,7 +630,7 @@ module.exports = (ctx) => {
           throw itemErr;
         }
       }
-      res.json(pedido); 
+      return sendJsonWithEtag(req, res, pedido, { cacheControl: 'private, no-cache' });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
@@ -682,18 +680,21 @@ module.exports = (ctx) => {
 
   // GET /api/pedidos/:id/itens
   router.get('/:id/itens', ensureDbInitialized, isAuthenticated, async (req, res) => { 
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     try {
       const pedidoRes = await query("SELECT garcom_id FROM pedidos WHERE id = ?", [req.params.id]);
       if (pedidoRes.rows.length === 0) return res.status(404).json({ error: 'Pedido não encontrado' });
-      await consolidarItensPedido(req.params.id);
-      const imgExprItens = buildImgExpr('m.imagem', 'm.id');
-      const result = await query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprItens} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco, ${imgExprItens} as imagem FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]));
+      const [result, imgMap] = await Promise.all([
+        query(`SELECT pi.*, CAST(pi.created_at AS TEXT) as created_str, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id]).catch(() => query(`SELECT pi.*, COALESCE(m.nome, 'Item Removido') as nome, COALESCE(pi.preco, m.preco, 0) as preco, m.categoria, m.enviar_cozinha, m.enviar_churrasco FROM pedido_itens pi LEFT JOIN menu m ON pi.menu_id = m.id WHERE pi.pedido_id = ? ORDER BY pi.status DESC, pi.id ASC`, [req.params.id])),
+        getMenuImageMap(query)
+      ]);
       const rowsItens = normalizarTimestampsItens(result.rows);
-      if (typeof normalizarUrlImagemMenu === 'function') {
-        rowsItens.forEach(r => normalizarUrlImagemMenu(r, req, 'imagem'));
-      }
-      res.json(rowsItens);
+      rowsItens.forEach(r => {
+        r.imagem = imgMap.get(String(r.menu_id)) || null;
+        if (typeof normalizarUrlImagemMenu === 'function') {
+          normalizarUrlImagemMenu(r, req, 'imagem');
+        }
+      });
+      return sendJsonWithEtag(req, res, rowsItens, { cacheControl: 'private, no-cache' });
     } catch (error) {
       console.error('Erro ao buscar itens do pedido:', error);
       res.status(500).json({ error: error.message });
@@ -1297,7 +1298,14 @@ module.exports = (ctx) => {
       }
       const jaTinhaPendenteAntes = (itensAtuais || []).some(i => i.status === 'pendente' || i.status === 'pronto');
       const pedidoAtualRes = (await query("SELECT observacao, cobrar_taxa, status FROM pedidos WHERE id = ?", [id])).rows[0];
-      const menuItems = (await query("SELECT id, nome, preco, categoria, enviar_cozinha, enviar_churrasco FROM menu")).rows;
+      const neededMenuIds = [...new Set(
+        [...(itensAtuais || []), ...(itens || [])]
+          .map(i => parseInt(i && i.menu_id, 10))
+          .filter(mid => !isNaN(mid) && mid > 0)
+      )];
+      const menuItems = neededMenuIds.length > 0
+        ? (await query(`SELECT id, nome, preco, categoria, enviar_cozinha, enviar_churrasco FROM menu WHERE id IN (${neededMenuIds.map(() => '?').join(',')})`, neededMenuIds)).rows
+        : [];
       const menuMap = {};
       menuItems.forEach(m => { menuMap[m.id] = m; });
 

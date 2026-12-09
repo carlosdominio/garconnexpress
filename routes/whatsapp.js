@@ -1,4 +1,9 @@
 const express = require('express');
+const {
+  getCachedSistemaConfig,
+  invalidateSistemaConfigCache,
+  sendJsonWithEtag
+} = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -44,14 +49,14 @@ module.exports = (ctx) => {
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     try {
-      const configRes = await query("SELECT valor FROM sistema_config WHERE chave = 'whatsapp_enabled'");
-      const isEnabled = configRes.rows && configRes.rows.length > 0 ? configRes.rows[0].valor === 'true' : true;
+      const enabledRaw = await getCachedSistemaConfig(query, 'whatsapp_enabled', 60);
+      const isEnabled = enabledRaw !== null ? enabledRaw === 'true' : true;
 
       let numbersDisplay = 'Configurado';
       if (req.user && req.user.role === 'admin') {
-        const configNums = await query("SELECT valor FROM sistema_config WHERE chave = 'whatsapp_notify_numbers'");
-        if (configNums.rows && configNums.rows.length > 0 && configNums.rows[0].valor) {
-          numbersDisplay = configNums.rows[0].valor;
+        const numsVal = await getCachedSistemaConfig(query, 'whatsapp_notify_numbers', 60);
+        if (numsVal) {
+          numbersDisplay = numsVal;
         } else if (process.env.WHATSAPP_NOTIFY_NUMBER) {
           numbersDisplay = process.env.WHATSAPP_NOTIFY_NUMBER;
         } else {
@@ -111,6 +116,8 @@ module.exports = (ctx) => {
     const { enabled } = req.body;
     try {
       await query("UPDATE sistema_config SET valor = ? WHERE chave = 'whatsapp_enabled'", [enabled ? 'true' : 'false']);
+      invalidateSistemaConfigCache('whatsapp_enabled');
+      if (typeof ctx.invalidateWhatsappConfigCache === 'function') ctx.invalidateWhatsappConfigCache();
       res.json({ success: true, enabled });
     } catch (error) {
       res.status(500).json({ error: error.message });
@@ -126,6 +133,8 @@ module.exports = (ctx) => {
       } else {
         await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('whatsapp_notify_numbers', ?)", [number]);
       }
+      invalidateSistemaConfigCache('whatsapp_notify_numbers');
+      if (typeof ctx.invalidateWhatsappConfigCache === 'function') ctx.invalidateWhatsappConfigCache();
 
       const state = getWhatsappState ? getWhatsappState() : {};
       if (state.whatsappSocket && state.whatsappSocket.connected && number) {
@@ -159,12 +168,9 @@ module.exports = (ctx) => {
   // GET /api/bot-responses
   router.get('/bot-responses', async (req, res) => {
     try {
-      const { rows } = await query("SELECT valor FROM sistema_config WHERE chave = 'bot_responses'");
-      if (rows && rows.length > 0 && rows[0].valor) {
-        res.json(JSON.parse(rows[0].valor));
-      } else {
-        res.json({});
-      }
+      const raw = await getCachedSistemaConfig(query, 'bot_responses', 60);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return sendJsonWithEtag(req, res, parsed, { cacheControl: 'private, no-cache' });
     } catch(err) {
       console.error('Erro GET /api/bot-responses', err);
       res.status(500).json({ error: err.message });
@@ -181,6 +187,8 @@ module.exports = (ctx) => {
       } else {
         await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('bot_responses', ?)", [valor]);
       }
+      invalidateSistemaConfigCache('bot_responses');
+      if (typeof ctx.invalidateWhatsappConfigCache === 'function') ctx.invalidateWhatsappConfigCache();
       res.json({ success: true });
     } catch(err) {
       console.error('Erro POST /api/bot-responses', err);

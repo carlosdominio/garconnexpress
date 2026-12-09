@@ -3,6 +3,8 @@
  * Garante que colaboradores deslogados, bloqueados ou fora de fila (em pausa) não recebam notificações.
  */
 
+const { operationalCache, invalidatePushSubsCache } = require('./cache');
+
 function isFlagTrue(val) {
   return val === true || val === 1 || val === '1' || val === 't' || val === 'true';
 }
@@ -81,6 +83,12 @@ async function verificarDisponibilidadeCadastroSubscribe(queryFn, user, reqPausa
 
 async function fetchPushSubscriptionsWithStatus(queryFn, appTargets = null) {
   const types = appTargets ? expandAppTypes(appTargets) : [];
+  const cacheKey = `push_subs:${types.join(',') || 'all'}`;
+  const cached = operationalCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   let whereSql = '';
   const params = [];
   if (types.length > 0) {
@@ -90,7 +98,7 @@ async function fetchPushSubscriptionsWithStatus(queryFn, appTargets = null) {
 
   try {
     const res = await queryFn(
-      `SELECT ps.*,
+      `SELECT ps.id, ps.garcom_id, ps.endpoint, ps.p256dh, ps.auth, ps.app_type, ps.is_native, ps.pausado, ps.created_at,
               g.id AS garcom_row_id,
               g.is_online AS garcom_is_online,
               g.ativo AS garcom_ativo,
@@ -102,15 +110,20 @@ async function fetchPushSubscriptionsWithStatus(queryFn, appTargets = null) {
        ${whereSql}`,
       params
     );
-    return (res && res.rows) ? res.rows : [];
+    const rows = (res && res.rows) ? res.rows : [];
+    operationalCache.set(cacheKey, rows, 30);
+    return rows;
   } catch (eJoin) {
-    let subsSql = 'SELECT * FROM push_subscriptions';
+    let subsSql = 'SELECT id, garcom_id, endpoint, p256dh, auth, app_type, is_native, pausado, created_at FROM push_subscriptions';
     if (types.length > 0) {
       subsSql += ` WHERE LOWER(COALESCE(app_type, '')) IN (${types.map(() => '?').join(', ')})`;
     }
     const subsRes = await queryFn(subsSql, params);
     const subs = (subsRes && subsRes.rows) ? subsRes.rows : [];
-    if (subs.length === 0) return [];
+    if (subs.length === 0) {
+      operationalCache.set(cacheKey, [], 30);
+      return [];
+    }
 
     let garcons = [];
     try {
@@ -126,7 +139,7 @@ async function fetchPushSubscriptionsWithStatus(queryFn, appTargets = null) {
       if (g.usuario) byKey.set(`user:${String(g.usuario).trim().toLowerCase()}`, g);
     }
 
-    return subs.map((sub) => {
+    const rows = subs.map((sub) => {
       const gId = String(sub.garcom_id || '').trim();
       if (!gId || gId.startsWith('admin:')) return sub;
       const g = byKey.get(`id:${gId}`) || byKey.get(`user:${gId.toLowerCase()}`) || null;
@@ -139,6 +152,8 @@ async function fetchPushSubscriptionsWithStatus(queryFn, appTargets = null) {
         garcom_pausado: g.pausado
       };
     });
+    operationalCache.set(cacheKey, rows, 30);
+    return rows;
   }
 }
 
@@ -172,7 +187,10 @@ async function removerPushSubscriptionsUsuario(queryFn, { endpoint = null, garco
     .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
     .map(v => String(v).trim());
   const uniqueIds = [...new Set(rawIds)];
-  if (uniqueIds.length === 0) return;
+  if (uniqueIds.length === 0) {
+    if (cleanEndpoint) invalidatePushSubsCache();
+    return;
+  }
 
   const exactPlaceholders = uniqueIds.map(() => '?').join(', ');
   const lowerIds = [...new Set(uniqueIds.map(v => v.toLowerCase()))];
@@ -195,6 +213,7 @@ async function removerPushSubscriptionsUsuario(queryFn, { endpoint = null, garco
       params
     ).catch(() => {});
   }
+  invalidatePushSubsCache();
 }
 
 module.exports = {

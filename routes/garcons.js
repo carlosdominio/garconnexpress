@@ -1,5 +1,10 @@
 const express = require('express');
 const { removerPushSubscriptionsUsuario } = require('../utils/pushEligibility');
+const {
+  operationalCache,
+  invalidateGarconsCache,
+  sendJsonWithEtag
+} = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -57,6 +62,7 @@ module.exports = (ctx) => {
             usuario: garcomInfo.usuario || decoded.usuario,
             appType: appTypeReq || (cargoFinal !== 'todos' ? cargoFinal : null)
           });
+          invalidateGarconsCache();
           console.log(`👋 Colaborador ${garcomInfo.usuario || decoded.usuario} offline (logout, pausado=${estadoPausaReal}, push removido).`);
 
           if (typeof safePusherTrigger === 'function') {
@@ -115,6 +121,7 @@ module.exports = (ctx) => {
       if (endpoint) {
         await query("UPDATE push_subscriptions SET pausado = ? WHERE endpoint = ?", [valPausado ? 1 : 0, endpoint]).catch(() => {});
       }
+      invalidateGarconsCache();
 
       console.log(`👤 Colaborador ${usuario} (${cargo}) agora está ${valPausado ? 'PAUSADO' : 'DISPONÍVEL'}.`);
 
@@ -193,6 +200,7 @@ module.exports = (ctx) => {
           await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [pausado ? 1 : 0, String(id), String(garcom.usuario)]);
         }
       } catch(e) {}
+      invalidateGarconsCache();
 
       if (cargo === 'cozinha' || cargo === 'churrasqueiro' || cargo === 'motoboy') {
         await safePusherTrigger('garconnexpress', 'setor-fila-alterada', {
@@ -277,6 +285,7 @@ module.exports = (ctx) => {
         });
         console.log(`🔒 Colaborador ${garcom.usuario} bloqueado pelo Admin. Comando de logout enviado via Pusher.`);
       }
+      invalidateGarconsCache();
 
       res.json({ success: true, ativo: novoAtivo, bloqueado: bloqueado });
     } catch (error) {
@@ -287,21 +296,27 @@ module.exports = (ctx) => {
   // GET /api/garcons
   router.get('/garcons', ensureDbInitialized, isAuthenticated, async (req, res) => {
     try {
-      let result;
-      try {
-        result = await query('SELECT id, nome, usuario, telefone, comissao, diaria, is_online, cargo, ativo FROM garcons ORDER BY nome');
-      } catch (errCol) {
+      const bypassCache = req.query.fresh === '1';
+      let rows = !bypassCache ? operationalCache.get('garcons_list') : undefined;
+      if (rows === undefined) {
+        let result;
         try {
-          result = await query('SELECT id, nome, usuario, telefone, comissao, diaria, is_online, cargo FROM garcons ORDER BY nome');
-        } catch (e2) {
+          result = await query('SELECT id, nome, usuario, telefone, comissao, diaria, is_online, cargo, ativo FROM garcons ORDER BY nome');
+        } catch (errCol) {
           try {
-            result = await query('SELECT id, nome, usuario, telefone, comissao, diaria, is_online FROM garcons ORDER BY nome');
-          } catch (e3) {
-            result = await query('SELECT id, nome, usuario, telefone, comissao, is_online FROM garcons ORDER BY nome');
+            result = await query('SELECT id, nome, usuario, telefone, comissao, diaria, is_online, cargo FROM garcons ORDER BY nome');
+          } catch (e2) {
+            try {
+              result = await query('SELECT id, nome, usuario, telefone, comissao, diaria, is_online FROM garcons ORDER BY nome');
+            } catch (e3) {
+              result = await query('SELECT id, nome, usuario, telefone, comissao, is_online FROM garcons ORDER BY nome');
+            }
           }
         }
+        rows = result.rows || [];
+        operationalCache.set('garcons_list', rows, 30);
       }
-      res.json(result.rows);
+      return sendJsonWithEtag(req, res, rows, { cacheControl: 'private, no-cache' });
     } catch (error) {
       console.error('❌ ERRO NA ROTA /api/garcons:', error);
       res.status(500).json({ error: error.message });
@@ -320,6 +335,7 @@ module.exports = (ctx) => {
       } catch (errCol) {
         await query('INSERT INTO garcons (nome, usuario, senha, telefone, comissao, diaria) VALUES (?, ?, ?, ?, ?, ?)', [nome, usuario, hashed, telefone, comissao || 0, diaria]);
       }
+      invalidateGarconsCache();
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
@@ -344,6 +360,7 @@ module.exports = (ctx) => {
           await query('UPDATE garcons SET nome = ?, usuario = ?, telefone = ?, comissao = ?, diaria = ? WHERE id = ?', [nome, usuario, telefone, comissao || 0, diaria, req.params.id]);
         }
       }
+      invalidateGarconsCache();
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
@@ -358,6 +375,7 @@ module.exports = (ctx) => {
         usuario: garcom.rows && garcom.rows[0] ? garcom.rows[0].usuario : null
       });
       await query('DELETE FROM garcons WHERE id = ?', [req.params.id]);
+      invalidateGarconsCache();
       res.json({ success: true });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });

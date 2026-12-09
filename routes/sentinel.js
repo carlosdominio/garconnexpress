@@ -1,4 +1,8 @@
 const express = require('express');
+const {
+  getCachedSistemaConfig,
+  invalidateSistemaConfigCache
+} = require('../utils/cache');
 
 module.exports = (ctx) => {
   const {
@@ -10,42 +14,9 @@ module.exports = (ctx) => {
   } = ctx;
 
   const router = express.Router();
-
-  // Inicialização assíncrona da tabela sentinel_logs
-  (async () => {
-    try {
-      if (isPostgres) {
-        await query(`
-          CREATE TABLE IF NOT EXISTS sentinel_logs (
-            id SERIAL PRIMARY KEY,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            modulo VARCHAR(50) NOT NULL,
-            gravidade VARCHAR(20) DEFAULT 'atencao',
-            mensagem TEXT NOT NULL,
-            detalhes TEXT,
-            diagnostico_ia TEXT,
-            resolvido INTEGER DEFAULT 0
-          )
-        `);
-      } else {
-        await query(`
-          CREATE TABLE IF NOT EXISTS sentinel_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            modulo VARCHAR(50) NOT NULL,
-            gravidade VARCHAR(20) DEFAULT 'atencao',
-            mensagem TEXT NOT NULL,
-            detalhes TEXT,
-            diagnostico_ia TEXT,
-            resolvido INTEGER DEFAULT 0
-          )
-        `);
-      }
-      console.log('🛡️ [Sentinel AI] Tabela sentinel_logs pronta para operação.');
-    } catch (e) {
-      console.warn('🛡️ [Sentinel AI] Aviso ao criar tabela sentinel_logs:', e.message);
-    }
-  })();
+  const telemetriaCooldown = new Map();
+  const TELEMETRIA_TTL_MS = 60 * 1000;
+  const TELEMETRIA_MAX_ENTRIES = 200;
 
   // Helper para buscar a chave da Groq (.env ou banco)
   async function obterChaveGroq() {
@@ -53,9 +24,9 @@ module.exports = (ctx) => {
       return process.env.GROQ_API_KEY.trim();
     }
     try {
-      const res = await query("SELECT valor FROM sistema_config WHERE chave = 'groq_api_key'");
-      if (res.rows.length > 0 && res.rows[0].valor) {
-        return res.rows[0].valor.trim();
+      const val = await getCachedSistemaConfig(query, 'groq_api_key', 120);
+      if (val && typeof val === 'string' && val.trim() !== '') {
+        return val.trim();
       }
     } catch (e) {}
     return null;
@@ -147,9 +118,9 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
   }
 
   // Função central para registrar incidentes no Sentinel
-  async function registrarIncidente({ modulo, gravidade = 'atencao', mensagem, detalhes = null }) {
+  async function registrarIncidente({ modulo, gravidade = 'atencao', mensagem, detalhes = null, diagnosticoPreComputado = null }) {
     try {
-      const diagnostico = await diagnosticarComGroq(modulo, gravidade, mensagem, detalhes);
+      const diagnostico = diagnosticoPreComputado || await diagnosticarComGroq(modulo, gravidade, mensagem, detalhes);
       const res = await query(
         `INSERT INTO sentinel_logs (modulo, gravidade, mensagem, detalhes, diagnostico_ia) VALUES (?, ?, ?, ?, ?) RETURNING id, created_at`,
         [modulo, gravidade, mensagem, detalhes, diagnostico]
@@ -256,7 +227,8 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
         modulo,
         gravidade,
         mensagem,
-        detalhes
+        detalhes,
+        diagnosticoPreComputado: diagnostico
       });
 
       res.json({
@@ -287,6 +259,7 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
           [valChave]
         );
       }
+      invalidateSistemaConfigCache('groq_api_key');
       res.json({ success: true, configurado: Boolean(valChave) });
     } catch (error) {
       res.status(500).json({ error: error.message });
@@ -309,6 +282,22 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
     const { modulo = 'FRONTEND', mensagem, detalhes, gravidade = 'atencao' } = req.body;
     if (!mensagem) return res.status(400).json({ error: 'Mensagem obrigatória' });
     try {
+      const agora = Date.now();
+      const dedupKey = `${modulo}:${mensagem}`;
+      const expiraEm = telemetriaCooldown.get(dedupKey);
+      if (expiraEm && expiraEm > agora) {
+        return res.json({ success: true, deduplicated: true });
+      }
+      if (telemetriaCooldown.size >= TELEMETRIA_MAX_ENTRIES) {
+        for (const [k, exp] of telemetriaCooldown.entries()) {
+          if (exp <= agora || telemetriaCooldown.size >= TELEMETRIA_MAX_ENTRIES) {
+            telemetriaCooldown.delete(k);
+          }
+          if (telemetriaCooldown.size < TELEMETRIA_MAX_ENTRIES) break;
+        }
+      }
+      telemetriaCooldown.set(dedupKey, agora + TELEMETRIA_TTL_MS);
+
       const log = await registrarIncidente({ modulo, gravidade, mensagem, detalhes });
       res.json({ success: true, log_id: log?.id });
     } catch (error) {

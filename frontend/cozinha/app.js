@@ -554,6 +554,9 @@ const _cozinhaAlertasRecentes = new Map();
 let _carregandoPedidosInFlight = null;
 let _recarregarPedidosPendente = false;
 let _pendenteVerificarNovosCozinha = false;
+const _cozinhaRetryDelays = [10000, 20000, 40000, 60000];
+let _cozinhaRetryAttempt = 0;
+let _cozinhaRetryTimeout = null;
 
 function jaAlertouPedidoRecentemente(chave, janelaMs = 8000) {
     if (!chave) return false;
@@ -605,6 +608,8 @@ async function carregarPedidos(opcoes = {}) {
     }
 
     _carregandoPedidosInFlight = (async () => {
+    clearTimeout(_cozinhaRetryTimeout);
+    _cozinhaRetryTimeout = null;
     try {
         const [caixaRes, pedidosRes] = await Promise.all([
             fetch('/api/caixa/status'),
@@ -612,6 +617,7 @@ async function carregarPedidos(opcoes = {}) {
         ]);
         
         if (!caixaRes.ok || !pedidosRes.ok) throw new Error('Erro na resposta das APIs');
+        _cozinhaRetryAttempt = 0;
         
         const caixa = await caixaRes.json();
         const container = document.getElementById('pedidos-container');
@@ -683,7 +689,16 @@ async function carregarPedidos(opcoes = {}) {
             renderizarPedidos([]);
             if (typeof Swal !== 'undefined') Swal.fire('Erro', 'Não foi possível carregar os pedidos. Verifique sua conexão.', 'error');
         }
-        setTimeout(carregarPedidos, 5000);
+        clearTimeout(_cozinhaRetryTimeout);
+        _cozinhaRetryTimeout = null;
+        if (!document.hidden) {
+            const delay = _cozinhaRetryDelays[Math.min(_cozinhaRetryAttempt, _cozinhaRetryDelays.length - 1)];
+            _cozinhaRetryAttempt = Math.min(_cozinhaRetryAttempt + 1, _cozinhaRetryDelays.length - 1);
+            _cozinhaRetryTimeout = setTimeout(() => {
+                _cozinhaRetryTimeout = null;
+                if (!document.hidden) carregarPedidos();
+            }, delay);
+        }
     } finally {
         _primeiroCarregamentoCozinha = false;
         _carregandoPedidosInFlight = null;
@@ -1334,18 +1349,21 @@ async function configurarPusher() {
 
         canal.bind('status-caixa-atualizado', (data) => {
             console.log('📢 Status do Caixa atualizado:', data);
-            verificarCaixa();
             if (cozinhaPausado) {
+                verificarCaixa();
                 console.log('⏸️ [Cozinha] Alerta de caixa suprimido: Cozinha está em PAUSA (fora da fila).');
                 return;
             }
-            if (data.status === 'fechado') {
+            if (data && data.status === 'fechado') {
+                verificarCaixa();
                 if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
                 dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa foi fechado! Bom descanso.", 'error');
-            } else if (data.status === 'aberto') {
+            } else if (data && data.status === 'aberto') {
                 tocarCampainha();
                 dispararToastSistema('status-caixa-atualizado', { status: 'ABERTO' }, "O caixa foi aberto! Bom trabalho.", 'success');
                 carregarPedidos();
+            } else {
+                verificarCaixa();
             }
         });
 
@@ -2000,6 +2018,9 @@ document.addEventListener('visibilitychange', () => {
   if (isNativeApp && (document.visibilityState === 'visible' || document.visibilityState === 'hidden')) {
     limparNotificacoesNativas();
   }
+  if (document.visibilityState === 'visible' && localStorage.getItem('cozinha_token') && localStorage.getItem('cozinha_logado') && !cozinhaPausado) {
+    agendarCarregarPedidos();
+  }
 });
 
 // Atualizar tempos a cada segundo para o efeito de cronômetro
@@ -2008,6 +2029,7 @@ setInterval(atualizarCronometros, 1000);
 // Recarregar lista completa a cada 60s apenas se Pusher estiver offline; com Pusher ativo, sync a cada 3 min
 let _cozinhaPollTicks = 0;
 setInterval(() => {
+    if (document.hidden) return;
     _cozinhaPollTicks++;
     const pusherConectado = typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state === 'connected';
     if (!pusherConectado || (_cozinhaPollTicks % 3 === 0)) {
@@ -2118,7 +2140,7 @@ async function verificarVersaoSistema() {
         const baseVersao = (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:')
             ? API_BASE_URL
             : '';
-        const res = await fetch(`${baseVersao}/api/versao?_t=${Date.now()}`, { cache: 'no-store' });
+        const res = await fetch(`${baseVersao}/api/versao`);
         if (!res.ok) return;
         const data = await res.json();
         if (data && data.versao) {
@@ -2143,7 +2165,10 @@ async function verificarVersaoSistema() {
     }
 }
 verificarVersaoSistema();
-setInterval(verificarVersaoSistema, 5 * 60 * 1000);
+setInterval(() => {
+    if (document.hidden) return;
+    verificarVersaoSistema();
+}, 5 * 60 * 1000);
 
 // Desbloqueia áudio no primeiro clique do usuário
 document.addEventListener('click', () => {
