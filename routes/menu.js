@@ -8,6 +8,12 @@ const {
   invalidateSistemaConfigCache,
   sendJsonWithEtag
 } = require('../utils/cache');
+const {
+  uploadDataUriToBlobIfConfigured,
+  deleteVercelBlobIfConfigured,
+  getBase64MenuImageStats,
+  migrarLoteImagensMenuParaBlob
+} = require('../utils/blobMenu');
 
 module.exports = (ctx) => {
   const {
@@ -114,6 +120,47 @@ module.exports = (ctx) => {
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
+  // GET /api/menu/imagens-base64-status - Diagnóstico leve de imagens Base64 pendentes no banco
+  router.get('/imagens-base64-status', ensureDbInitialized, isAdmin, async (req, res) => {
+    try {
+      const stats = await getBase64MenuImageStats(query);
+      res.json(stats);
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // POST /api/menu/migrar-imagens-blob - Migra lote de imagens Base64 do Postgres para o Vercel Blob
+  router.post('/migrar-imagens-blob', ensureDbInitialized, isAdmin, async (req, res) => {
+    const body = req.body || {};
+    const dryRun = Boolean(body.dryRun || req.query.dryRun === '1' || req.query.dryRun === 'true');
+    const limit = body.limit || req.query.limit || 10;
+    const afterId = body.afterId || req.query.afterId || 0;
+
+    if (!dryRun && !process.env.BLOB_READ_WRITE_TOKEN && typeof ctx.blobPut !== 'function') {
+      return res.status(400).json({
+        success: false,
+        error: 'BLOB_READ_WRITE_TOKEN não configurado no servidor.'
+      });
+    }
+
+    try {
+      const result = await migrarLoteImagensMenuParaBlob({
+        queryFn: query,
+        blobPut: ctx.blobPut || null,
+        limit,
+        afterId,
+        dryRun
+      });
+      if (result.migrados > 0 && !dryRun && typeof safePusherTrigger === 'function') {
+        await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
+      }
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
   // GET /api/menu/:id/imagem (e /:id/imagem/:v) - Proxy cacheado para imagens Base64 salvas no banco, evitando Egress repetido
   router.get(['/:id/imagem', '/:id/imagem/:v'], ensureDbInitialized, async (req, res) => {
     try {
@@ -215,7 +262,14 @@ module.exports = (ctx) => {
   router.delete('/categoria/:categoria', isAdmin, async (req, res) => {
     const { categoria } = req.params;
     try {
+      const oldImgsRes = await query(
+        "SELECT imagem FROM menu WHERE UPPER(categoria) = UPPER(?) AND imagem LIKE '%vercel-storage.com%'",
+        [categoria]
+      ).catch(() => ({ rows: [] }));
       await query('DELETE FROM menu WHERE UPPER(categoria) = UPPER(?)', [categoria]);
+      for (const row of (oldImgsRes.rows || [])) {
+        await deleteVercelBlobIfConfigured(row.imagem, { blobDel: ctx.blobDel || null });
+      }
       invalidateMenuCache(req.params.id || null);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });
@@ -294,13 +348,27 @@ module.exports = (ctx) => {
     const idEscaped = String(req.params.id || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const proxyImgRegex = new RegExp(`(?:^|/)api/menu/${idEscaped}/imagem(?:/[^/?#]*)?(?:\\?.*)?$`, 'i');
     const preservarImagemExistente = typeof imagem === 'string' && proxyImgRegex.test(imagem.trim());
-    const updateSql = preservarImagemExistente
-      ? 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?'
-      : 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, imagem = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?';
-    const updateParams = preservarImagemExistente
-      ? [nome, categoria, valPreco, valPrecoOriginal, descricao, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id]
-      : [nome, categoria, valPreco, valPrecoOriginal, descricao, imagem, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id];
+    let imagemFinal = imagem;
+    let imagemAnterior = null;
     try {
+      if (!preservarImagemExistente) {
+        const oldRowRes = await query('SELECT imagem FROM menu WHERE id = ?', [req.params.id]).catch(() => ({ rows: [] }));
+        imagemAnterior = oldRowRes.rows && oldRowRes.rows[0] ? oldRowRes.rows[0].imagem : null;
+        if (typeof imagemFinal === 'string' && imagemFinal.trim().startsWith('data:image/')) {
+          const uploaded = await uploadDataUriToBlobIfConfigured(imagemFinal, {
+            itemId: req.params.id,
+            nome,
+            blobPut: ctx.blobPut || null
+          });
+          imagemFinal = uploaded.url;
+        }
+      }
+      const updateSql = preservarImagemExistente
+        ? 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?'
+        : 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, imagem = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?';
+      const updateParams = preservarImagemExistente
+        ? [nome, categoria, valPreco, valPrecoOriginal, descricao, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id]
+        : [nome, categoria, valPreco, valPrecoOriginal, descricao, imagemFinal, estoque, dataValidade, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo, req.params.id];
       try {
         await query(updateSql, updateParams);
       } catch (errCol) {
@@ -319,9 +387,12 @@ module.exports = (ctx) => {
           throw errCol;
         }
       }
+      if (!preservarImagemExistente && imagemAnterior && imagemAnterior !== imagemFinal) {
+        await deleteVercelBlobIfConfigured(imagemAnterior, { blobDel: ctx.blobDel || null });
+      }
       invalidateMenuCache(req.params.id || null);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
-      res.json({ success: true });
+      res.json({ success: true, imagem: !preservarImagemExistente ? imagemFinal : undefined });
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
@@ -339,13 +410,21 @@ module.exports = (ctx) => {
     const emPromocao = em_promocao !== undefined ? (isPostgres ? em_promocao : (em_promocao ? 1 : 0)) : (isPostgres ? false : 0);
     const und = unidade || 'un';
     try {
+      let imagemFinal = imagem;
+      if (typeof imagemFinal === 'string' && imagemFinal.trim().startsWith('data:image/')) {
+        const uploaded = await uploadDataUriToBlobIfConfigured(imagemFinal, {
+          nome,
+          blobPut: ctx.blobPut || null
+        });
+        imagemFinal = uploaded.url;
+      }
       let newId = null;
       const doInsert = async () => {
         if (isPostgres) {
-          const result = await query('INSERT INTO menu (nome, categoria, preco, preco_original, descricao, imagem, estoque, validade, enviar_cozinha, enviar_churrasco, visivel, visivel_delivery, em_promocao, unidade, preco_custo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id', [nome, categoria, valPreco, valPrecoOriginal, descricao, imagem, estoque || -1, validade || null, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo]);
+          const result = await query('INSERT INTO menu (nome, categoria, preco, preco_original, descricao, imagem, estoque, validade, enviar_cozinha, enviar_churrasco, visivel, visivel_delivery, em_promocao, unidade, preco_custo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id', [nome, categoria, valPreco, valPrecoOriginal, descricao, imagemFinal, estoque || -1, validade || null, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo]);
           return result.rows && result.rows[0] ? result.rows[0].id : null;
         } else {
-          const result = await query('INSERT INTO menu (nome, categoria, preco, preco_original, descricao, imagem, estoque, validade, enviar_cozinha, enviar_churrasco, visivel, visivel_delivery, em_promocao, unidade, preco_custo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [nome, categoria, valPreco, valPrecoOriginal, descricao, imagem, estoque || -1, validade || null, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo]);
+          const result = await query('INSERT INTO menu (nome, categoria, preco, preco_original, descricao, imagem, estoque, validade, enviar_cozinha, enviar_churrasco, visivel, visivel_delivery, em_promocao, unidade, preco_custo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [nome, categoria, valPreco, valPrecoOriginal, descricao, imagemFinal, estoque || -1, validade || null, envCozinha, envChurrasco, isVisivel, isVisivelDelivery, emPromocao, und, custo]);
           return result.lastInsertRowid || result.lastID || null;
         }
       };
@@ -378,7 +457,12 @@ module.exports = (ctx) => {
   // DELETE /api/menu/:id
   router.delete('/:id', isAdmin, async (req, res) => {
     try {
+      const oldRowRes = await query('SELECT imagem FROM menu WHERE id = ?', [req.params.id]).catch(() => ({ rows: [] }));
+      const oldImg = oldRowRes.rows && oldRowRes.rows[0] ? oldRowRes.rows[0].imagem : null;
       await query('DELETE FROM menu WHERE id = ?', [req.params.id]);
+      if (oldImg) {
+        await deleteVercelBlobIfConfigured(oldImg, { blobDel: ctx.blobDel || null });
+      }
       invalidateMenuCache(req.params.id || null);
       await safePusherTrigger('garconnexpress', 'menu-atualizado', {});
       res.json({ success: true });

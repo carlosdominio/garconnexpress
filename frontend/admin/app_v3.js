@@ -2794,6 +2794,7 @@ function switchConfigSubTab(subTab) {
     if (typeof renderizarListaMenuConfig === 'function') {
       renderizarListaMenuConfig();
     }
+    verificarStatusImagensBlobCardapio();
   }
   else if (subTab === 'fcm') carregarNotificacoesFCM();
   else if (subTab === 'cozinha') {
@@ -6148,10 +6149,121 @@ async function exibirMenuConfig() {
     if (!Array.isArray(dadosMenu)) return;
     cardapio = dadosMenu; // Atualiza variável global
     renderizarListaMenuConfig(true); // Popula o select de categorias na primeira vez
+    verificarStatusImagensBlobCardapio();
   } catch (e) {
     console.error("Erro ao carregar cardápio admin:", e);
   }
 }
+
+let _migracaoBlobEmAndamento = false;
+async function verificarStatusImagensBlobCardapio() {
+  const box = document.getElementById('box-migrar-blob-cardapio');
+  const txt = document.getElementById('txt-migrar-blob-status');
+  const btn = document.getElementById('btn-migrar-blob-cardapio');
+  if (!box || !txt) return;
+
+  try {
+    const res = await fetch('/api/menu/imagens-base64-status', { showLoading: false });
+    if (!res.ok) return;
+    const data = await res.json();
+    const pendentes = Number(data && data.pendentes) || 0;
+    const bytes = Number(data && data.bytesEstimados) || 0;
+    if (pendentes <= 0) {
+      box.style.display = 'none';
+      return;
+    }
+
+    const mb = (bytes / (1024 * 1024)).toFixed(2);
+    box.style.display = 'flex';
+    if (data.blobTokenConfigurado) {
+      txt.innerText = `${pendentes} item(ns) com imagem Base64 no Postgres (~${mb} MB). Migre para o Vercel Blob para zerar leitura de TOAST.`;
+      if (btn && !_migracaoBlobEmAndamento) {
+        btn.disabled = false;
+        btn.style.opacity = '1';
+      }
+    } else {
+      txt.innerText = `${pendentes} item(ns) com imagem Base64 (~${mb} MB), mas BLOB_READ_WRITE_TOKEN não está ativo neste servidor.`;
+      if (btn) {
+        btn.disabled = true;
+        btn.style.opacity = '0.6';
+      }
+    }
+  } catch (e) {}
+}
+
+async function migrarImagensCardapioParaBlob() {
+  if (_migracaoBlobEmAndamento) return;
+  const confirmar = await mostrarConfirmacao(
+    'Deseja migrar todas as imagens Base64 do cardápio armazenadas no banco para o Vercel Blob? O visual dos itens permanece idêntico e o consumo do Supabase cairá.',
+    'Migrar Imagens para Blob',
+    'Migrar Agora',
+    'Cancelar',
+    '☁️'
+  );
+  if (!confirmar) return;
+
+  const btn = document.getElementById('btn-migrar-blob-cardapio');
+  const txt = document.getElementById('txt-migrar-blob-status');
+  _migracaoBlobEmAndamento = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = '⏳ MIGRANDO...';
+  }
+
+  let afterId = 0;
+  let totalMigrados = 0;
+  let totalBytes = 0;
+  let totalErros = 0;
+
+  try {
+    while (true) {
+      const res = await fetch('/api/menu/migrar-imagens-blob', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 10, afterId }),
+        showLoading: false
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+
+      totalMigrados += Number(data.migrados) || 0;
+      totalBytes += Number(data.bytesLiberados) || 0;
+      totalErros += Array.isArray(data.erros) ? data.erros.length : 0;
+
+      if (txt) {
+        const mbLib = (totalBytes / (1024 * 1024)).toFixed(2);
+        txt.innerText = `Migradas: ${totalMigrados} (${mbLib} MB liberados) | Restantes: ${data.restantes || 0}...`;
+      }
+
+      if (!data.verificados || data.restantes === 0 || (Number(data.lastId) || 0) <= afterId) {
+        break;
+      }
+      afterId = Number(data.lastId);
+    }
+
+    const mbTotal = (totalBytes / (1024 * 1024)).toFixed(2);
+    if (totalErros > 0) {
+      mostrarAlerta(`Migração finalizada: ${totalMigrados} imagem(ns) migrada(s) (${mbTotal} MB liberados), com ${totalErros} aviso(s).`, 'Migração Parcial', '⚠️');
+    } else {
+      mostrarToast(`✅ ${totalMigrados} imagem(ns) migrada(s) para o Vercel Blob (${mbTotal} MB liberados)!`);
+    }
+
+    invalidarCacheMenuAdmin();
+    await carregarCardapio();
+    await verificarStatusImagensBlobCardapio();
+  } catch (err) {
+    mostrarAlerta('Falha ao migrar imagens: ' + err.message, 'Erro', '❌');
+  } finally {
+    _migracaoBlobEmAndamento = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = '☁️ Migrar para Blob';
+    }
+  }
+}
+window.migrarImagensCardapioParaBlob = migrarImagensCardapioParaBlob;
 
 function renderizarListaMenuConfig(rebuildCategories = false) {
   const container = document.getElementById('lista-menu-config');
