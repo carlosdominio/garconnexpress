@@ -401,8 +401,8 @@ async function verificarHorarioCardapio(hora_abrir, hora_fechar) {
         deveEstarAberto = timeString >= hora_abrir || timeString < hora_fechar;
     }
     
-    const result = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_aberto'");
-    const statusAtual = result.rows && result.rows.length > 0 ? result.rows[0].valor === 'true' : true;
+    const valAtual = await getCachedSistemaConfig(query, 'cardapio_aberto', 60);
+    const statusAtual = valAtual !== null ? valAtual === 'true' : true;
     
     if (statusAtual !== deveEstarAberto) {
         const valor = deveEstarAberto ? 'true' : 'false';
@@ -445,6 +445,7 @@ if (!process.env.VERCEL) {
 
 
 // ENDPOINT PARA VERCEL CRON JOBS
+let lastCronCardapioRunMs = 0;
 app.get('/api/cron/cardapio', async (req, res) => {
     const cronSecret = process.env.CRON_SECRET;
     const authHeader = req.headers['authorization'];
@@ -453,6 +454,11 @@ app.get('/api/cron/cardapio', async (req, res) => {
     if (!isVercelCron && (!cronSecret || !authHeader || authHeader !== `Bearer ${cronSecret}`)) {
         return res.status(401).json({ error: 'Unauthorized cron request. CRON_SECRET or Vercel Cron header must be provided.' });
     }
+    const agoraCron = Date.now();
+    if (agoraCron - lastCronCardapioRunMs < 45000) {
+        return res.status(200).json({ status: 'debounced' });
+    }
+    lastCronCardapioRunMs = agoraCron;
     if (typeof botUrlFinal !== 'undefined' && botUrlFinal) {
         const pingUrl = botUrlFinal.endsWith('/') ? `${botUrlFinal}health` : `${botUrlFinal}/health`;
         const controller = new AbortController();
@@ -462,10 +468,9 @@ app.get('/api/cron/cardapio', async (req, res) => {
     }
     try {
         await checkAndSendScheduledFCM();
-        // --- FAXINA AUTOMÁTICA DIÁRIA (RODA APENAS 1 VEZ POR DIA) ---
+        // --- FAXINA AUTOMÁTICA DIÁRIA (RODA APENAS 1 VEZ POR DIA, VERIFICAÇÃO CACHEADA) ---
         const hoje = new Date().toISOString().substring(0, 10);
-        const rFaxina = await query("SELECT valor FROM sistema_config WHERE chave = 'ultima_faxina'");
-        const ultimaFaxina = rFaxina.rows && rFaxina.rows.length > 0 ? rFaxina.rows[0].valor : null;
+        const ultimaFaxina = await getCachedSistemaConfig(query, 'ultima_faxina', 300);
         if (ultimaFaxina !== hoje) {
             console.log('🧹 Registrando Faxina Diária Automática para hoje...', hoje);
             if (isPostgres) {
@@ -473,6 +478,7 @@ app.get('/api/cron/cardapio', async (req, res) => {
             } else {
                 await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('ultima_faxina', ?)", [hoje]);
             }
+            invalidateSistemaConfigCache('ultima_faxina');
 
             // Executa as queries pesadas em segundo plano sem bloquear a requisição HTTP da Cron
             (async () => {
@@ -524,14 +530,17 @@ app.get('/api/cron/cardapio', async (req, res) => {
         }
         // --- FIM FAXINA ---
 
-        const rAuto = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_auto'");
-        if (!rAuto.rows || rAuto.rows.length === 0 || rAuto.rows[0].valor !== 'true') return res.status(200).json({ status: 'skip' });
+        const cfgHorarios = await getCachedSistemaConfigMap(
+          query,
+          'cardapio_horarios',
+          "SELECT chave, valor FROM sistema_config WHERE chave IN ('cardapio_auto', 'cardapio_hora_abrir', 'cardapio_hora_fechar')",
+          [],
+          60
+        );
+        if (cfgHorarios['cardapio_auto'] !== 'true') return res.status(200).json({ status: 'skip' });
 
-        const rAbrir = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_hora_abrir'");
-        const rFechar = await query("SELECT valor FROM sistema_config WHERE chave = 'cardapio_hora_fechar'");
-        
-        const hora_abrir = rAbrir.rows && rAbrir.rows.length > 0 ? rAbrir.rows[0].valor : null;
-        const hora_fechar = rFechar.rows && rFechar.rows.length > 0 ? rFechar.rows[0].valor : null;
+        const hora_abrir = cfgHorarios['cardapio_hora_abrir'] || null;
+        const hora_fechar = cfgHorarios['cardapio_hora_fechar'] || null;
         
         await verificarHorarioCardapio(hora_abrir, hora_fechar);
         res.status(200).json({ status: 'success' });
@@ -2745,8 +2754,29 @@ app.delete('/api/debug/push-subs/:id', isAdmin, ensureDbInitialized, async (req,
 });
 
 // --- LIMPEZA AUTOMÁTICA DE PEDIDOS ANTIGOS (RETENÇÃO DE 30 DIAS) ---
-async function purgarHistoricoAntigo30Dias() {
+let lastPurgaHistoricoMemoryMs = 0;
+async function purgarHistoricoAntigo30Dias(forcar = false) {
+  const agoraMs = Date.now();
+  if (!forcar && agoraMs - lastPurgaHistoricoMemoryMs < 6 * 60 * 60 * 1000) {
+    return { removidos: 0, skipped: true };
+  }
   try {
+    const hoje = new Date().toISOString().substring(0, 10);
+    if (!forcar) {
+      const ultimaPurga = await getCachedSistemaConfig(query, 'ultima_purga_30d', 3600);
+      if (ultimaPurga === hoje) {
+        lastPurgaHistoricoMemoryMs = agoraMs;
+        return { removidos: 0, skipped: true };
+      }
+      if (isPostgres) {
+        await query("INSERT INTO sistema_config (chave, valor) VALUES ('ultima_purga_30d', ?) ON CONFLICT(chave) DO UPDATE SET valor = EXCLUDED.valor", [hoje]);
+      } else {
+        await query("INSERT OR REPLACE INTO sistema_config (chave, valor) VALUES ('ultima_purga_30d', ?)", [hoje]);
+      }
+      invalidateSistemaConfigCache('ultima_purga_30d');
+    }
+    lastPurgaHistoricoMemoryMs = agoraMs;
+
     const dataCorte = new Date();
     dataCorte.setDate(dataCorte.getDate() - 30);
     const dataCorteIso = dataCorte.toISOString();
