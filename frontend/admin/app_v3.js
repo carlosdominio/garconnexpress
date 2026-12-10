@@ -4929,10 +4929,11 @@ async function exibirMesasConfig() {
 
     let label = m.numero;
     if (isFunc) {
+      // Na aba Mesas de Configurações já existe a tag 👤 FUNCIONÁRIO logo ao lado
       const nomeLimpo = typeof extrairNomeLimpoFuncionario === 'function'
         ? extrairNomeLimpoFuncionario(m)
         : String(m.funcionario_nome || m.numero || '').trim();
-      label = `Funcionário: ${nomeLimpo}`;
+      label = nomeLimpo || 'Colaborador';
     } else if (isBalc) {
       // Na aba Mesas do Bar não precisa mostrar Balcão pois já tem na etiqueta
       const numLimpo = String(m.numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').replace(/^comanda\s*/i, '').trim();
