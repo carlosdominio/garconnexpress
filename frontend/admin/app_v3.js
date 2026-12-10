@@ -3377,6 +3377,22 @@ async function prepararLancarPedido(forcarLimpar = false) {
   }
 }
 
+/** Classifica uma mesa ou comanda para exibição uniforme nos seletores e configurações do Admin. */
+function classificarMesaAdmin(m) {
+  const numStr = String((m && m.numero) || '').trim();
+  const isNum = /^\d+$/.test(numStr);
+  const isBalc = !!(m && m.tipo === 'balcao');
+  const isFunc = (typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(m)) || /^(func|staff|f-)/i.test(numStr);
+  const isComMesa = !isBalc && !isFunc && !!(
+    m && (
+      Number(m.is_comanda) === 1 ||
+      m.tipo === 'comanda' ||
+      numStr.toLowerCase().startsWith('comanda')
+    )
+  );
+  return { isNum, isBalc, isFunc, isComMesa };
+}
+
 function renderizarMesasSelectLancar(mesas) {
   _mesasLancarCache = mesas;
   const select = document.getElementById('lancar-mesa-select');
@@ -3401,14 +3417,7 @@ function renderizarMesasSelectLancar(mesas) {
     '<option value="BALCAO" style="font-weight:bold; color:#27ae60;" data-tipo="balcao">🏪 BALCÃO / VENDA DIRETA</option>' +
     '<option value="DELIVERY" style="font-weight:bold; color:#e67e22;" data-tipo="delivery">🛵 DELIVERY</option>' +
     mesasValidas.map(m => {
-      const isNum = /^\d+$/.test(String(m.numero || '').trim());
-      const isBalc = (m.tipo === 'balcao');
-      const isFunc = (typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(m)) || /^(func|staff|f-)/i.test(m.numero || '');
-      const isComMesa = !isBalc && !isFunc && (
-        Number(m.is_comanda) === 1 || 
-        m.tipo === 'comanda' || 
-        String(m.numero || '').toLowerCase().startsWith('comanda')
-      );
+      const { isNum, isBalc, isFunc, isComMesa } = classificarMesaAdmin(m);
       let label = m.numero;
       if (isFunc) {
         const nomeLimpo = extrairNomeLimpoFuncionario(m);
@@ -4916,16 +4925,15 @@ async function exibirMesasConfig() {
   const container = document.getElementById('lista-mesas-config');
   if (!container) return;
   container.innerHTML = mesas.map(m => {
-    const isNum = /^\d+$/.test(String(m.numero || '').trim());
-    const isBalc = (m.tipo === 'balcao');
-    const isComMesa = !isBalc && (
-      Number(m.is_comanda) === 1 || 
-      m.tipo === 'comanda' || 
-      String(m.numero || '').toLowerCase().startsWith('comanda')
-    );
+    const { isNum, isBalc, isFunc, isComMesa } = classificarMesaAdmin(m);
 
     let label = m.numero;
-    if (isBalc) {
+    if (isFunc) {
+      const nomeLimpo = typeof extrairNomeLimpoFuncionario === 'function'
+        ? extrairNomeLimpoFuncionario(m)
+        : String(m.funcionario_nome || m.numero || '').trim();
+      label = `Funcionário: ${nomeLimpo}`;
+    } else if (isBalc) {
       // Na aba Mesas do Bar não precisa mostrar Balcão pois já tem na etiqueta
       const numLimpo = String(m.numero || '').replace(/^comanda\s*balc[aã]o\s*/i, '').replace(/^balc[aã]o\s*/i, '').replace(/^comanda\s*/i, '').trim();
       label = numLimpo || m.numero;
@@ -4938,7 +4946,9 @@ async function exibirMesasConfig() {
 
     // TAG DO TIPO (Visual moderna e destacada)
     let tagTipoHtml = '';
-    if (isBalc) {
+    if (isFunc) {
+      tagTipoHtml = `<span style="background: #f5f3ff; color: #8e44ad; border: 1px solid #ddd6fe; font-size: 0.72rem; font-weight: 800; padding: 3px 8px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px; letter-spacing: 0.3px;">👤 FUNCIONÁRIO</span>`;
+    } else if (isBalc) {
       tagTipoHtml = `<span style="background: #e8f8f0; color: #16a34a; border: 1px solid #bbf7d0; font-size: 0.72rem; font-weight: 800; padding: 3px 8px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px; letter-spacing: 0.3px;">🏪 COMANDA DE BALCÃO</span>`;
     } else if (isComMesa) {
       tagTipoHtml = `<span style="background: #eef2ff; color: #4f46e5; border: 1px solid #c7d2fe; font-size: 0.72rem; font-weight: 800; padding: 3px 8px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px; letter-spacing: 0.3px;">🍽️ COMANDA DE MESA</span>`;
@@ -4957,14 +4967,17 @@ async function exibirMesasConfig() {
       tagStatusHtml = `<span style="background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; font-size: 0.72rem; font-weight: 800; padding: 3px 8px; border-radius: 6px; display: inline-flex; align-items: center; gap: 3px;">🟢 LIVRE</span>`;
     }
 
+    const badgeTitulo = isFunc ? '👤 ' : (isBalc ? '🏪 ' : '🍽️ ');
+    const corTitulo = isFunc ? '#8e44ad' : '#1e293b';
+
     return `<div class="item-config" style="padding: 10px 14px; margin-bottom: 8px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 1px 3px rgba(0,0,0,0.03);">
       <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-        <strong style="font-size: 0.98rem; color: #1e293b; min-width: 90px;">${isBalc ? '🏪 ' : '🍽️ '}${label}</strong>
+        <strong style="font-size: 0.98rem; color: ${corTitulo}; min-width: 90px;">${badgeTitulo}${label}</strong>
         ${tagTipoHtml}
         ${tagStatusHtml}
       </div>
       <div style="display: flex; gap: 6px;">
-        <button class="btn-editar" onclick="editarNomeMesa(${m.id}, '${String(m.numero).replace(/'/g, "\\'")}')" style="background:#f39c12; color:white; border:none; border-radius:6px; padding:6px 12px; cursor:pointer; font-weight:bold; font-size:0.8rem; box-shadow: 0 2px 0 #d68910;">Editar</button>
+        <button class="btn-editar" onclick="editarNomeMesa(${m.id}, '${String(m.numero).replace(/'/g, "\\'")}', ${isFunc})" style="background:#f39c12; color:white; border:none; border-radius:6px; padding:6px 12px; cursor:pointer; font-weight:bold; font-size:0.8rem; box-shadow: 0 2px 0 #d68910;">Editar</button>
         <button class="btn-excluir" onclick="excluirMesa(${m.id})" style="background:#e74c3c; color:white; border:none; border-radius:6px; padding:6px 12px; cursor:pointer; font-weight:bold; font-size:0.8rem; box-shadow: 0 2px 0 #c0392b;">Excluir</button>
       </div>
     </div>`;
@@ -5009,8 +5022,8 @@ async function excluirMesa(id) {
   if (await mostrarConfirmacao("Remover mesa?", "Configuração", "Confirmar", "Cancelar", "🗑️")) { await fetch(`/api/mesas/${id}`, { method: 'DELETE' }); exibirMesasConfig(); }
 }
 
-window.editarNomeMesa = async function(id, nomeAtual) {
-  const isFunc = /^(func|staff|f-)/i.test(nomeAtual);
+window.editarNomeMesa = async function(id, nomeAtual, isFuncFlag = false) {
+  const isFunc = Boolean(isFuncFlag) || /^(func|staff|f-)/i.test(nomeAtual);
   const nomeLimpoAtual = isFunc ? extrairNomeLimpoFuncionario(nomeAtual) : nomeAtual;
   const { value: novoNome } = await Swal.fire({
     title: isFunc ? 'Editar Nome do Funcionário' : 'Editar Nome da Mesa/Comanda',
