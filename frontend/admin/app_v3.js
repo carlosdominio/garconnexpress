@@ -3403,7 +3403,7 @@ function renderizarMesasSelectLancar(mesas) {
     mesasValidas.map(m => {
       const isNum = /^\d+$/.test(String(m.numero || '').trim());
       const isBalc = (m.tipo === 'balcao');
-      const isFunc = !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '');
+      const isFunc = (typeof isPedidoFuncionario === 'function' && isPedidoFuncionario(m)) || /^(func|staff|f-)/i.test(m.numero || '');
       const isComMesa = !isBalc && !isFunc && (
         Number(m.is_comanda) === 1 || 
         m.tipo === 'comanda' || 
@@ -3422,7 +3422,7 @@ function renderizarMesasSelectLancar(mesas) {
       } else if (isNum) {
         label = `Mesa ${m.numero}`;
       }
-      const badge = isFunc ? '' : (isBalc ? '🏪 ' : (isComMesa ? '🍽️ ' : '🪑 '));
+      const badge = isFunc ? '👤 ' : (isBalc ? '🏪 ' : (isComMesa ? '🍽️ ' : '🪑 '));
       const statusStr = (m.status || 'livre').toUpperCase();
       return `<option value="${m.id}" data-tipo="${m.tipo || 'mesa'}" ${isFunc ? 'data-funcionario="true"' : ''} style="${isFunc ? 'color:#8e44ad; font-weight:bold;' : ''}">${badge}${label} (${statusStr})</option>`;
     }).join('');
