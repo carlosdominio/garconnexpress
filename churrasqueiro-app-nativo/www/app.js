@@ -93,10 +93,10 @@ window.fetch = async (...args) => {
     try {
         const response = await originalFetch(...args);
 
-        // Se sessão expirar (401/403)
+        // Se sessão expirar (401)
         const reqUrlStr = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
-        if ((response.status === 401 || response.status === 403) && !reqUrlStr.includes('/api/login') && !reqUrlStr.includes('/api/admin/login')) {
-            console.warn("⚠️ Sessão expirada ou acesso negado (401/403).");
+        if (response.status === 401 && !reqUrlStr.includes('/api/login') && !reqUrlStr.includes('/api/admin/login')) {
+            console.warn("⚠️ Sessão expirada (401).");
             localStorage.removeItem('churrasqueiro_logado');
             localStorage.removeItem('churrasqueiro_token');
             window.location.reload();

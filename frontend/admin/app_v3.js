@@ -228,8 +228,8 @@ window.fetch = async (...args) => {
 
     // Ignora o redirecionamento se for uma tentativa de login ou se for uma API externa
     const isInternal = !args[0].startsWith('http') || new URL(args[0], window.location.origin).origin === window.location.origin;
-    if (isInternal && (response.status === 401 || response.status === 403) && !args[0].includes('/api/admin/login')) {
-      console.warn("⚠️ Sessão expirada ou acesso negado (401/403).");
+    if (isInternal && response.status === 401 && !args[0].includes('/api/admin/login')) {
+      console.warn("⚠️ Sessão expirada (401).");
       console.log("URL que falhou:", args[0]);
       
       const wasLogado = localStorage.getItem('admin_logado');
@@ -18742,6 +18742,7 @@ window.limparLogsSentinel = limparLogsSentinel;
 window.addEventListener('error', function(event) {
   try {
     if (!event || !event.message) return;
+    if (!localStorage.getItem('admin_token')) return;
     if (event.filename && !event.filename.includes(window.location.host) && !event.filename.startsWith('/')) return;
     
     const agora = Date.now();

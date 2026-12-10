@@ -767,9 +767,9 @@ console.error = function(...args) {
         }
       }
 
-      // Se a sessão expirar (401/403)
-      if ((response.status === 401 || response.status === 403) && !args[0].includes('/api/login') && !args[0].includes('/api/admin/login')) {
-        console.warn("⚠️ Sessão expirada ou acesso negado (401/403). Redirecionando para login...");
+      // Se a sessão expirar (401)
+      if (response.status === 401 && !args[0].includes('/api/login') && !args[0].includes('/api/admin/login')) {
+        console.warn("⚠️ Sessão expirada (401). Redirecionando para login...");
         localStorage.removeItem('garcom_logado');
         localStorage.removeItem('garcom_token');
         window.location.reload();

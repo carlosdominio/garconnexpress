@@ -614,7 +614,7 @@ const App = {
                 headers: { 'Authorization': `Bearer ${this.state.token}` }
             });
             
-            if (res.status === 401 || res.status === 403) {
+            if (res.status === 401) {
                 this.encerrarSessaoExpirada();
                 return;
             }
@@ -723,7 +723,7 @@ const App = {
                 },
                 body: JSON.stringify({ pausado: novoStatusPausado })
             });
-            if (res.status === 401 || res.status === 403) {
+            if (res.status === 401) {
                 this.encerrarSessaoExpirada();
                 return;
             }
@@ -747,7 +747,7 @@ const App = {
             const res = await fetch(`${API_BASE_URL}/api/setor/status-fila?app_type=motoboy`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
-            if (res.status === 401 || res.status === 403) {
+            if (res.status === 401) {
                 this.encerrarSessaoExpirada();
                 return;
             }
@@ -1142,7 +1142,7 @@ const App = {
                     body: JSON.stringify({ endpoint: token, isNative: true, pausado: App.state.pausado })
                 });
                 if (!res.ok) this._ultimoTokenSyncAt = 0;
-                if (res.status === 401 || res.status === 403) {
+                if (res.status === 401) {
                     App.encerrarSessaoExpirada();
                 }
             } catch (e) {
@@ -1813,7 +1813,7 @@ const App = {
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${App.state.token}` },
                     body: JSON.stringify({ status: 'aguardando_fechamento' })
                 });
-                if (res.status === 401 || res.status === 403) {
+                if (res.status === 401) {
                     App.encerrarSessaoExpirada();
                     return;
                 }

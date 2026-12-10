@@ -8,6 +8,7 @@ module.exports = (ctx) => {
   const {
     query,
     ensureDbInitialized,
+    isAuthenticated,
     isAdmin,
     safePusherTrigger,
     isPostgres
@@ -62,6 +63,8 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
     const modelosParaTentar = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile'];
     
     for (const model of modelosParaTentar) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
       try {
         const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
@@ -69,6 +72,7 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${apiKey}`
           },
+          signal: controller.signal,
           body: JSON.stringify({
             model,
             messages: [
@@ -90,6 +94,8 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
         }
       } catch (err) {
         console.warn(`🛡️ [Sentinel AI] Exceção com modelo ${model}:`, err.message);
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
 
@@ -277,9 +283,15 @@ Detalhes Adicionais: ${detalhes || 'Nenhum'}`;
     }
   });
 
-  // 6. POST /api/sentinel/telemetria - Receptor de falhas de clientes web
-  router.post('/telemetria', async (req, res) => {
-    const { modulo = 'FRONTEND', mensagem, detalhes, gravidade = 'atencao' } = req.body;
+  // 6. POST /api/sentinel/telemetria - Receptor de falhas de clientes web (requer autenticação de equipe/admin)
+  router.post('/telemetria', isAuthenticated, async (req, res) => {
+    const body = req.body || {};
+    const modulo = String(body.modulo || 'FRONTEND').slice(0, 50);
+    const mensagem = body.mensagem ? String(body.mensagem).slice(0, 500) : '';
+    const detalhes = body.detalhes ? String(body.detalhes).slice(0, 2000) : null;
+    const gravidade = ['info', 'atencao', 'critico'].includes(String(body.gravidade || '').toLowerCase())
+      ? String(body.gravidade).toLowerCase()
+      : 'atencao';
     if (!mensagem) return res.status(400).json({ error: 'Mensagem obrigatória' });
     try {
       const agora = Date.now();

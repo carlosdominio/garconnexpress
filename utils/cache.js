@@ -105,7 +105,36 @@ function invalidateCaixaCache() {
 
 function invalidateGarconsCache() {
   operationalCache.del('garcons_list');
+  for (const k of operationalCache.keys()) {
+    if (k.startsWith('garcom_auth:')) {
+      operationalCache.del(k);
+    }
+  }
   invalidatePushSubsCache();
+}
+
+async function getGarcomAuthStatusCached(queryFn, garcomId) {
+  if (garcomId === undefined || garcomId === null) return null;
+  const cacheKey = `garcom_auth:${garcomId}`;
+  const cached = operationalCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let row = null;
+  try {
+    const r = await queryFn('SELECT id, ativo, session_id FROM garcons WHERE id = ?', [garcomId]);
+    row = r && r.rows && r.rows[0] ? r.rows[0] : null;
+  } catch (err) {
+    try {
+      const r2 = await queryFn('SELECT id, ativo FROM garcons WHERE id = ?', [garcomId]);
+      row = r2 && r2.rows && r2.rows[0] ? r2.rows[0] : null;
+    } catch (err2) {
+      const r3 = await queryFn('SELECT id FROM garcons WHERE id = ?', [garcomId]);
+      row = r3 && r3.rows && r3.rows[0] ? { ...r3.rows[0], ativo: true } : null;
+    }
+  }
+  operationalCache.set(cacheKey, row, 15);
+  return row;
 }
 
 function sendJsonWithEtag(req, res, payload, options = {}) {
@@ -186,6 +215,7 @@ module.exports = {
   invalidatePushSubsCache,
   invalidateCaixaCache,
   invalidateGarconsCache,
+  getGarcomAuthStatusCached,
   sendJsonWithEtag,
   isTransientPgError
 };

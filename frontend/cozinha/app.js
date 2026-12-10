@@ -108,9 +108,9 @@ window.fetch = async (...args) => {
     try {
         const response = await originalFetch(...args);
 
-        // Se sessão expirar (401/403)
-        if ((response.status === 401 || response.status === 403) && !args[0].includes('/api/login') && !args[0].includes('/api/admin/login')) {
-            console.warn("⚠️ Sessão expirada ou acesso negado (401/403).");
+        // Se sessão expirar (401)
+        if (response.status === 401 && !args[0].includes('/api/login') && !args[0].includes('/api/admin/login')) {
+            console.warn("⚠️ Sessão expirada (401).");
             localStorage.removeItem('cozinha_logado');
             localStorage.removeItem('cozinha_token');
             localStorage.removeItem('cozinha_user_id');

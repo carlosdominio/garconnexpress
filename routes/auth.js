@@ -22,7 +22,10 @@ module.exports = (ctx) => {
   // POST /api/admin/login
   router.post('/admin/login', loginLimiter || ((req, res, next) => next()), async (req, res) => {
     try {
-      const { usuario, senha } = req.body;
+      const { usuario, senha } = req.body || {};
+      if (!usuario || !senha || typeof usuario !== 'string' || typeof senha !== 'string') {
+        return res.status(400).json({ error: 'Usuário e senha são obrigatórios.' });
+      }
       const result = await query('SELECT id, usuario, senha FROM usuarios_admin WHERE usuario = ?', [usuario]);
       if (result.rows.length > 0 && await bcrypt.compare(senha, result.rows[0].senha)) { 
         const admin = result.rows[0];

@@ -995,9 +995,13 @@ module.exports = (ctx) => {
       let subtotalReal = 0;
 
       if (garcom_id === 'DELIVERY') {
-        const configsRows = (await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'")).rows;
-        const cfgMap = {};
-        for (const r of configsRows) cfgMap[r.chave] = r.valor;
+        const cfgMap = await (require('../utils/cache').getCachedSistemaConfigMap)(
+          query,
+          'frete',
+          "SELECT chave, valor FROM sistema_config WHERE chave LIKE 'frete_%'",
+          [],
+          60
+        );
 
         const taxaBase = parseFloat(cfgMap['frete_taxa_base']) || 5.00;
         const kmBaseIncluso = parseFloat(cfgMap['frete_km_base_incluso']) || 2.0;
@@ -1009,15 +1013,19 @@ module.exports = (ctx) => {
         let destLat = parseFloat(req.body.lat_cliente || req.body.lat);
         let destLng = parseFloat(req.body.lng_cliente || req.body.lng);
 
-        if (req.body.taxa_entrega !== undefined && !isNaN(parseFloat(req.body.taxa_entrega))) {
-          taxaEntrega = Math.max(0, parseFloat(req.body.taxa_entrega));
+        if (req.body.tipo_entrega === 'retirada' || req.body.is_retirada) {
+          taxaEntrega = 0;
+          distKm = 0;
         } else {
           if ((isNaN(destLat) || isNaN(destLng)) && (req.body.endereco || req.body.cep)) {
             try {
               const queryStr = req.body.cep || req.body.endereco;
+              const nomCtrl = new AbortController();
+              const nomTimeout = setTimeout(() => nomCtrl.abort(), 5000);
               const nomRes = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(queryStr)}&limit=1`, {
-                headers: { 'User-Agent': 'GarcomExpress/2.0' }
-              });
+                headers: { 'User-Agent': 'GarcomExpress/2.0' },
+                signal: nomCtrl.signal
+              }).finally(() => clearTimeout(nomTimeout));
               if (nomRes.ok) {
                 const nomData = await nomRes.json();
                 if (nomData && nomData.length > 0) {

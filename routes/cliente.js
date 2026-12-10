@@ -25,8 +25,20 @@ module.exports = (ctx) => {
     if (!token) return res.status(400).json({ error: 'Token é obrigatório.' });
 
     try {
-      const decoded = jwt.verify(token, JWT_SECRET);
+      let decoded;
+      try {
+        decoded = jwt.verify(token, JWT_SECRET);
+      } catch (_) {
+        return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      }
       if (decoded.role !== 'cliente') return res.status(403).json({ error: 'Acesso negado.' });
+      if (!decoded.acesso_id) return res.status(401).json({ error: 'Sessão de mesa inválida.' });
+
+      const acessoRes = await query("SELECT status FROM codigos_acesso WHERE id = ?", [decoded.acesso_id]);
+      const acesso = acessoRes && acessoRes.rows && acessoRes.rows[0] ? acessoRes.rows[0] : null;
+      if (!acesso || acesso.status !== 'ativo') {
+        return res.status(401).json({ error: 'Sessão da mesa encerrada.' });
+      }
 
       const mesaId = decoded.mesa_id;
       

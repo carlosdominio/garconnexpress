@@ -53,6 +53,7 @@ const {
   invalidatePushSubsCache,
   invalidateCaixaCache,
   invalidateGarconsCache,
+  getGarcomAuthStatusCached,
   sendJsonWithEtag,
   isTransientPgError
 } = require('./utils/cache');
@@ -4416,8 +4417,25 @@ app.get('/delivery', (req, res) => res.sendFile(path.join(__dirname, 'frontend',
 app.get(['/icon.png', '/icon-192.webp', '/cozinha/icon.png', '/cozinha/icons/icon-192.webp', '/churrasqueiro/icon.png', '/churrasqueiro/icons/icon-192.webp'], (req, res) => res.sendFile(path.join(__dirname, 'frontend', 'icon-192.png')));
 app.get('/cardapio', (req, res) => res.sendFile(path.join(__dirname, 'frontend', 'cardapio', 'index.html')));
 
+function isAllowedClienteRoute(req) {
+  const reqPath = (req.originalUrl || req.url || '').split('?')[0];
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'POST' && (
+    reqPath === '/api/cliente/chamar-garcom' ||
+    reqPath === '/api/cliente/enviar-rascunho' ||
+    reqPath === '/api/cliente/cancelar-rascunho' ||
+    reqPath === '/api/pedidos'
+  )) {
+    return true;
+  }
+  if (method === 'PUT' && /^\/api\/pedidos\/\d+\/adicionar$/.test(reqPath)) {
+    return true;
+  }
+  return false;
+}
+
 // Middlewares de Autenticação JWT
-function isAuthenticated(req, res, next) {
+async function isAuthenticated(req, res, next) {
   // Prioriza o Header Authorization, depois tenta o Cookie específico
   const token = req.headers.authorization?.split(' ')[1] || req.cookies.garcom_token || req.cookies.admin_token || req.cookies.token;
 
@@ -4425,13 +4443,45 @@ function isAuthenticated(req, res, next) {
     return res.status(401).json({ error: 'Não autorizado. Faça login.' });
   }
 
+  let decoded;
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = decoded;
-    next();
+    decoded = jwt.verify(token, JWT_SECRET);
   } catch (err) {
     console.error(`❌ Erro no token [${req.url}]:`, err.message);
-    return res.status(403).json({ error: 'Token inválido ou expirado.' });
+    return res.status(401).json({ error: 'Token inválido ou expirado.' });
+  }
+
+  try {
+    if (decoded.role === 'cliente') {
+      if (!decoded.acesso_id) {
+        return res.status(401).json({ error: 'Sessão de mesa inválida ou encerrada.' });
+      }
+      const acessoRes = await query("SELECT status FROM codigos_acesso WHERE id = ?", [decoded.acesso_id]);
+      const acesso = acessoRes && acessoRes.rows && acessoRes.rows[0] ? acessoRes.rows[0] : null;
+      if (!acesso || acesso.status !== 'ativo') {
+        return res.status(401).json({ error: 'Sessão da mesa encerrada.' });
+      }
+      if (!isAllowedClienteRoute(req)) {
+        return res.status(403).json({ error: 'Acesso negado para clientes.' });
+      }
+    } else if (decoded.role !== 'admin' && decoded.id) {
+      const garcomStatus = await getGarcomAuthStatusCached(query, decoded.id);
+      if (!garcomStatus) {
+        return res.status(401).json({ error: 'Usuário removido ou não encontrado.' });
+      }
+      if (garcomStatus.ativo === false || garcomStatus.ativo === 0 || garcomStatus.ativo === '0' || garcomStatus.ativo === 'false' || garcomStatus.ativo === 'f') {
+        return res.status(401).json({ error: 'Usuário bloqueado pelo administrador.' });
+      }
+      if (decoded.session_id && garcomStatus.session_id && String(garcomStatus.session_id) !== String(decoded.session_id)) {
+        return res.status(401).json({ error: 'Sessão encerrada por login em outro aparelho.' });
+      }
+    }
+
+    req.user = decoded;
+    return next();
+  } catch (errAuthCheck) {
+    console.error(`❌ Erro ao validar sessão [${req.url}]:`, errAuthCheck.message);
+    return res.status(500).json({ error: 'Falha ao validar sessão.' });
   }
 }
 
@@ -4453,7 +4503,7 @@ function isAdmin(req, res, next) {
     }
   } catch (err) {
     console.error(`❌ Erro no token admin [${req.url}]:`, err.message);
-    return res.status(403).json({ error: 'Token inválido ou expirado.' });
+    return res.status(401).json({ error: 'Token inválido ou expirado.' });
   }
 }
 app.post('/api/logout', async (req, res) => {
@@ -6786,15 +6836,16 @@ app.post('/api/pedidos', orderLimiter, async (req, res, next) => {
       if (req.body.tipo_entrega === 'retirada' || req.body.is_retirada) {
         taxaEntrega = 0;
         distKm = 0;
-      } else if (req.body.taxa_entrega !== undefined && !isNaN(parseFloat(req.body.taxa_entrega))) {
-        taxaEntrega = Math.max(0, parseFloat(req.body.taxa_entrega));
       } else {
         if ((isNaN(destLat) || isNaN(destLng)) && (req.body.endereco || req.body.cep)) {
           try {
             const queryStr = req.body.cep || req.body.endereco;
+            const nomCtrl = new AbortController();
+            const nomTimeout = setTimeout(() => nomCtrl.abort(), 5000);
             const nomRes = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(queryStr)}&limit=1`, {
-              headers: { 'User-Agent': 'GarcomExpress/2.0' }
-            });
+              headers: { 'User-Agent': 'GarcomExpress/2.0' },
+              signal: nomCtrl.signal
+            }).finally(() => clearTimeout(nomTimeout));
             if (nomRes.ok) {
               const nomData = await nomRes.json();
               if (nomData && nomData.length > 0) {
@@ -7476,8 +7527,20 @@ app.post('/api/cliente/solicitar-conta', async (req, res) => {
   if (!token) return res.status(400).json({ error: 'Token é obrigatório.' });
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
+    let decoded;
+    try {
+      decoded = jwt.verify(token, JWT_SECRET);
+    } catch (_) {
+      return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+    }
     if (decoded.role !== 'cliente') return res.status(403).json({ error: 'Acesso negado.' });
+    if (!decoded.acesso_id) return res.status(401).json({ error: 'Sessão de mesa inválida.' });
+
+    const acessoRes = await query("SELECT status FROM codigos_acesso WHERE id = ?", [decoded.acesso_id]);
+    const acesso = acessoRes && acessoRes.rows && acessoRes.rows[0] ? acessoRes.rows[0] : null;
+    if (!acesso || acesso.status !== 'ativo') {
+      return res.status(401).json({ error: 'Sessão da mesa encerrada.' });
+    }
 
     const mesaId = decoded.mesa_id;
     
@@ -9791,10 +9854,7 @@ const FCM_DEFAULTS = [
   { evento: 'estoque-baixo', tituloPadrao: '⚠️ ESTOQUE BAIXO', corpoPadrao: 'Alerta de estoque baixo para {item}: restam apenas {qtd} un.!', destinatario: 'garcom, cozinha, churrasqueiro', variaveis: ['item', 'qtd'] }
 ];
 
-app.get('/api/debug-fcm', async (req, res, next) => {
-  if (req.query.key === 'garconn2026') return next();
-  return isAdmin(req, res, next);
-}, async (req, res) => {
+app.get('/api/debug-fcm', isAdmin, async (req, res) => {
   try {
     const initializedApps = admin.apps.map(a => ({
       name: a.name || 'default',
@@ -9875,10 +9935,7 @@ app.get('/api/debug-fcm', async (req, res, next) => {
   }
 });
 
-app.get('/api/fcm/teste-cozinha', async (req, res, next) => {
-  if (req.query.key === 'garconn2026') return next();
-  return isAdmin(req, res, next);
-}, async (req, res) => {
+app.get('/api/fcm/teste-cozinha', isAdmin, async (req, res) => {
   try {
     const configRes = await query("SELECT chave, valor FROM sistema_config WHERE chave LIKE 'config_som_%'");
     const configMap = {};
