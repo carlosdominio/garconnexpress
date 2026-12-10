@@ -1,4 +1,4 @@
-const CACHE_NAME = 'admin-cache-v44'; // PWA do Admin
+const CACHE_NAME = 'admin-cache-v45'; // PWA do Admin
 const urlsToCache = [
   'index.html',
   'style.css',
@@ -109,7 +109,12 @@ self.addEventListener('notificationclick', event => {
 
 // Interceptor de requisições para Cache PWA
 self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET' || event.request.url.includes('/api/') || event.request.url.includes('pusher')) {
+  if (
+    event.request.method !== 'GET' ||
+    !event.request.url.startsWith(self.location.origin) ||
+    event.request.url.includes('/api/') ||
+    event.request.url.includes('pusher')
+  ) {
     return;
   }
 

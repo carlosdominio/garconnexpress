@@ -936,11 +936,11 @@
                   </button>
                 </div>
 
-                <!-- Otimização Supabase: Migrar imagens Base64 do cardápio para Vercel Blob -->
+                <!-- Otimização Supabase & CDN: Migrar imagens Base64 / externas (ex.: postimg.cc) para Vercel Blob -->
                 <div id="box-migrar-blob-cardapio" style="display: none; background: #fffbeb; border: 1px solid #fcd34d; border-radius: 10px; padding: 10px 14px; margin-bottom: 1rem; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
                   <div style="font-size: 0.85rem; color: #92400e;">
-                    <strong>☁️ Otimização Supabase:</strong>
-                    <span id="txt-migrar-blob-status">Verificando imagens Base64 no banco...</span>
+                    <strong>☁️ Otimização de Imagens (Blob CDN):</strong>
+                    <span id="txt-migrar-blob-status">Verificando imagens do cardápio...</span>
                   </div>
                   <button type="button" id="btn-migrar-blob-cardapio" onclick="migrarImagensCardapioParaBlob()" style="background: #d97706; color: white; border: none; padding: 8px 14px; border-radius: 8px; font-weight: bold; font-size: 0.82rem; cursor: pointer; white-space: nowrap;">
                     ☁️ Migrar para Blob

@@ -124,6 +124,14 @@ const TopBar = (function() {
 
 window.TopBar = TopBar;
 
+const ADMIN_IMG_FALLBACK_SVG = "data:image/svg+xml;charset=utf-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120"><rect width="120" height="120" fill="#f1f5f9"/><text x="50%" y="54%" font-size="38" text-anchor="middle" dominant-baseline="middle">🍽️</text></svg>');
+function aplicarFallbackImgAdmin(imgEl) {
+  if (!imgEl || imgEl.dataset.fallbackApplied) return;
+  imgEl.dataset.fallbackApplied = '1';
+  imgEl.src = ADMIN_IMG_FALLBACK_SVG;
+}
+window.aplicarFallbackImgAdmin = aplicarFallbackImgAdmin;
+
 // Interceptador global para redirecionar ao login se a sessão expirar e exibir loading
 const originalFetch = window.fetch;
 window.fetch = async (...args) => {
@@ -3703,7 +3711,7 @@ function exibirMenuLancar(categoria, queryTexto = '') {
         ${isItemParaChurrasco(item) ? `<div style="background: #e67e22; color: white; padding: 2px 6px; border-radius: 4px; font-weight: 900; font-size: 0.75rem; display: flex; align-items: center; gap: 4px; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">🍢 Churrasco</div>` : ''}
       </div>
 
-      <img src="${item.imagem}" alt="${item.nome}" style="filter: ${disponivelReal === 0 ? 'grayscale(1)' : 'none'}; height: 110px !important; width: 100%; object-fit: cover; display: block; border-bottom: 1px solid #f0f0f0;">
+      <img src="${item.imagem || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" alt="${item.nome}" style="filter: ${disponivelReal === 0 ? 'grayscale(1)' : 'none'}; height: 110px !important; width: 100%; object-fit: cover; display: block; border-bottom: 1px solid #f0f0f0;">
       <div style="padding: 4px 8px !important; display: flex; flex-direction: column; flex-grow: 1; justify-content: flex-start;">
         <h4 style="margin: 0 !important; font-size: 0.85rem !important; color: #2c3e50 !important; line-height: 1.1 !important; font-weight: 700 !important; white-space: normal !important; text-align: left !important;">${item.nome}</h4>
       </div>
@@ -3765,7 +3773,7 @@ function renderizarCarrinhoLancar() {
         
         <!-- LINHA 1: IMAGEM + NOME + REMOVER -->
         <div style="display: flex; align-items: center; gap: 10px;">
-          <img src="${imagemUrl}" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; background: #f8fafc; border: 1px solid #eee;">
+          <img src="${imagemUrl || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; background: #f8fafc; border: 1px solid #eee;">
           
           <div style="flex: 1; min-width: 0; text-align: left;">
             <strong style="font-size: 0.9rem; color: #1e293b; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${item.nome}</strong>
@@ -6166,23 +6174,29 @@ async function verificarStatusImagensBlobCardapio() {
     const res = await fetch('/api/menu/imagens-base64-status', { showLoading: false });
     if (!res.ok) return;
     const data = await res.json();
-    const pendentes = Number(data && data.pendentes) || 0;
+    const pendentesBase64 = Number(data && (data.pendentesBase64 !== undefined ? data.pendentesBase64 : data.pendentes)) || 0;
+    const pendentesExternas = Number(data && data.pendentesExternas) || 0;
+    const pendentesTotal = Number(data && data.pendentesTotal !== undefined ? data.pendentesTotal : (pendentesBase64 + pendentesExternas)) || 0;
     const bytes = Number(data && data.bytesEstimados) || 0;
-    if (pendentes <= 0) {
+    if (pendentesTotal <= 0) {
       box.style.display = 'none';
       return;
     }
 
     const mb = (bytes / (1024 * 1024)).toFixed(2);
+    const partes = [];
+    if (pendentesBase64 > 0) partes.push(`${pendentesBase64} em Base64 (~${mb} MB no Postgres)`);
+    if (pendentesExternas > 0) partes.push(`${pendentesExternas} em URL externa (ex.: postimg.cc sujeito a erro 503)`);
+
     box.style.display = 'flex';
     if (data.blobTokenConfigurado) {
-      txt.innerText = `${pendentes} item(ns) com imagem Base64 no Postgres (~${mb} MB). Migre para o Vercel Blob para zerar leitura de TOAST.`;
+      txt.innerText = `${partes.join(' e ')}. Migre para o Vercel Blob CDN para carregar sem erro 503 e zerar TOAST.`;
       if (btn && !_migracaoBlobEmAndamento) {
         btn.disabled = false;
         btn.style.opacity = '1';
       }
     } else {
-      txt.innerText = `${pendentes} item(ns) com imagem Base64 (~${mb} MB), mas BLOB_READ_WRITE_TOKEN não está ativo neste servidor.`;
+      txt.innerText = `${partes.join(' e ')}, mas BLOB_READ_WRITE_TOKEN não está ativo neste servidor.`;
       if (btn) {
         btn.disabled = true;
         btn.style.opacity = '0.6';
@@ -6194,8 +6208,8 @@ async function verificarStatusImagensBlobCardapio() {
 async function migrarImagensCardapioParaBlob() {
   if (_migracaoBlobEmAndamento) return;
   const confirmar = await mostrarConfirmacao(
-    'Deseja migrar todas as imagens Base64 do cardápio armazenadas no banco para o Vercel Blob? O visual dos itens permanece idêntico e o consumo do Supabase cairá.',
-    'Migrar Imagens para Blob',
+    'Deseja migrar as imagens Base64 e URLs externas (como postimg.cc) do cardápio para o Vercel Blob? As fotos ficarão no CDN da Vercel sem erros 503.',
+    'Migrar Imagens para Vercel Blob',
     'Migrar Agora',
     'Cancelar',
     '☁️'
@@ -6220,7 +6234,7 @@ async function migrarImagensCardapioParaBlob() {
       const res = await fetch('/api/menu/migrar-imagens-blob', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ limit: 10, afterId }),
+        body: JSON.stringify({ limit: 5, afterId, incluirExternas: true, modo: 'todas' }),
         showLoading: false
       });
       const data = await res.json().catch(() => ({}));
@@ -6234,20 +6248,23 @@ async function migrarImagensCardapioParaBlob() {
 
       if (txt) {
         const mbLib = (totalBytes / (1024 * 1024)).toFixed(2);
-        txt.innerText = `Migradas: ${totalMigrados} (${mbLib} MB liberados) | Restantes: ${data.restantes || 0}...`;
+        const restTotal = data.restantesTotal !== undefined ? data.restantesTotal : (data.restantes || 0);
+        txt.innerText = `Migradas: ${totalMigrados}${totalBytes > 0 ? ` (~${mbLib} MB liberados)` : ''} | Restantes: ${restTotal}...`;
       }
 
-      if (!data.verificados || data.restantes === 0 || (Number(data.lastId) || 0) <= afterId) {
+      const restTotal = data.restantesTotal !== undefined ? data.restantesTotal : (data.restantes || 0);
+      if (!data.verificados || restTotal === 0 || (Number(data.lastId) || 0) <= afterId) {
         break;
       }
       afterId = Number(data.lastId);
     }
 
     const mbTotal = (totalBytes / (1024 * 1024)).toFixed(2);
+    const resumoBytes = totalBytes > 0 ? ` (~${mbTotal} MB liberados)` : '';
     if (totalErros > 0) {
-      mostrarAlerta(`Migração finalizada: ${totalMigrados} imagem(ns) migrada(s) (${mbTotal} MB liberados), com ${totalErros} aviso(s).`, 'Migração Parcial', '⚠️');
+      mostrarAlerta(`Migração finalizada: ${totalMigrados} imagem(ns) migrada(s)${resumoBytes}, mas ${totalErros} item(ns) falharam (o host externo pode ter bloqueado/503 na hora). Tente clicar novamente para os restantes.`, 'Migração Parcial', '⚠️');
     } else {
-      mostrarToast(`✅ ${totalMigrados} imagem(ns) migrada(s) para o Vercel Blob (${mbTotal} MB liberados)!`);
+      mostrarToast(`✅ ${totalMigrados} imagem(ns) migrada(s) para o Vercel Blob${resumoBytes}!`);
     }
 
     invalidarCacheMenuAdmin();
@@ -6438,7 +6455,7 @@ function renderizarListaMenuConfig(rebuildCategories = false) {
               ${statusHeader}
 
               <div style="display: flex; gap: 1.2rem; align-items: center; padding: 1.2rem;">
-                <img src="${m.imagem}" alt="${m.nome}" style="filter: ${(m.visivel === false || m.visivel === 0) ? 'grayscale(1) opacity(0.6)' : 'none'}">
+                <img src="${m.imagem || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" alt="${m.nome}" style="filter: ${(m.visivel === false || m.visivel === 0) ? 'grayscale(1) opacity(0.6)' : 'none'}">
                 <div style="flex-grow: 1; display: flex; flex-direction: column; gap: 2px;">
                   <strong style="${(m.visivel === false || m.visivel === 0) ? 'color: #95a5a6;' : ''}">${m.nome}</strong>
                   <small>${m.categoria} - ${m.preco_original ? `<span style="text-decoration: line-through; opacity: 0.6; font-size: 0.8rem;">R$ ${m.preco_original.toFixed(2)}</span> ` : ''}<span style="${m.em_promocao ? 'color: #e74c3c; font-weight: bold;' : ''}">R$ ${m.preco.toFixed(2)}</span></small>
@@ -9433,7 +9450,7 @@ function renderizarItensEdicao() {
         <input type="checkbox" ${item.selecionado ? 'checked' : ''} onchange="alternarSelecaoItemEdicao(${index})" style="width: 18px; height: 18px; cursor: pointer; flex-shrink: 0; margin-top: 2px;">
 
         <!-- ÍCONE DA IMAGEM -->
-        <img src="${urlImagem}" alt="${item.nome}" style="width: 40px; height: 40px; border-radius: 6px; object-fit: cover; border: 1px solid #eee; flex-shrink: 0;">
+        <img src="${urlImagem || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" alt="${item.nome}" style="width: 40px; height: 40px; border-radius: 6px; object-fit: cover; border: 1px solid #eee; flex-shrink: 0;">
 
         <div style="flex: 1; min-width: 0;">
           <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 4px;">
@@ -9714,7 +9731,7 @@ async function renderizarMenuEdicao(categoria = 'todas') {
         ${isItemParaChurrasco(item) ? `<div style="background: #e67e22; color: white; padding: 2px 6px; border-radius: 4px; font-weight: 900; font-size: 0.75rem; display: flex; align-items: center; gap: 4px; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">🍢 Churrasco</div>` : ''}
       </div>
 
-      <img src="${item.imagem}" loading="lazy" decoding="async" alt="${item.nome}" style="filter: ${estoqueDisponivel === 0 ? 'grayscale(1)' : 'none'}; height: 110px !important; width: 100%; object-fit: cover; display: block; border-bottom: 1px solid #f0f0f0;">
+      <img src="${item.imagem || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" alt="${item.nome}" style="filter: ${estoqueDisponivel === 0 ? 'grayscale(1)' : 'none'}; height: 110px !important; width: 100%; object-fit: cover; display: block; border-bottom: 1px solid #f0f0f0;">
       <div style="padding: 4px 8px !important; display: flex; flex-direction: column; flex-grow: 1; justify-content: flex-start;">
         <h4 style="margin: 0 !important; font-size: 0.85rem !important; color: #2c3e50 !important; line-height: 1.1 !important; font-weight: 700 !important; white-space: normal !important; text-align: left !important;">${item.nome}</h4>
       </div>
@@ -10392,7 +10409,7 @@ function renderizarListaItensFechamento() {
   container.innerHTML = itensFechamentoAdmin.map((item, index) => `
     <div style="display: flex; align-items: center; gap: 10px; padding: 8px; border-bottom: 1px solid #f0f0f0; font-size: 0.85rem; ${item.status === 'entregue' ? 'background: #f0fff4;' : ''}">
       <input type="checkbox" ${item.selecionadoFechamento ? 'checked' : ''} onchange="alternarItemFechamento(${index})" style="width:18px; height:18px; cursor: pointer;">
-      <img src="${obterImagemItemAdmin(item)}" style="width: 35px; height: 35px; border-radius: 6px; object-fit: cover; border: 1px solid #eee; flex-shrink: 0;">
+      <img src="${obterImagemItemAdmin(item) || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" style="width: 35px; height: 35px; border-radius: 6px; object-fit: cover; border: 1px solid #eee; flex-shrink: 0;">
       <div style="flex-grow: 1; display: flex; flex-direction: column;">
         <span style="font-weight: 600; color: #1e293b;">${item.quantidade}x ${item.nome}</span>
         ${item.observacao ? `<small style="color: #d35400; font-weight: bold; font-size: 0.7rem;">📝 ${item.observacao}</small>` : ''}
@@ -14618,7 +14635,7 @@ async function abrirModalOpcoes(pedidoId) {
 
       htmlItens += `
         <div ${isPendentePuro && !isFuncionario ? 'data-pendente-card="1"' : ''} class="${animClass}" style="${bgStyle}border:1px solid ${outerBorder}; border-left:4px solid ${borderColor}; border-radius:8px; padding:8px 12px; margin-bottom:6px; display:flex; align-items:center; gap: 10px;">
-          <img src="${obterImagemItemAdmin(i)}" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee;">
+          <img src="${obterImagemItemAdmin(i) || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" style="width: 45px; height: 45px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee;">
           <div style="flex: 1;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start;">
               <span style="font-weight: 700; font-size: 0.9rem;">${i.quantidade}x ${i.nome}</span>
@@ -14646,7 +14663,7 @@ async function abrirModalOpcoes(pedidoId) {
     itensEntregues.forEach(i => {
       htmlItens += `
         <div style="border-left:4px solid #27ae60; background:white; border-radius:8px; padding:8px 12px; margin-bottom:6px; border:1px solid #dcfce7; display:flex; align-items:center; gap: 10px; opacity: 0.85;">
-          <img src="${obterImagemItemAdmin(i)}" style="width: 40px; height: 40px; border-radius: 6px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee; filter: grayscale(0.5);">
+          <img src="${obterImagemItemAdmin(i) || ADMIN_IMG_FALLBACK_SVG}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="aplicarFallbackImgAdmin(this)" style="width: 40px; height: 40px; border-radius: 6px; object-fit: cover; flex-shrink: 0; border: 1px solid #eee; filter: grayscale(0.5);">
           <div style="flex: 1;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start;">
               <span style="font-size: 0.85rem; font-weight: 600;">${i.quantidade}x ${i.nome}</span>

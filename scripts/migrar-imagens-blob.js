@@ -21,9 +21,11 @@ for (const envFile of ['.env.local', '.env']) {
 const { migrarLoteImagensMenuParaBlob, getBase64MenuImageStats } = require('../utils/blobMenu');
 
 function parseArgs(argv) {
-  const args = { dryRun: false, limit: 10 };
+  const args = { dryRun: false, limit: 10, incluirExternas: false, modo: 'base64' };
   for (const arg of argv) {
     if (arg === '--dry-run') args.dryRun = true;
+    else if (arg === '--externas') { args.incluirExternas = true; args.modo = 'externas'; }
+    else if (arg === '--todas') { args.incluirExternas = true; args.modo = 'todas'; }
     else if (arg.startsWith('--limit=')) {
       const n = parseInt(arg.slice('--limit='.length), 10);
       if (!isNaN(n) && n > 0) args.limit = Math.min(25, n);
@@ -87,9 +89,12 @@ async function run() {
 
   try {
     const inicial = await getBase64MenuImageStats(queryFn);
-    console.log(`📊 Imagens Base64 encontradas: ${inicial.pendentes} (~${(inicial.bytesEstimados / 1024 / 1024).toFixed(2)} MB)`);
-    if (inicial.pendentes === 0) {
-      console.log('✅ Nenhuma imagem Base64 pendente para migrar.');
+    const totalAlvo = opts.modo === 'externas'
+      ? inicial.pendentesExternas
+      : (opts.modo === 'todas' ? inicial.pendentesTotal : inicial.pendentesBase64);
+    console.log(`📊 Imagens encontradas -> Base64: ${inicial.pendentesBase64} (~${(inicial.bytesEstimados / 1024 / 1024).toFixed(2)} MB) | Externas (ex. postimg): ${inicial.pendentesExternas}`);
+    if (totalAlvo === 0) {
+      console.log('✅ Nenhuma imagem pendente para migrar.');
       return;
     }
     if (!opts.dryRun && !process.env.BLOB_READ_WRITE_TOKEN) {
@@ -108,6 +113,8 @@ async function run() {
         queryFn,
         limit: opts.limit,
         afterId,
+        incluirExternas: opts.incluirExternas,
+        modo: opts.modo,
         dryRun: opts.dryRun,
         onProgress: (item) => {
           console.log(`  ✔ #${item.id} (${item.nome}) -> ${item.url} [${(item.bytes / 1024).toFixed(1)} KB]`);

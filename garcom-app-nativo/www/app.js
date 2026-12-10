@@ -3980,7 +3980,7 @@ function renderizarItensMesaGarcom() {
         <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 10px;">
           <div style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;">
             <div style="width: 42px; height: 42px; flex-shrink: 0; border-radius: 6px; overflow: hidden; background: #eee;">
-              <img src="${item.imagem || 'data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'42\' height=\'42\' viewBox=\'0 0 42 42\'><rect fill=\'%23f1f2f6\' width=\'42\' height=\'42\'/><text fill=\'%23a4b0be\' font-size=\'16\' x=\'50%25\' y=\'55%25\' text-anchor=\'middle\' dominant-baseline=\'middle\'>🍽️</text></svg>'}" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'42\' height=\'42\' viewBox=\'0 0 42 42\'><rect fill=\'%23f1f2f6\' width=\'42\' height=\'42\'/><text fill=\'%23a4b0be\' font-size=\'16\' x=\'50%25\' y=\'55%25\' text-anchor=\'middle\' dominant-baseline=\'middle\'>🍽️</text></svg>';" style="width: 100%; height: 100%; object-fit: cover;">
+              <img src="${item.imagem || 'data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'42\' height=\'42\' viewBox=\'0 0 42 42\'><rect fill=\'%23f1f2f6\' width=\'42\' height=\'42\'/><text fill=\'%23a4b0be\' font-size=\'16\' x=\'50%25\' y=\'55%25\' text-anchor=\'middle\' dominant-baseline=\'middle\'>🍽️</text></svg>'}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'42\' height=\'42\' viewBox=\'0 0 42 42\'><rect fill=\'%23f1f2f6\' width=\'42\' height=\'42\'/><text fill=\'%23a4b0be\' font-size=\'16\' x=\'50%25\' y=\'55%25\' text-anchor=\'middle\' dominant-baseline=\'middle\'>🍽️</text></svg>';" style="width: 100%; height: 100%; object-fit: cover;">
             </div>
             <div style="flex: 1; min-width: 0; text-align: left;">
               <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
@@ -5007,7 +5007,7 @@ async function exibirMenu(categoria, queryTexto = '') {
             ${isItemParaChurrasco(item) ? '<div style="background: #e67e22; color: white; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 0.75rem; box-shadow: 0 2px 4px rgba(0,0,0,0.2); margin-top: 2px;">🍢 CHURRASCO</div>' : ''}
           </div>
 
-          <img src="${item.imagem}" alt="${item.nome}" loading="lazy" onerror="this.onerror=null;this.src='https://placehold.co/150x120?text=${item.nome[0]}'">
+          <img src="${item.imagem}" alt="${item.nome}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='https://placehold.co/150x120?text=${item.nome[0]}'">
           <h3 style="font-size: 0.95rem !important; padding: 0.6rem 0.6rem 0.9rem 0.6rem; margin: 0; color: #2c3e50; font-weight: bold; white-space: normal; line-height: 1.2;">${item.nome}</h3>
         </div>
       `;
@@ -5110,7 +5110,7 @@ function exibirResumoPedido() {
     <div class="item-pedido">
       <div class="item-pedido-info">
         <div style="width: 50px; height: 50px; flex-shrink: 0; margin-right: 12px; border-radius: 8px; overflow: hidden; background: #eee;">
-          <img src="${item.imagem}" style="width: 100%; height: 100%; object-fit: cover;">
+          <img src="${item.imagem}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='https://placehold.co/100x100?text=🍽️'" style="width: 100%; height: 100%; object-fit: cover;">
         </div>
         <div style="flex-grow: 1; padding-right: 10px;">
           <p><strong>${item.nome}</strong></p>

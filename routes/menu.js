@@ -9,7 +9,9 @@ const {
   sendJsonWithEtag
 } = require('../utils/cache');
 const {
+  isMigratableExternalImageUrl,
   uploadDataUriToBlobIfConfigured,
+  uploadExternalUrlToBlobIfConfigured,
   deleteVercelBlobIfConfigured,
   getBase64MenuImageStats,
   migrarLoteImagensMenuParaBlob
@@ -28,6 +30,33 @@ module.exports = (ctx) => {
 
   const router = express.Router();
   const buildImgExpr = getSqlMenuImagemExpr || ((col = 'imagem', idCol = 'id') => `CASE WHEN ${col} LIKE 'data:%' THEN ('/api/menu/' || CAST(${idCol} AS TEXT) || '/imagem/' || CAST(LENGTH(${col}) AS TEXT)) ELSE ${col} END`);
+
+  async function resolverImagemParaBlob(imagemVal, { itemId = null, nome = '' } = {}) {
+    if (typeof imagemVal !== 'string') return imagemVal;
+    const trimmed = imagemVal.trim();
+    if (trimmed.startsWith('data:image/')) {
+      const uploaded = await uploadDataUriToBlobIfConfigured(trimmed, {
+        itemId,
+        nome,
+        blobPut: ctx.blobPut || null
+      });
+      return uploaded.url;
+    }
+    if (isMigratableExternalImageUrl(trimmed) && (process.env.BLOB_READ_WRITE_TOKEN || typeof ctx.blobPut === 'function')) {
+      try {
+        const uploaded = await uploadExternalUrlToBlobIfConfigured(trimmed, {
+          itemId,
+          nome,
+          blobPut: ctx.blobPut || null,
+          fetchImpl: ctx.fetchImpl || null
+        });
+        if (uploaded.migrated && uploaded.url) return uploaded.url;
+      } catch (errExt) {
+        console.warn('⚠️ Falha ao espelhar imagem externa para Vercel Blob (mantendo URL original):', errExt.message);
+      }
+    }
+    return imagemVal;
+  }
 
   // GET /api/menu
   router.get('/', ensureDbInitialized, async (req, res) => {
@@ -130,11 +159,13 @@ module.exports = (ctx) => {
     }
   });
 
-  // POST /api/menu/migrar-imagens-blob - Migra lote de imagens Base64 do Postgres para o Vercel Blob
+  // POST /api/menu/migrar-imagens-blob - Migra lote de imagens Base64 e/ou externas (ex.: postimg.cc) para o Vercel Blob
   router.post('/migrar-imagens-blob', ensureDbInitialized, isAdmin, async (req, res) => {
     const body = req.body || {};
     const dryRun = Boolean(body.dryRun || req.query.dryRun === '1' || req.query.dryRun === 'true');
-    const limit = body.limit || req.query.limit || 10;
+    const incluirExternas = Boolean(body.incluirExternas || req.query.incluirExternas === '1' || req.query.incluirExternas === 'true');
+    const modo = body.modo || req.query.modo || null;
+    const limit = body.limit || req.query.limit || ((modo === 'externas' || modo === 'todas' || incluirExternas) ? 5 : 10);
     const afterId = body.afterId || req.query.afterId || 0;
 
     if (!dryRun && !process.env.BLOB_READ_WRITE_TOKEN && typeof ctx.blobPut !== 'function') {
@@ -148,8 +179,11 @@ module.exports = (ctx) => {
       const result = await migrarLoteImagensMenuParaBlob({
         queryFn: query,
         blobPut: ctx.blobPut || null,
+        fetchImpl: ctx.fetchImpl || null,
         limit,
         afterId,
+        incluirExternas,
+        modo,
         dryRun
       });
       if (result.migrados > 0 && !dryRun && typeof safePusherTrigger === 'function') {
@@ -354,14 +388,7 @@ module.exports = (ctx) => {
       if (!preservarImagemExistente) {
         const oldRowRes = await query('SELECT imagem FROM menu WHERE id = ?', [req.params.id]).catch(() => ({ rows: [] }));
         imagemAnterior = oldRowRes.rows && oldRowRes.rows[0] ? oldRowRes.rows[0].imagem : null;
-        if (typeof imagemFinal === 'string' && imagemFinal.trim().startsWith('data:image/')) {
-          const uploaded = await uploadDataUriToBlobIfConfigured(imagemFinal, {
-            itemId: req.params.id,
-            nome,
-            blobPut: ctx.blobPut || null
-          });
-          imagemFinal = uploaded.url;
-        }
+        imagemFinal = await resolverImagemParaBlob(imagemFinal, { itemId: req.params.id, nome });
       }
       const updateSql = preservarImagemExistente
         ? 'UPDATE menu SET nome = ?, categoria = ?, preco = ?, preco_original = ?, descricao = ?, estoque = ?, validade = ?, enviar_cozinha = ?, enviar_churrasco = ?, visivel = ?, visivel_delivery = ?, em_promocao = ?, unidade = ?, preco_custo = ? WHERE id = ?'
@@ -410,14 +437,7 @@ module.exports = (ctx) => {
     const emPromocao = em_promocao !== undefined ? (isPostgres ? em_promocao : (em_promocao ? 1 : 0)) : (isPostgres ? false : 0);
     const und = unidade || 'un';
     try {
-      let imagemFinal = imagem;
-      if (typeof imagemFinal === 'string' && imagemFinal.trim().startsWith('data:image/')) {
-        const uploaded = await uploadDataUriToBlobIfConfigured(imagemFinal, {
-          nome,
-          blobPut: ctx.blobPut || null
-        });
-        imagemFinal = uploaded.url;
-      }
+      let imagemFinal = await resolverImagemParaBlob(imagem, { nome });
       let newId = null;
       const doInsert = async () => {
         if (isPostgres) {
