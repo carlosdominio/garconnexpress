@@ -7057,9 +7057,34 @@ function filtrarHistorico(valor, origem = 'busca') {
 }
 
 // --- FUNÇÕES DO MODAL DE DETALHES DO HISTÓRICO ---
+let _detalheHistoricoSeq = 0;
+
+function renderizarItensListaModalHistorico(p, htmlContent, isCanc, itens) {
+  const lista = Array.isArray(itens) ? itens : [];
+  if (lista.length > 0) {
+    const itensHTML = lista.map(item => {
+      const precoUnit = Number(item.preco) || 0;
+      const qtd = Number(item.quantidade) || 0;
+      return `
+      <div style="display: flex; justify-content: space-between; align-items: flex-start; font-size: 0.9rem; padding: 6px 0; border-bottom: 1px solid #f1f5f9; ${isCanc ? 'text-decoration: line-through; opacity: 0.65; color: #64748b;' : ''}">
+        <span style="color: ${isCanc ? '#64748b' : '#334155'};"><b style="color: ${isCanc ? '#64748b' : '#0f172a'};">${qtd}x</b> ${item.nome}</span>
+        <span style="font-weight: 600; color: ${isCanc ? '#94a3b8' : '#475569'}; white-space: nowrap; margin-left: 10px;">R$ ${(precoUnit * qtd).toFixed(2)}</span>
+      </div>`;
+    }).join('');
+    return htmlContent + itensHTML;
+  }
+
+  const foiTransferido = String((p && p.observacao) || '').includes('Itens transferidos para Pedido');
+  const msgVazio = foiTransferido
+    ? '🔄 Os itens deste pedido foram transferidos/unificados para outro pedido.'
+    : 'Nenhum item registrado.';
+  return htmlContent + `<p style="text-align: center; opacity: 0.65; font-size: 0.85rem; padding: 10px 0;">${msgVazio}</p>`;
+}
+
 function abrirModalDetalheHistorico(p) {
   const modal = document.getElementById('modal-detalhe-historico');
   if (!modal) return;
+  const seqAtual = ++_detalheHistoricoSeq;
 
   const header = document.getElementById('modal-historico-header');
   const titulo = document.getElementById('modal-historico-titulo');
@@ -7251,14 +7276,26 @@ function abrirModalDetalheHistorico(p) {
     // Título da Lista de Itens
     htmlContent += `<div style="font-size: 0.75rem; color: ${isCanc ? '#e74c3c' : '#64748b'}; font-weight: bold; text-transform: uppercase; margin-bottom: 8px; letter-spacing: 0.5px;">${isCanc ? '❌ Itens do Pedido (Cancelados)' : 'Itens do Pedido'}</div>`;
 
-    // Itens
-    const itensHTML = (p.itens && p.itens.length > 0) ? p.itens.map(item => `
-      <div style="display: flex; justify-content: space-between; align-items: flex-start; font-size: 0.9rem; padding: 6px 0; border-bottom: 1px solid #f1f5f9; ${isCanc ? 'text-decoration: line-through; opacity: 0.65; color: #64748b;' : ''}">
-        <span style="color: ${isCanc ? '#64748b' : '#334155'};"><b style="color: ${isCanc ? '#64748b' : '#0f172a'};">${item.quantidade}x</b> ${item.nome}</span>
-        <span style="font-weight: 600; color: ${isCanc ? '#94a3b8' : '#475569'}; white-space: nowrap; margin-left: 10px;">R$ ${(item.preco * item.quantidade).toFixed(2)}</span>
-      </div>`).join('') : '<p style="text-align: center; opacity: 0.5; font-size: 0.85rem; padding: 10px 0;">Nenhum item registrado.</p>';
-    
-    itensLista.innerHTML = htmlContent + itensHTML;
+    const itensIniciais = Array.isArray(p.itens) ? p.itens : [];
+    const foiTransferido = String(p.observacao || '').includes('Itens transferidos para Pedido');
+
+    if (itensIniciais.length === 0 && !foiTransferido && p.id) {
+      itensLista.innerHTML = htmlContent + '<p style="text-align: center; opacity: 0.55; font-size: 0.85rem; padding: 10px 0;">⏳ Carregando itens...</p>';
+      fetch(`/api/pedidos/${p.id}/itens?t=${Date.now()}`)
+        .then(r => (r.ok ? r.json() : []))
+        .then(itensSrv => {
+          if (seqAtual !== _detalheHistoricoSeq || modal.style.display === 'none') return;
+          const listaFinal = Array.isArray(itensSrv) ? itensSrv : [];
+          if (listaFinal.length > 0) p.itens = listaFinal;
+          itensLista.innerHTML = renderizarItensListaModalHistorico(p, htmlContent, isCanc, listaFinal);
+        })
+        .catch(() => {
+          if (seqAtual !== _detalheHistoricoSeq || modal.style.display === 'none') return;
+          itensLista.innerHTML = renderizarItensListaModalHistorico(p, htmlContent, isCanc, []);
+        });
+    } else {
+      itensLista.innerHTML = renderizarItensListaModalHistorico(p, htmlContent, isCanc, itensIniciais);
+    }
   }
 
   // --- SEÇÃO FINANCEIRA ---
@@ -9890,6 +9927,21 @@ async function salvarAlteracoes() {
     return;
   }
 
+  const itensValidos = (itensEmEdicao || []).filter(i => i && Number(i.quantidade) > 0);
+  if (itensValidos.length === 0) {
+    const querCancelar = await mostrarConfirmacao(
+      "Você removeu todos os itens deste pedido.\n\nDeseja CANCELAR o pedido inteiro? (Os itens atuais serão mantidos riscados no Histórico como cancelados.)",
+      "Cancelar Pedido?",
+      "Sim, Cancelar Pedido",
+      "Não, Voltar",
+      "❌"
+    );
+    if (querCancelar) {
+      await confirmarCancelamento(true);
+    }
+    return;
+  }
+
   isSalvandoAlteracoesAdmin = true;
   atualizarEstadoBotaoSalvarEdicao();
 
@@ -9905,7 +9957,6 @@ async function salvarAlteracoes() {
   markRecentAdditionNotified(idEditado);
 
   try {
-    const itensValidos = (itensEmEdicao || []).filter(i => i && Number(i.quantidade) > 0);
     const itensPayload = itensValidos.map(({ created_at, ...rest }) => rest);
     const res = await fetch(`/api/pedidos/${pedidoEmEdicao.id}/atualizar-itens`, {
       method: 'PUT',
@@ -10001,9 +10052,9 @@ async function salvarAlteracoes() {
   }
 }
 
-async function confirmarCancelamento() {
+async function confirmarCancelamento(skipConfirm = false) {
   if (!pedidoEmEdicao) return;
-  if (await mostrarConfirmacao("Deseja realmente CANCELAR este pedido inteiro?", "Atenção", "SIM, CANCELAR", "NÃO")) {
+  if (skipConfirm || await mostrarConfirmacao("Deseja realmente CANCELAR este pedido inteiro?", "Atenção", "SIM, CANCELAR", "NÃO")) {
     const idCancel = pedidoEmEdicao.id;
     pedidosCanceladosRecentemente.add(Number(idCancel));
     setTimeout(() => pedidosCanceladosRecentemente.delete(Number(idCancel)), 20000);

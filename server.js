@@ -7088,6 +7088,10 @@ app.put('/api/pedidos/:id/atualizar-itens', ensureDbInitialized, isAuthenticated
       .filter(i => i && Number(i.quantidade) > 0)
       .map(i => ({ ...i, quantidade: parseInt(i.quantidade, 10) }));
 
+    if (itens.length === 0) {
+      return res.status(400).json({ error: 'O pedido deve conter pelo menos um item. Para cancelar o pedido inteiro, utilize a opção Cancelar Pedido.' });
+    }
+
     let itensAtuais;
     try {
       itensAtuais = (await query("SELECT id, menu_id, quantidade, status, observacao, preco, created_at FROM pedido_itens WHERE pedido_id = ?", [id])).rows;
