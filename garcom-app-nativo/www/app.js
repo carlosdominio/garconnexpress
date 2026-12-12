@@ -465,12 +465,23 @@ async function registerNativePush() {
           const eventosPusher = [
             'novo-pedido', 'pedido-cancelado', 'chamado-garcom', 'pedido-pronto',
             'rascunho-recebido', 'solicitacao-fechamento-cliente', 'status-atualizado',
-            'status-caixa-atualizado', 'garcom-status-alterado', 'status-fila-alterado',
+            'status-caixa-atualizado', 'caixa-encerrado', 'garcom-status-alterado', 'status-fila-alterado',
             'pedido-atrasado-garcom', 'pedido-atrasado', 'fechamento-atrasado',
             'aguardando-cliente-atrasado', 'aguardando-cliente-registro-atrasado',
             'comunicado-geral', 'estoque-baixo', 'teste-toast'
           ];
           const eventoNotif = notification.data ? String(notification.data.event || '').trim() : '';
+          if (eventoNotif === 'status-caixa-atualizado' || eventoNotif === 'caixa-encerrado') {
+            if (typeof aplicarEstadoCaixaGarcom === 'function') {
+              const statusFcm = eventoNotif === 'caixa-encerrado'
+                ? 'fechado'
+                : String(notification.data?.status || '').trim().toLowerCase();
+              if (statusFcm === 'fechado' || statusFcm === 'aberto') {
+                aplicarEstadoCaixaGarcom(statusFcm === 'aberto', false);
+              }
+            }
+            if (typeof atualizarStatusCaixa === 'function') atualizarStatusCaixa(false, true);
+          }
           if (!document.hidden && eventoNotif && eventosPusher.includes(eventoNotif)) {
             console.log("Ignorando FCM foreground para evento '" + eventoNotif + "' (já tratado pelo Pusher).");
             if (typeof carregarMesas === 'function') carregarMesas();
@@ -520,8 +531,9 @@ async function registerNativePush() {
         // --- NOVO: TRATAMENTO DE CLIQUE NA NOTIFICAÇÃO ---
         PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
           console.log('🖱️ Clique na notificação detectado:', notification);
-          // Ao clicar, garante que os dados estão atualizados
-          if (typeof carregarMesas === 'function') carregarMesas();
+          // Ao clicar, garante que os dados (incluindo status do caixa) estão atualizados
+          if (typeof atualizarStatusCaixa === 'function') atualizarStatusCaixa(false, true);
+          if (typeof carregarMesas === 'function') carregarMesas(true);
           // Tenta focar na janela do app (nativo já faz isso, mas aqui reforçamos)
         });
 
@@ -827,7 +839,10 @@ function sincronizarAoRetomarFoco() {
   const now = Date.now();
   if (now - lastSyncTime > 4000) {
     lastSyncTime = now;
-    console.log('👀 App voltou ao foco! Sincronizando dados...');
+    console.log('👀 App voltou ao foco! Sincronizando dados e caixa...');
+    if (typeof atualizarStatusCaixa === 'function') {
+      atualizarStatusCaixa(false, true);
+    }
     carregarMesas(true);
     if (pusherInstancia && pusherInstancia.connection.state !== 'connected') {
       console.log('🔌 Reconectando Pusher...');
@@ -1191,12 +1206,14 @@ async function iniciarApp() {
       atualizarCronometrosItensModalGarcom();
     }, 1000);
 
-    // Recarrega os dados das mesas a cada 60s apenas se Pusher estiver desconectado; com Pusher ativo, faz sync de segurança a cada 3 min
+    // Recarrega os dados das mesas e status do caixa a cada 60s apenas se Pusher estiver desconectado; com Pusher ativo, faz sync de segurança a cada 3 min
     let _garcomMesasPollTicks = 0;
     setInterval(() => {
+      if (document.hidden) return;
       _garcomMesasPollTicks++;
       const pusherConectado = typeof pusherInstancia !== 'undefined' && pusherInstancia && pusherInstancia.connection && pusherInstancia.connection.state === 'connected';
       if (!pusherConectado || (_garcomMesasPollTicks % 3 === 0)) {
+        atualizarStatusCaixa(false, !pusherConectado);
         carregarMesas();
       }
     }, 60000);
@@ -1250,41 +1267,61 @@ async function carregarConfigMesasCompartilhadas() {
     } catch (e) { console.error("Erro ao carregar configs mesas compartilhadas:", e); }
 }
 
-async function atualizarStatusCaixa(recarregarMesas = true) {
-  try {
-    const res = await fetch('/api/caixa/status');
-    const caixa = await res.json();
-    caixaAberto = !!caixa;
-    
-    const badge = document.getElementById('caixa-status-badge');
-    const screenFechado = document.getElementById('closed-screen');
+let _caixaGarcomSincronizado = false;
+let _ultimoAlertaCaixaGarcomKey = '';
+let _ultimoAlertaCaixaGarcomAt = 0;
 
-    if (screenFechado) {
-        if (!caixaAberto) {
-            screenFechado.style.display = 'flex';
-            if (typeof limparNotificacoes === 'function') limparNotificacoes();
-            atualizarBloqueioScroll();
-        } else {
-            screenFechado.style.display = 'none';
-            atualizarBloqueioScroll();
-        }
-    }
+function aplicarEstadoCaixaGarcom(aberto, recarregarMesas = true) {
+  const prevAberto = caixaAberto;
+  caixaAberto = !!aberto;
 
-    if (badge) {
-      badge.style.display = 'inline-block';
-      if (caixa) {
-        badge.textContent = 'CAIXA ABERTO';
-        badge.className = 'badge-caixa aberto';
-      } else {
-        badge.textContent = 'CAIXA FECHADO';
-        badge.className = 'badge-caixa fechado';
+  const badge = document.getElementById('caixa-status-badge');
+  const screenFechado = document.getElementById('closed-screen');
+
+  if (screenFechado) {
+    if (!caixaAberto) {
+      screenFechado.style.display = 'flex';
+      if ((prevAberto || !_caixaGarcomSincronizado) && typeof limparNotificacoes === 'function') {
+        limparNotificacoes();
       }
+      atualizarBloqueioScroll();
+    } else {
+      screenFechado.style.display = 'none';
+      atualizarBloqueioScroll();
     }
-    // Sempre recarrega as mesas para aplicar o visual correto (bloqueado ou liberado)
-    if (recarregarMesas && typeof carregarMesas === 'function') {
-      carregarMesas(true);
+  }
+
+  if (badge) {
+    badge.style.display = 'inline-block';
+    if (caixaAberto) {
+      badge.textContent = 'CAIXA ABERTO';
+      badge.className = 'badge-caixa aberto';
+    } else {
+      badge.textContent = 'CAIXA FECHADO';
+      badge.className = 'badge-caixa fechado';
     }
-  } catch (e) { console.error('Erro status caixa:', e); }
+  }
+
+  _caixaGarcomSincronizado = true;
+
+  if (recarregarMesas && typeof carregarMesas === 'function') {
+    carregarMesas(true);
+  } else if (typeof exibirMesas === 'function') {
+    exibirMesas();
+  }
+}
+
+async function atualizarStatusCaixa(recarregarMesas = true, fresh = false) {
+  try {
+    const res = await fetch(`/api/caixa/status?t=${Date.now()}${fresh ? '&fresh=1' : ''}`, { cache: 'no-store' });
+    if (!res.ok) return caixaAberto;
+    const caixa = await res.json();
+    aplicarEstadoCaixaGarcom(!!caixa, recarregarMesas);
+    return !!caixa;
+  } catch (e) {
+    console.error('Erro status caixa:', e);
+    return caixaAberto;
+  }
 }
 
 async function verificarCaixaManual(btn) {
@@ -1293,15 +1330,17 @@ async function verificarCaixaManual(btn) {
     btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> VERIFICANDO...';
   }
   try {
-    const res = await fetch('/api/caixa/status');
+    const res = await fetch(`/api/caixa/status?fresh=1&t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) return;
     const caixa = await res.json();
     const aberto = !!caixa;
     if (!aberto) {
+      aplicarEstadoCaixaGarcom(false, false);
       if (typeof mostrarToast === 'function') {
         mostrarToast("O caixa continua fechado no momento.", "error", "🔒 CAIXA FECHADO");
       }
     } else {
-      atualizarStatusCaixa();
+      aplicarEstadoCaixaGarcom(true, true);
     }
   } catch (e) {
     console.error('Erro ao verificar caixa:', e);
@@ -1547,6 +1586,7 @@ async function configurarPusher() {
       console.log('✅ Conectado ao Pusher com sucesso!');
       atualizarIconeSom();
       if (_garcomPusherJaConectou || (Date.now() - _lastMesasLoadedAt > 3000)) {
+        atualizarStatusCaixa(false, true);
         carregarMesas();
       }
       _garcomPusherJaConectou = true;
@@ -1992,16 +2032,28 @@ async function configurarPusher() {
       timeoutPusher = setTimeout(() => carregarMesas(), 50);
     });
 
-    channel.bind('status-caixa-atualizado', (data) => {
-      console.log('🔗 Evento recebido: status-caixa-atualizado', data);
-      atualizarStatusCaixa();
+    function tratarEventoCaixaPusherGarcom(data, forcandoFechado = false) {
+      const hasExplicitStatus = forcandoFechado || (data && (data.status === 'aberto' || data.status === 'fechado' || typeof data.aberto === 'boolean'));
+      const isAberto = !forcandoFechado && Boolean(data && (data.status === 'aberto' || data.aberto === true));
+
+      if (hasExplicitStatus) {
+        aplicarEstadoCaixaGarcom(isAberto, false);
+      }
+      atualizarStatusCaixa(true, true);
 
       if (garcomPausado) {
         console.log('⏸️ [Garçom] Alerta de caixa suprimido: garçom fora da fila (em pausa).');
         return;
       }
-      
-      const isAberto = data && (data.status === 'aberto' || data.aberto === true);
+
+      const chaveAlerta = isAberto ? 'aberto' : 'fechado';
+      const agoraAlerta = Date.now();
+      if (_ultimoAlertaCaixaGarcomKey === chaveAlerta && (agoraAlerta - _ultimoAlertaCaixaGarcomAt) < 4000) {
+        return;
+      }
+      _ultimoAlertaCaixaGarcomKey = chaveAlerta;
+      _ultimoAlertaCaixaGarcomAt = agoraAlerta;
+
       if (!isAberto) {
         if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
         if (typeof limparNotificacoes === 'function') limparNotificacoes();
@@ -2010,6 +2062,16 @@ async function configurarPusher() {
         if (deveTocarSom('status-caixa-atualizado')) tocarCampainha(true);
         dispararToastSistema('status-caixa-atualizado', { status: 'ABERTO', mensagem: 'O caixa foi aberto! Bom trabalho.' }, "🟢 O caixa foi aberto! Bom trabalho.", "success");
       }
+    }
+
+    channel.bind('status-caixa-atualizado', (data) => {
+      console.log('🔗 Evento recebido: status-caixa-atualizado', data);
+      tratarEventoCaixaPusherGarcom(data, false);
+    });
+
+    channel.bind('caixa-encerrado', (data) => {
+      console.log('🔗 Evento recebido: caixa-encerrado', data);
+      tratarEventoCaixaPusherGarcom(data, true);
     });
     
     // Deslogar garçom removido para manter a tela de bloqueio visível

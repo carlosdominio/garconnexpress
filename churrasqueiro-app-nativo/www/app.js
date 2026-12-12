@@ -533,9 +533,12 @@ const _churrascoAlertasRecentes = new Map();
 let _carregandoPedidosInFlight = null;
 let _recarregarPedidosPendente = false;
 let _pendenteVerificarNovosChurrasco = false;
+let _pendenteFreshCaixaChurrasco = false;
 const _churrascoRetryDelays = [10000, 20000, 40000, 60000];
 let _churrascoRetryAttempt = 0;
 let _churrascoRetryTimeout = null;
+let _ultimoAlertaCaixaChurrascoKey = '';
+let _ultimoAlertaCaixaChurrascoAt = 0;
 
 function jaAlertouPedidoRecentemente(chave, janelaMs = 8000) {
     if (!chave) return false;
@@ -554,13 +557,16 @@ function marcarPedidoAlertado(chave) {
     }
 }
 
-function agendarCarregarPedidos(verificarNovos = false) {
+function agendarCarregarPedidos(verificarNovos = false, freshCaixa = false) {
     if (verificarNovos) _pendenteVerificarNovosChurrasco = true;
+    if (freshCaixa) _pendenteFreshCaixaChurrasco = true;
     clearTimeout(timeoutPusher);
     timeoutPusher = setTimeout(() => {
         const flag = _pendenteVerificarNovosChurrasco;
+        const fresh = _pendenteFreshCaixaChurrasco;
         _pendenteVerificarNovosChurrasco = false;
-        carregarPedidos({ verificarNovos: flag });
+        _pendenteFreshCaixaChurrasco = false;
+        carregarPedidos({ verificarNovos: flag, freshCaixa: fresh });
     }, 60);
 }
 
@@ -572,10 +578,11 @@ async function carregarPedidos(opcoes = {}) {
         atualizarInterfaceFilaChurrasqueiro();
         return;
     }
-    const { verificarNovos = false } = opcoes;
+    const { verificarNovos = false, freshCaixa = false } = opcoes;
     if (_carregandoPedidosInFlight) {
         _recarregarPedidosPendente = true;
         if (verificarNovos) _pendenteVerificarNovosChurrasco = true;
+        if (freshCaixa) _pendenteFreshCaixaChurrasco = true;
         return await _carregandoPedidosInFlight;
     }
 
@@ -591,7 +598,7 @@ async function carregarPedidos(opcoes = {}) {
     _churrascoRetryTimeout = null;
     try {
         const [caixaRes, pedidosRes] = await Promise.all([
-            fetch('/api/caixa/status'),
+            fetch(`/api/caixa/status?t=${Date.now()}${freshCaixa ? '&fresh=1' : ''}`, { cache: 'no-store' }),
             fetch('/api/pedidos/churrasco')
         ]);
         
@@ -697,40 +704,45 @@ async function carregarPedidos(opcoes = {}) {
     return await _carregandoPedidosInFlight;
 }
 
-async function verificarCaixa() {
-    try {
-        const res = await fetch('/api/caixa/status');
-        const caixa = await res.json();
-        
-        const container = document.getElementById('pedidos-container');
-        const closedScreen = document.getElementById('closed-screen');
-        const header = document.getElementById('main-header');
-        
-        if (!caixa) {
-            if (churrasqueiroPausado) {
-                if (closedScreen) closedScreen.style.display = 'none';
-                if (header) {
-                    header.style.display = '';
-                    header.style.opacity = '1';
-                }
-                document.body.style.overflow = '';
-                return false;
+function aplicarEstadoCaixaChurrasqueiro(aberto) {
+    const container = document.getElementById('pedidos-container');
+    const closedScreen = document.getElementById('closed-screen');
+    const header = document.getElementById('main-header');
+
+    if (!aberto) {
+        if (churrasqueiroPausado) {
+            if (closedScreen) closedScreen.style.display = 'none';
+            if (header) {
+                header.style.display = '';
+                header.style.opacity = '1';
             }
-            if (container) container.style.display = 'none';
-            if (closedScreen) closedScreen.style.display = 'flex';
-            if (header) header.style.display = 'none';
-            document.body.style.overflow = 'hidden';
+            document.body.style.overflow = '';
             return false;
         }
-        
-        if (container) container.style.display = 'grid';
-        if (closedScreen) closedScreen.style.display = 'none';
-        if (header) {
-            header.style.display = '';
-            header.style.opacity = '1';
-        }
-        document.body.style.overflow = '';
-        return true;
+        if (container) container.style.display = 'none';
+        if (closedScreen) closedScreen.style.display = 'flex';
+        if (header) header.style.display = 'none';
+        document.body.style.overflow = 'hidden';
+        if (typeof limparNotificacoes === 'function') limparNotificacoes();
+        return false;
+    }
+
+    if (container) container.style.display = 'grid';
+    if (closedScreen) closedScreen.style.display = 'none';
+    if (header) {
+        header.style.display = '';
+        header.style.opacity = '1';
+    }
+    document.body.style.overflow = '';
+    return true;
+}
+
+async function verificarCaixa(fresh = false) {
+    try {
+        const res = await fetch(`/api/caixa/status?t=${Date.now()}${fresh ? '&fresh=1' : ''}`, { cache: 'no-store' });
+        if (!res.ok) return true;
+        const caixa = await res.json();
+        return aplicarEstadoCaixaChurrasqueiro(!!caixa);
     } catch (err) {
         console.error('Erro ao verificar caixa:', err);
         return true; 
@@ -743,16 +755,18 @@ async function verificarCaixaManual(btn) {
     btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> VERIFICANDO...';
   }
   try {
-    const res = await fetch('/api/caixa/status');
+    const res = await fetch(`/api/caixa/status?fresh=1&t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) return;
     const caixa = await res.json();
     const aberto = !!caixa;
     if (!aberto) {
+      aplicarEstadoCaixaChurrasqueiro(false);
       if (typeof dispararToastSistema === 'function') {
         dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa continua fechado no momento.", 'error');
       }
     } else {
-      verificarCaixa();
-      carregarPedidos();
+      aplicarEstadoCaixaChurrasqueiro(true);
+      carregarPedidos({ freshCaixa: true });
     }
   } catch (e) {
     console.error('Erro ao verificar caixa:', e);
@@ -1294,24 +1308,51 @@ async function configurarPusher() {
             agendarCarregarPedidos(false);
         });
 
-        canal.bind('status-caixa-atualizado', (data) => {
-            console.log('📢 Status do Caixa atualizado:', data);
+        function tratarEventoCaixaPusherChurrasqueiro(data, forcandoFechado = false) {
+            const statusEv = forcandoFechado ? 'fechado' : (data && data.status ? String(data.status).toLowerCase() : '');
+            if (statusEv === 'fechado') {
+                aplicarEstadoCaixaChurrasqueiro(false);
+            } else if (statusEv === 'aberto') {
+                aplicarEstadoCaixaChurrasqueiro(true);
+            }
+
             if (churrasqueiroPausado) {
-                verificarCaixa();
+                verificarCaixa(true);
                 console.log('⏸️ [Churrasqueiro] Alerta de caixa suprimido: Churrasqueiro em PAUSA (fora da fila).');
                 return;
             }
-            if (data && data.status === 'fechado') {
-                verificarCaixa();
-                if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
-                dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa foi fechado! Bom descanso.", 'error');
-            } else if (data && data.status === 'aberto') {
-                tocarCampainha();
-                dispararToastSistema('status-caixa-atualizado', { status: 'ABERTO' }, "O caixa foi aberto! Bom trabalho.", 'success');
-                carregarPedidos();
-            } else {
-                verificarCaixa();
+
+            verificarCaixa(true);
+            if (statusEv === 'aberto') {
+                agendarCarregarPedidos(false, true);
             }
+
+            if (statusEv === 'fechado' || statusEv === 'aberto') {
+                const agora = Date.now();
+                if (_ultimoAlertaCaixaChurrascoKey === statusEv && (agora - _ultimoAlertaCaixaChurrascoAt) < 4000) {
+                    return;
+                }
+                _ultimoAlertaCaixaChurrascoKey = statusEv;
+                _ultimoAlertaCaixaChurrascoAt = agora;
+
+                if (statusEv === 'fechado') {
+                    if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
+                    dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa foi fechado! Bom descanso.", 'error');
+                } else {
+                    tocarCampainha();
+                    dispararToastSistema('status-caixa-atualizado', { status: 'ABERTO' }, "O caixa foi aberto! Bom trabalho.", 'success');
+                }
+            }
+        }
+
+        canal.bind('status-caixa-atualizado', (data) => {
+            console.log('📢 Status do Caixa atualizado:', data);
+            tratarEventoCaixaPusherChurrasqueiro(data, false);
+        });
+
+        canal.bind('caixa-encerrado', (data) => {
+            console.log('📢 Evento caixa-encerrado recebido:', data);
+            tratarEventoCaixaPusherChurrasqueiro(data, true);
         });
 
         canal.bind('status-atualizado', (data) => {
@@ -1342,9 +1383,15 @@ async function configurarPusher() {
             agendarCarregarPedidos(false);
         });
 
+        let _churrasqueiroPusherJaConectou = false;
         pusher.connection.bind('connected', () => {
             statusConexao.innerText = 'Online';
             statusConexao.classList.add('online');
+            if (_churrasqueiroPusherJaConectou && localStorage.getItem('churrasqueiro_token') && localStorage.getItem('churrasqueiro_logado')) {
+                verificarCaixa(true);
+                if (!churrasqueiroPausado) agendarCarregarPedidos(false, true);
+            }
+            _churrasqueiroPusherJaConectou = true;
         });
 
         pusher.connection.bind('disconnected', () => {
@@ -1536,7 +1583,14 @@ async function registerNativePush() {
         }
 
         // Eventos em tempo real já gerenciados pelo Pusher no foreground (não duplicam som/banner)
-        const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'status-atualizado', 'estoque-baixo', 'comunicado-geral', 'teste-toast'];
+        const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'caixa-encerrado', 'status-atualizado', 'estoque-baixo', 'comunicado-geral', 'teste-toast'];
+        if (ev === 'status-caixa-atualizado' || ev === 'caixa-encerrado') {
+          const statusFcm = ev === 'caixa-encerrado' ? 'fechado' : String(notification.data?.status || '').toLowerCase();
+          if (statusFcm === 'fechado') aplicarEstadoCaixaChurrasqueiro(false);
+          else if (statusFcm === 'aberto') aplicarEstadoCaixaChurrasqueiro(true);
+          verificarCaixa(true);
+          agendarCarregarPedidos(false, true);
+        }
         if (ev && eventosPusher.includes(ev)) {
           console.log("🔕 Ignorando FCM foreground para evento '" + ev + "' (tratado em tempo real via Pusher).");
           if (document.hidden && pedidoId) {
@@ -1578,7 +1632,8 @@ async function registerNativePush() {
           }
           console.log('🔕 [Churrasco] Pedido', pedidoId, 'marcado via clique FCM para evitar dupla notificação');
         }
-        agendarCarregarPedidos(false);
+        verificarCaixa(true);
+        agendarCarregarPedidos(false, true);
       });
     }
 
@@ -1946,14 +2001,42 @@ function verificarSessao() {
     }
 }
 
+let _churrascoUltimoResumeSyncAt = 0;
+function sincronizarChurrascoAoRetomarFoco() {
+  if (!localStorage.getItem('churrasqueiro_token') || !localStorage.getItem('churrasqueiro_logado')) return;
+  const now = Date.now();
+  if (now - _churrascoUltimoResumeSyncAt < 3000) return;
+  _churrascoUltimoResumeSyncAt = now;
+
+  if (typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state !== 'connected') {
+    pusher.connect();
+  }
+  verificarCaixa(true);
+  if (!churrasqueiroPausado) {
+    agendarCarregarPedidos(false, true);
+  }
+}
+
 document.addEventListener('visibilitychange', () => {
   if (isNativeApp && (document.visibilityState === 'visible' || document.visibilityState === 'hidden')) {
     limparNotificacoesNativas();
   }
-  if (document.visibilityState === 'visible' && localStorage.getItem('churrasqueiro_token') && localStorage.getItem('churrasqueiro_logado') && !churrasqueiroPausado) {
-    agendarCarregarPedidos();
+  if (document.visibilityState === 'visible') {
+    sincronizarChurrascoAoRetomarFoco();
   }
 });
+
+if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
+  try {
+    window.Capacitor.Plugins.App.addListener('appStateChange', (state) => {
+      if (state && state.isActive) {
+        sincronizarChurrascoAoRetomarFoco();
+      }
+    });
+  } catch (e) {
+    console.warn('Erro ao configurar listener App.appStateChange (Churrasqueiro):', e);
+  }
+}
 
 setInterval(atualizarCronometros, 1000);
 let _churrascoPollTicks = 0;
@@ -1962,7 +2045,7 @@ setInterval(() => {
     _churrascoPollTicks++;
     const pusherConectado = typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state === 'connected';
     if (!pusherConectado || (_churrascoPollTicks % 3 === 0)) {
-        carregarPedidos();
+        carregarPedidos({ freshCaixa: !pusherConectado });
     }
 }, 60000);
 

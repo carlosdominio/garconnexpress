@@ -554,9 +554,12 @@ const _cozinhaAlertasRecentes = new Map();
 let _carregandoPedidosInFlight = null;
 let _recarregarPedidosPendente = false;
 let _pendenteVerificarNovosCozinha = false;
+let _pendenteFreshCaixaCozinha = false;
 const _cozinhaRetryDelays = [10000, 20000, 40000, 60000];
 let _cozinhaRetryAttempt = 0;
 let _cozinhaRetryTimeout = null;
+let _ultimoAlertaCaixaCozinhaKey = '';
+let _ultimoAlertaCaixaCozinhaAt = 0;
 
 function jaAlertouPedidoRecentemente(chave, janelaMs = 8000) {
     if (!chave) return false;
@@ -575,13 +578,16 @@ function marcarPedidoAlertado(chave) {
     }
 }
 
-function agendarCarregarPedidos(verificarNovos = false) {
+function agendarCarregarPedidos(verificarNovos = false, freshCaixa = false) {
     if (verificarNovos) _pendenteVerificarNovosCozinha = true;
+    if (freshCaixa) _pendenteFreshCaixaCozinha = true;
     clearTimeout(timeoutPusher);
     timeoutPusher = setTimeout(() => {
         const flag = _pendenteVerificarNovosCozinha;
+        const fresh = _pendenteFreshCaixaCozinha;
         _pendenteVerificarNovosCozinha = false;
-        carregarPedidos({ verificarNovos: flag });
+        _pendenteFreshCaixaCozinha = false;
+        carregarPedidos({ verificarNovos: flag, freshCaixa: fresh });
     }, 60);
 }
 
@@ -593,10 +599,11 @@ async function carregarPedidos(opcoes = {}) {
         atualizarInterfaceFilaCozinha();
         return;
     }
-    const { verificarNovos = false } = opcoes;
+    const { verificarNovos = false, freshCaixa = false } = opcoes;
     if (_carregandoPedidosInFlight) {
         _recarregarPedidosPendente = true;
         if (verificarNovos) _pendenteVerificarNovosCozinha = true;
+        if (freshCaixa) _pendenteFreshCaixaCozinha = true;
         return await _carregandoPedidosInFlight;
     }
 
@@ -612,7 +619,7 @@ async function carregarPedidos(opcoes = {}) {
     _cozinhaRetryTimeout = null;
     try {
         const [caixaRes, pedidosRes] = await Promise.all([
-            fetch('/api/caixa/status'),
+            fetch(`/api/caixa/status?t=${Date.now()}${freshCaixa ? '&fresh=1' : ''}`, { cache: 'no-store' }),
             fetch('/api/pedidos/cozinha')
         ]);
         
@@ -720,40 +727,45 @@ async function carregarPedidos(opcoes = {}) {
     return await _carregandoPedidosInFlight;
 }
 
-async function verificarCaixa() {
-    try {
-        const res = await fetch('/api/caixa/status');
-        const caixa = await res.json();
-        
-        const container = document.getElementById('pedidos-container');
-        const closedScreen = document.getElementById('closed-screen');
-        const header = document.getElementById('main-header');
-        
-        if (!caixa) {
-            if (cozinhaPausado) {
-                if (closedScreen) closedScreen.style.display = 'none';
-                if (header) {
-                    header.style.display = '';
-                    header.style.opacity = '1';
-                }
-                document.body.style.overflow = '';
-                return false;
+function aplicarEstadoCaixaCozinha(aberto) {
+    const container = document.getElementById('pedidos-container');
+    const closedScreen = document.getElementById('closed-screen');
+    const header = document.getElementById('main-header');
+
+    if (!aberto) {
+        if (cozinhaPausado) {
+            if (closedScreen) closedScreen.style.display = 'none';
+            if (header) {
+                header.style.display = '';
+                header.style.opacity = '1';
             }
-            if (container) container.style.display = 'none';
-            if (closedScreen) closedScreen.style.display = 'flex';
-            if (header) header.style.display = 'none';
-            document.body.style.overflow = 'hidden';
+            document.body.style.overflow = '';
             return false;
         }
-        
-        if (container) container.style.display = 'grid';
-        if (closedScreen) closedScreen.style.display = 'none';
-        if (header) {
-            header.style.display = '';
-            header.style.opacity = '1';
-        }
-        document.body.style.overflow = '';
-        return true;
+        if (container) container.style.display = 'none';
+        if (closedScreen) closedScreen.style.display = 'flex';
+        if (header) header.style.display = 'none';
+        document.body.style.overflow = 'hidden';
+        if (typeof limparNotificacoes === 'function') limparNotificacoes();
+        return false;
+    }
+
+    if (container) container.style.display = 'grid';
+    if (closedScreen) closedScreen.style.display = 'none';
+    if (header) {
+        header.style.display = '';
+        header.style.opacity = '1';
+    }
+    document.body.style.overflow = '';
+    return true;
+}
+
+async function verificarCaixa(fresh = false) {
+    try {
+        const res = await fetch(`/api/caixa/status?t=${Date.now()}${fresh ? '&fresh=1' : ''}`, { cache: 'no-store' });
+        if (!res.ok) return true;
+        const caixa = await res.json();
+        return aplicarEstadoCaixaCozinha(!!caixa);
     } catch (err) {
         console.error('Erro ao verificar caixa:', err);
         return true; 
@@ -766,16 +778,18 @@ async function verificarCaixaManual(btn) {
     btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> VERIFICANDO...';
   }
   try {
-    const res = await fetch('/api/caixa/status');
+    const res = await fetch(`/api/caixa/status?fresh=1&t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) return;
     const caixa = await res.json();
     const aberto = !!caixa;
     if (!aberto) {
+      aplicarEstadoCaixaCozinha(false);
       if (typeof dispararToastSistema === 'function') {
         dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa continua fechado no momento.", 'error');
       }
     } else {
-      verificarCaixa();
-      carregarPedidos();
+      aplicarEstadoCaixaCozinha(true);
+      carregarPedidos({ freshCaixa: true });
     }
   } catch (e) {
     console.error('Erro ao verificar caixa:', e);
@@ -1347,24 +1361,51 @@ async function configurarPusher() {
             agendarCarregarPedidos(false);
         });
 
-        canal.bind('status-caixa-atualizado', (data) => {
-            console.log('📢 Status do Caixa atualizado:', data);
+        function tratarEventoCaixaPusherCozinha(data, forcandoFechado = false) {
+            const statusEv = forcandoFechado ? 'fechado' : (data && data.status ? String(data.status).toLowerCase() : '');
+            if (statusEv === 'fechado') {
+                aplicarEstadoCaixaCozinha(false);
+            } else if (statusEv === 'aberto') {
+                aplicarEstadoCaixaCozinha(true);
+            }
+
             if (cozinhaPausado) {
-                verificarCaixa();
+                verificarCaixa(true);
                 console.log('⏸️ [Cozinha] Alerta de caixa suprimido: Cozinha está em PAUSA (fora da fila).');
                 return;
             }
-            if (data && data.status === 'fechado') {
-                verificarCaixa();
-                if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
-                dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa foi fechado! Bom descanso.", 'error');
-            } else if (data && data.status === 'aberto') {
-                tocarCampainha();
-                dispararToastSistema('status-caixa-atualizado', { status: 'ABERTO' }, "O caixa foi aberto! Bom trabalho.", 'success');
-                carregarPedidos();
-            } else {
-                verificarCaixa();
+
+            verificarCaixa(true);
+            if (statusEv === 'aberto') {
+                agendarCarregarPedidos(false, true);
             }
+
+            if (statusEv === 'fechado' || statusEv === 'aberto') {
+                const agora = Date.now();
+                if (_ultimoAlertaCaixaCozinhaKey === statusEv && (agora - _ultimoAlertaCaixaCozinhaAt) < 4000) {
+                    return;
+                }
+                _ultimoAlertaCaixaCozinhaKey = statusEv;
+                _ultimoAlertaCaixaCozinhaAt = agora;
+
+                if (statusEv === 'fechado') {
+                    if (deveTocarSom('status-caixa-atualizado')) tocarCampainha();
+                    dispararToastSistema('status-caixa-atualizado', { status: 'FECHADO' }, "O caixa foi fechado! Bom descanso.", 'error');
+                } else {
+                    tocarCampainha();
+                    dispararToastSistema('status-caixa-atualizado', { status: 'ABERTO' }, "O caixa foi aberto! Bom trabalho.", 'success');
+                }
+            }
+        }
+
+        canal.bind('status-caixa-atualizado', (data) => {
+            console.log('📢 Status do Caixa atualizado:', data);
+            tratarEventoCaixaPusherCozinha(data, false);
+        });
+
+        canal.bind('caixa-encerrado', (data) => {
+            console.log('📢 Evento caixa-encerrado recebido:', data);
+            tratarEventoCaixaPusherCozinha(data, true);
         });
 
         canal.bind('status-atualizado', (data) => {
@@ -1394,9 +1435,15 @@ async function configurarPusher() {
             agendarCarregarPedidos(false);
         });
 
+        let _cozinhaPusherJaConectou = false;
         pusher.connection.bind('connected', () => {
             statusConexao.innerText = 'Online';
             statusConexao.classList.add('online');
+            if (_cozinhaPusherJaConectou && localStorage.getItem('cozinha_token') && localStorage.getItem('cozinha_logado')) {
+                verificarCaixa(true);
+                if (!cozinhaPausado) agendarCarregarPedidos(false, true);
+            }
+            _cozinhaPusherJaConectou = true;
         });
 
         pusher.connection.bind('disconnected', () => {
@@ -1588,7 +1635,14 @@ async function registerNativePush() {
         }
 
         // Eventos em tempo real já gerenciados pelo Pusher no foreground (não duplicam som/banner)
-        const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'status-atualizado', 'estoque-baixo', 'comunicado-geral', 'teste-toast'];
+        const eventosPusher = ['novo-pedido', 'pedido-cancelado', 'status-caixa-atualizado', 'caixa-encerrado', 'status-atualizado', 'estoque-baixo', 'comunicado-geral', 'teste-toast'];
+        if (ev === 'status-caixa-atualizado' || ev === 'caixa-encerrado') {
+          const statusFcm = ev === 'caixa-encerrado' ? 'fechado' : String(notification.data?.status || '').toLowerCase();
+          if (statusFcm === 'fechado') aplicarEstadoCaixaCozinha(false);
+          else if (statusFcm === 'aberto') aplicarEstadoCaixaCozinha(true);
+          verificarCaixa(true);
+          agendarCarregarPedidos(false, true);
+        }
         if (ev && eventosPusher.includes(ev)) {
           console.log("🔕 Ignorando FCM foreground para evento '" + ev + "' (tratado em tempo real via Pusher).");
           if (document.hidden && pedidoId) {
@@ -1630,7 +1684,8 @@ async function registerNativePush() {
           }
           console.log('🔕 [Cozinha] Pedido', pedidoId, 'marcado via clique FCM para evitar dupla notificação');
         }
-        agendarCarregarPedidos(false);
+        verificarCaixa(true);
+        agendarCarregarPedidos(false, true);
       });
     }
 
@@ -2014,14 +2069,42 @@ function verificarSessao() {
     }
 }
 
+let _cozinhaUltimoResumeSyncAt = 0;
+function sincronizarCozinhaAoRetomarFoco() {
+  if (!localStorage.getItem('cozinha_token') || !localStorage.getItem('cozinha_logado')) return;
+  const now = Date.now();
+  if (now - _cozinhaUltimoResumeSyncAt < 3000) return;
+  _cozinhaUltimoResumeSyncAt = now;
+
+  if (typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state !== 'connected') {
+    pusher.connect();
+  }
+  verificarCaixa(true);
+  if (!cozinhaPausado) {
+    agendarCarregarPedidos(false, true);
+  }
+}
+
 document.addEventListener('visibilitychange', () => {
   if (isNativeApp && (document.visibilityState === 'visible' || document.visibilityState === 'hidden')) {
     limparNotificacoesNativas();
   }
-  if (document.visibilityState === 'visible' && localStorage.getItem('cozinha_token') && localStorage.getItem('cozinha_logado') && !cozinhaPausado) {
-    agendarCarregarPedidos();
+  if (document.visibilityState === 'visible') {
+    sincronizarCozinhaAoRetomarFoco();
   }
 });
+
+if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
+  try {
+    window.Capacitor.Plugins.App.addListener('appStateChange', (state) => {
+      if (state && state.isActive) {
+        sincronizarCozinhaAoRetomarFoco();
+      }
+    });
+  } catch (e) {
+    console.warn('Erro ao configurar listener App.appStateChange (Cozinha):', e);
+  }
+}
 
 // Atualizar tempos a cada segundo para o efeito de cronômetro
 setInterval(atualizarCronometros, 1000);
@@ -2033,7 +2116,7 @@ setInterval(() => {
     _cozinhaPollTicks++;
     const pusherConectado = typeof pusher !== 'undefined' && pusher && pusher.connection && pusher.connection.state === 'connected';
     if (!pusherConectado || (_cozinhaPollTicks % 3 === 0)) {
-        carregarPedidos();
+        carregarPedidos({ freshCaixa: !pusherConectado });
     }
 }, 60000);
 

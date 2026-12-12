@@ -315,8 +315,16 @@ const App = {
             console.error('Erro na inicialização de módulos:', e);
         }
         
-        await this.checkCaixaStatus();
-        // setInterval(() => this.checkCaixaStatus(), 30000); // Removido para evitar polling excessivo (agora usa apenas Pusher)
+        await this.checkCaixaStatus(false, true);
+        let _motoboyCaixaTicks = 0;
+        setInterval(() => {
+            if (document.hidden) return;
+            _motoboyCaixaTicks++;
+            const pusherConectado = Boolean(this.pusher && this.pusher.instance && this.pusher.instance.connection && this.pusher.instance.connection.state === 'connected');
+            if (!pusherConectado || (_motoboyCaixaTicks % 3 === 0)) {
+                this.checkCaixaStatus(false, !pusherConectado);
+            }
+        }, 60000);
 
         this.loadPedidos();
 
@@ -627,41 +635,46 @@ const App = {
         }
     },
 
-    async checkCaixaStatus(silencioso = false) {
-        try {
-            const res = await fetch(`${API_BASE_URL}/api/caixa/status?_t=${new Date().getTime()}`);
-            const status = res.ok ? await res.json() : null;
-            const wasOpen = App.state.caixaAberto;
-            const isOpenNow = !!(status && (status.status === 'aberto' || status.id));
-            
-            App.state.caixaAberto = isOpenNow;
-            
-            const isPausado = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-            const screen = document.getElementById('closed-screen');
-            if (screen) {
-                // Se o motoboy estiver em modo PAUSA, prioriza a tela de pausa e oculta a de caixa fechado.
-                // A tela de caixa fechado só deve ser exibida quando o motoboy estiver ativo na fila (volta pra fila).
-                if (isPausado) {
-                    screen.style.display = 'none';
-                    document.body.style.overflow = '';
+    aplicarEstadoCaixa(isOpenNow, silencioso = false) {
+        const wasOpen = App.state.caixaAberto;
+        const nextOpen = !!isOpenNow;
+        App.state.caixaAberto = nextOpen;
+
+        const isPausado = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+        const screen = document.getElementById('closed-screen');
+        if (screen) {
+            // Se o motoboy estiver em modo PAUSA, prioriza a tela de pausa e oculta a de caixa fechado.
+            // A tela de caixa fechado só deve ser exibida quando o motoboy estiver ativo na fila (volta pra fila).
+            if (isPausado) {
+                screen.style.display = 'none';
+                document.body.style.overflow = '';
+            } else {
+                screen.style.display = nextOpen ? 'none' : 'flex';
+                document.body.style.overflow = nextOpen ? '' : 'hidden';
+            }
+
+            if (!silencioso && wasOpen !== null && wasOpen !== nextOpen) {
+                App.notifications.playAlert(); // Toca o som configurado!
+                if (!nextOpen) {
+                    App.ui.showToast("O caixa foi fechado! Bom descanso.", "error", "🔒 CAIXA FECHADO");
                 } else {
-                    screen.style.display = isOpenNow ? 'none' : 'flex';
-                    document.body.style.overflow = isOpenNow ? '' : 'hidden';
-                }
-                
-                if (!silencioso && wasOpen !== null && wasOpen !== isOpenNow) {
-                    App.notifications.playAlert(); // Toca o som configurado!
-                    if (!isOpenNow) {
-                        App.ui.showToast("O caixa foi fechado! Bom descanso.", "error", "🔒 CAIXA FECHADO");
-                    } else {
-                        App.ui.showToast("O caixa foi aberto! Bom trabalho.", "success", "✅ CAIXA ABERTO");
-                    }
+                    App.ui.showToast("O caixa foi aberto! Bom trabalho.", "success", "✅ CAIXA ABERTO");
                 }
             }
-            if (!isOpenNow) {
-                if (typeof App.ui.limparNotificacoes === 'function') App.ui.limparNotificacoes();
-            }
-            return isOpenNow;
+        }
+        if (!nextOpen) {
+            if (typeof App.ui.limparNotificacoes === 'function') App.ui.limparNotificacoes();
+        }
+        return nextOpen;
+    },
+
+    async checkCaixaStatus(silencioso = false, fresh = false) {
+        try {
+            const res = await fetch(`${API_BASE_URL}/api/caixa/status?_t=${Date.now()}${fresh ? '&fresh=1' : ''}`, { cache: 'no-store' });
+            if (!res.ok) return App.state.caixaAberto;
+            const status = await res.json();
+            const isOpenNow = !!(status && (status.status === 'aberto' || status.id || status.aberto === true));
+            return this.aplicarEstadoCaixa(isOpenNow, silencioso);
         } catch (e) { 
             console.error("Erro status caixa:", e);
             return App.state.caixaAberto;
@@ -674,7 +687,7 @@ const App = {
             btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> VERIFICANDO...';
         }
         try {
-            const isOpen = await this.checkCaixaStatus();
+            const isOpen = await this.checkCaixaStatus(false, true);
             if (!isOpen) {
                 this.ui.showToast("O caixa continua fechado no momento.", "error", "🔒 CAIXA FECHADO");
             } else {
@@ -926,7 +939,10 @@ const App = {
                                 exibirTelaCarregamentoSistema('Carregando...', 'Sincronizando entregas...');
                                 try {
                                     await this.clearNotifications();
-                                    await App.checkCaixaStatus();
+                                    if (App.pusher && App.pusher.instance && App.pusher.instance.connection && App.pusher.instance.connection.state !== 'connected') {
+                                        App.pusher.instance.connect();
+                                    }
+                                    await App.checkCaixaStatus(false, true);
                                     const isPausadoAtual = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
                                     if (App.state.caixaAberto && !isPausadoAtual) {
                                         await App.loadPedidos();
@@ -1048,9 +1064,12 @@ const App = {
                             }
 
                             // Se for um evento de caixa, atualiza o status imediatamente
-                            if (data && data.event === 'status-caixa-atualizado') {
-                                console.log('📲 [FCM Background] Caixa atualizado (Motoboy):', data);
-                                App.checkCaixaStatus();
+                            if (data && (data.event === 'status-caixa-atualizado' || data.event === 'caixa-encerrado')) {
+                                console.log('📲 [FCM] Caixa atualizado (Motoboy):', data);
+                                const statusFcm = data.event === 'caixa-encerrado' ? 'fechado' : String(data.status || '').toLowerCase();
+                                if (statusFcm === 'fechado') App.aplicarEstadoCaixa(false, true);
+                                else if (statusFcm === 'aberto') App.aplicarEstadoCaixa(true, true);
+                                App.checkCaixaStatus(false, true);
                                 return;
                             }
 
@@ -1093,10 +1112,11 @@ const App = {
                                 console.log('🔕 [Motoboy] Pedido', pId, 'marcado via clique FCM para evitar dupla notificação');
                             }
                             // Se clicou em notificação de caixa, sincroniza
-                            if (data && data.event === 'status-caixa-atualizado') {
-                                App.checkCaixaStatus();
+                            if (data && (data.event === 'status-caixa-atualizado' || data.event === 'caixa-encerrado')) {
+                                App.checkCaixaStatus(false, true);
                                 return;
                             }
+                            App.checkCaixaStatus(false, true);
                             App.loadPedidos();
                         });
 
@@ -1213,6 +1233,7 @@ const App = {
                 const config = await res.json();
                 this.instance = new Pusher(config.key, { cluster: config.cluster, forceTLS: true });
 
+                let _motoboyPusherJaConectou = false;
                 // Atualiza badge de status de conexão no cabeçalho
                 this.instance.connection.bind('connected', () => {
                     const badge = document.getElementById('status-conexao');
@@ -1220,6 +1241,13 @@ const App = {
                         badge.innerText = 'Online';
                         badge.classList.add('online');
                     }
+                    if (_motoboyPusherJaConectou && App.state.token) {
+                        App.checkCaixaStatus(false, true).then((isOpen) => {
+                            const isPausado = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
+                            if (isOpen && !isPausado) App.loadPedidos();
+                        });
+                    }
+                    _motoboyPusherJaConectou = true;
                 });
                 this.instance.connection.bind('disconnected', () => {
                     const badge = document.getElementById('status-conexao');
@@ -1371,15 +1399,36 @@ const App = {
                     dispararToastMotoboy('pedido-atrasado-motoboy', { pedido_id: pId, mensagem: data.mensagem || '' }, `🔥 MOTOBOY: ENTREGA ATRASADA! O pedido #${pId} está parado há mais de 10 minutos!`, 'error');
                 });
 
-                this.channel.bind('status-caixa-atualizado', (data) => {
-                    App.checkCaixaStatus(true).then(() => {
+                let _ultimoAlertaCaixaMotoboyKey = '';
+                let _ultimoAlertaCaixaMotoboyAt = 0;
+                const tratarEventoCaixaPusherMotoboy = (data, forcandoFechado = false) => {
+                    const statusEv = forcandoFechado ? 'fechado' : (data && data.status ? String(data.status).toLowerCase() : '');
+                    if (statusEv === 'fechado') App.aplicarEstadoCaixa(false, true);
+                    else if (statusEv === 'aberto') App.aplicarEstadoCaixa(true, true);
+
+                    App.checkCaixaStatus(true, true).then(() => {
                         const isPausado = App.state && (App.state.pausado === true || App.state.pausado === 'true' || App.state.pausado === 1 || App.state.pausado === '1');
-                        if (data && data.status === 'aberto' && !isPausado) {
+                        if (statusEv === 'aberto' && !isPausado) {
                             App.loadPedidos();
                         }
                     });
-                    const statusTxt = (data && data.status) ? data.status : 'atualizado';
+
+                    const statusTxt = statusEv || 'atualizado';
+                    const agora = Date.now();
+                    if (_ultimoAlertaCaixaMotoboyKey === statusTxt && (agora - _ultimoAlertaCaixaMotoboyAt) < 4000) {
+                        return;
+                    }
+                    _ultimoAlertaCaixaMotoboyKey = statusTxt;
+                    _ultimoAlertaCaixaMotoboyAt = agora;
                     dispararToastMotoboy('status-caixa-atualizado', { status: statusTxt }, `💼 Status do caixa: ${statusTxt}`, 'info');
+                };
+
+                this.channel.bind('status-caixa-atualizado', (data) => {
+                    tratarEventoCaixaPusherMotoboy(data, false);
+                });
+
+                this.channel.bind('caixa-encerrado', (data) => {
+                    tratarEventoCaixaPusherMotoboy(data, true);
                 });
 
                 this.channel.bind('pedido-entregue', (data) => {
