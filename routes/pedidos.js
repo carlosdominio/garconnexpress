@@ -277,7 +277,7 @@ module.exports = (ctx) => {
         }
         return p;
       });
-      if (pedidos.length === 0) return res.json([]);
+      if (pedidos.length === 0) return sendJsonWithEtag(req, res, [], { cacheControl: 'private, no-cache' });
 
       const pedidoIds = pedidos.map(p => p.id);
       const placeholders = pedidoIds.map(() => '?').join(',');
@@ -304,7 +304,7 @@ module.exports = (ctx) => {
         itens: itensMap[p.id] || []
       }));
 
-      res.json(resultado);
+      return sendJsonWithEtag(req, res, resultado, { cacheControl: 'private, no-cache' });
     } catch (error) {
       res.status(500).json({ error: error.message });
     }
@@ -504,7 +504,7 @@ module.exports = (ctx) => {
         vistosHistIds.add(k);
         return true;
       });
-      if (pedidos.length === 0) return res.json([]);
+      if (pedidos.length === 0) return sendJsonWithEtag(req, res, [], { cacheControl: 'private, no-cache' });
 
       const ids = pedidos.map(p => p.id);
       const idList = ids.join(',');
@@ -532,7 +532,7 @@ module.exports = (ctx) => {
         pagamentos: pagamentosMap[p.id] || []
       }));
 
-      res.json(resultado);
+      return sendJsonWithEtag(req, res, resultado, { cacheControl: 'private, no-cache' });
     } catch (error) {
       res.status(500).json({ error: error.message });
     }

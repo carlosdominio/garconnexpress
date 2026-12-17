@@ -223,22 +223,43 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
   let ultimaLimpezaComandas = 0;
   let limpandoComandas = false;
 
-  async function limparComandasOrfasEmBackground() {
+  async function limparComandasOrfasEmBackground(mesasCarregadas = null) {
     const agora = Date.now();
     if (limpandoComandas || (agora - ultimaLimpezaComandas < 600000)) return;
+    const candidatosDeMemoria = Array.isArray(mesasCarregadas)
+      ? mesasCarregadas.filter(c =>
+          c &&
+          c.status === 'livre' &&
+          (
+            Number(c.is_comanda) === 1 ||
+            c.tipo === 'comanda' ||
+            c.tipo === 'balcao' ||
+            /^comanda/i.test(String(c.numero || '').trim()) ||
+            /^balc/i.test(String(c.numero || '').trim())
+          )
+        )
+      : null;
+    if (candidatosDeMemoria && candidatosDeMemoria.length === 0) {
+      ultimaLimpezaComandas = agora;
+      return;
+    }
     limpandoComandas = true;
     ultimaLimpezaComandas = agora;
     try {
-      let comandasLivre;
-      try {
-        comandasLivre = await query("SELECT id, numero, tipo, is_comanda, created_at FROM mesas WHERE status = 'livre' AND (COALESCE(is_comanda, 0) = 1 OR tipo = 'comanda' OR tipo = 'balcao' OR LOWER(CAST(numero AS TEXT)) LIKE 'comanda%' OR LOWER(CAST(numero AS TEXT)) LIKE 'balc%') ORDER BY id ASC");
-      } catch (eCol) {
-        comandasLivre = await query("SELECT id, numero, tipo, is_comanda FROM mesas WHERE status = 'livre' AND (COALESCE(is_comanda, 0) = 1 OR tipo = 'comanda' OR tipo = 'balcao' OR LOWER(CAST(numero AS TEXT)) LIKE 'comanda%' OR LOWER(CAST(numero AS TEXT)) LIKE 'balc%') ORDER BY id ASC");
+      let rowsLivres = candidatosDeMemoria;
+      if (!rowsLivres) {
+        let comandasLivre;
+        try {
+          comandasLivre = await query("SELECT id, numero, tipo, is_comanda, created_at FROM mesas WHERE status = 'livre' AND (COALESCE(is_comanda, 0) = 1 OR tipo = 'comanda' OR tipo = 'balcao' OR LOWER(CAST(numero AS TEXT)) LIKE 'comanda%' OR LOWER(CAST(numero AS TEXT)) LIKE 'balc%') ORDER BY id ASC");
+        } catch (eCol) {
+          comandasLivre = await query("SELECT id, numero, tipo, is_comanda FROM mesas WHERE status = 'livre' AND (COALESCE(is_comanda, 0) = 1 OR tipo = 'comanda' OR tipo = 'balcao' OR LOWER(CAST(numero AS TEXT)) LIKE 'comanda%' OR LOWER(CAST(numero AS TEXT)) LIKE 'balc%') ORDER BY id ASC");
+        }
+        rowsLivres = comandasLivre.rows || [];
       }
       let limpouAlguma = false;
       const paraVerificar = [];
 
-      for (const c of (comandasLivre.rows || [])) {
+      for (const c of rowsLivres) {
         const numTrim = String(c.numero || '').trim();
         // Se for mesa física com número puro (ex: 1 a 100) e não é comanda nem balcão, protege e repara
         if (/^\d+$/.test(numTrim) && c.tipo !== 'comanda' && c.tipo !== 'balcao' && !numTrim.toLowerCase().startsWith('comanda') && !numTrim.toLowerCase().startsWith('balc')) {
@@ -351,8 +372,6 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
   }
 
   router.get('/', ensureDbInitialized, isAuthenticated, async (req, res) => { 
-    // Dispara a limpeza de comandas órfãs em segundo plano (não bloqueia a resposta das mesas)
-    limparComandasOrfasEmBackground().catch(() => {});
     try {
       let mesasResult;
       try {
@@ -516,6 +535,9 @@ module.exports = (query, ensureDbInitialized, safePusherTrigger, notifyStatus, c
         if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
         return String(a.numero || '').localeCompare(String(b.numero || ''));
       });
+
+      // Reutiliza as linhas já lidas de mesas para limpar eventuais comandas órfãs sem query redundante
+      limparComandasOrfasEmBackground(mesasResult.rows || []).catch(() => {});
 
       return sendJsonWithEtag(req, res, mesasRows, { cacheControl: 'private, no-cache' });
     } catch (error) { 

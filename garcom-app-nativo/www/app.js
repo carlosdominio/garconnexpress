@@ -2589,7 +2589,7 @@ async function carregarMesas(forcar = false) {
     showLoading(true, 'Conectando ao servidor...');
   }
   try {
-    const res = await fetch('/api/mesas?t=' + Date.now(), { cache: 'no-store' });
+    const res = await fetch('/api/mesas', { cache: 'no-cache' });
     if (!res.ok) return; 
     const rawMesas = await res.json();
     if (Array.isArray(rawMesas)) {
@@ -3707,7 +3707,7 @@ async function abrirModalTransferirMesaGarcom() {
   const mesaOrigemSnapshot = mesaAtual;
   try {
     showLoading(true, 'Carregando mesas...');
-    const res = await fetch('/api/mesas?t=' + Date.now());
+    const res = await fetch('/api/mesas', { cache: 'no-cache' });
     if (!res.ok) throw new Error('Falha ao obter mesas');
     const mesas = await res.json();
     showLoading(false);

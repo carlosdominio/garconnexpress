@@ -2222,8 +2222,9 @@ async function iniciarPainelAdmin() {
     atualizarCronometrosPedidos();
   }, 10000); // Atualiza a cada 10 segundos para maior precisão
 
-  // Força a verificação de atrasos no banco a cada 5 minutos
+  // Força a verificação de atrasos no banco a cada 5 minutos (apenas se aba ativa)
   setInterval(() => {
+    if (document.hidden) return;
     if (localStorage.getItem('admin_token')) {
       fetch('/api/pedidos?ping=1').catch(e => console.warn('Erro ao pingar pedidos para checar atrasos:', e.message));
     }
@@ -3610,7 +3611,7 @@ async function carregarMesasLancar() {
     renderizarMesasSelectLancar(_mesasLancarCache);
   }
   try {
-    const res = await fetch('/api/mesas?t=' + Date.now());
+    const res = await fetch('/api/mesas', { cache: 'no-cache' });
     const mesas = await res.json();
     renderizarMesasSelectLancar(mesas);
   } catch (e) {
@@ -4917,7 +4918,7 @@ async function salvarConfigCategoriasChurrasco() {
 
 // MESAS
 async function exibirMesasConfig() {
-  const res = await fetch('/api/mesas?t=' + Date.now());
+  const res = await fetch('/api/mesas', { cache: 'no-cache' });
   if (!res.ok) return; // Proteção contra 401
   const mesas = await res.json();
   if (!Array.isArray(mesas)) return; // Garante que é array antes de mapear
@@ -6707,7 +6708,7 @@ function obterChaveLocalSelectHistorico(p) {
 }
 
 async function carregarHistorico() {
-  const res = await fetch('/api/pedidos/historico-detalhado');
+  const res = await fetch('/api/pedidos/historico-detalhado', { cache: 'no-cache' });
   if (!res.ok) return;
   historico = await res.json();
   historicoDesatualizado = false;
@@ -7281,7 +7282,7 @@ function abrirModalDetalheHistorico(p) {
 
     if (itensIniciais.length === 0 && !foiTransferido && p.id) {
       itensLista.innerHTML = htmlContent + '<p style="text-align: center; opacity: 0.55; font-size: 0.85rem; padding: 10px 0;">⏳ Carregando itens...</p>';
-      fetch(`/api/pedidos/${p.id}/itens?t=${Date.now()}`)
+      fetch(`/api/pedidos/${p.id}/itens`, { cache: 'no-cache' })
         .then(r => (r.ok ? r.json() : []))
         .then(itensSrv => {
           if (seqAtual !== _detalheHistoricoSeq || modal.style.display === 'none') return;
@@ -7682,8 +7683,8 @@ async function imprimirResumoDiario() {
 async function carregarPedidos() {
   try {
     const [resPedidos, resMesas] = await Promise.all([
-      fetch('/api/pedidos/ativos-detalhado?t=' + Date.now()),
-      fetch('/api/mesas?t=' + Date.now())
+      fetch('/api/pedidos/ativos-detalhado', { cache: 'no-cache' }),
+      fetch('/api/mesas', { cache: 'no-cache' })
     ]);
     
     if (resPedidos.ok) pedidos = await resPedidos.json();
@@ -12677,7 +12678,7 @@ async function configurarPusher() {
           // Recarrega a variável global cardapio forçando bypass de qualquer cache
           try {
             invalidarCacheMenuAdmin();
-            const res = await fetch('/api/menu?admin=true&t=' + Date.now());
+            const res = await fetch('/api/menu?admin=true', { cache: 'no-cache' });
             if (res.ok) {
               cardapio = await res.json();
               _menuAdminCacheData = cardapio;
@@ -14151,7 +14152,7 @@ async function imprimirRelatorioCaixa() {
   let historicoAtualizado = [];
   const performanceGarcons = {}; // Declare o objeto aqui para evitar erro de referência
   try {
-    const resH = await fetch('/api/pedidos/historico-detalhado');
+    const resH = await fetch('/api/pedidos/historico-detalhado', { cache: 'no-cache' });
     if (resH.ok) historicoAtualizado = await resH.json();
   } catch (err) { 
     console.error("Erro ao buscar histórico para relatório:", err);
@@ -14913,7 +14914,7 @@ async function abrirModalOpcoes(pedidoId) {
     if (!isDelivery && !isFuncionario) {
       divTransferirMesa.style.display = 'flex';
       try {
-        const resM = await fetch('/api/mesas?t=' + Date.now());
+        const resM = await fetch('/api/mesas', { cache: 'no-cache' });
         if (thisSeqToken !== abrirModalOpcoesSeqToken || !pedidoEmOpcoes || pedidosCanceladosRecentemente.has(Number(pedidoId))) return;
         if (resM.ok) {
           const mesas = await resM.json();

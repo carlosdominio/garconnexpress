@@ -471,7 +471,7 @@ app.get('/api/cron/cardapio', async (req, res) => {
         await checkAndSendScheduledFCM();
         // --- FAXINA AUTOMÁTICA DIÁRIA (RODA APENAS 1 VEZ POR DIA, VERIFICAÇÃO CACHEADA) ---
         const hoje = new Date().toISOString().substring(0, 10);
-        const ultimaFaxina = await getCachedSistemaConfig(query, 'ultima_faxina', 300);
+        const ultimaFaxina = await getCachedSistemaConfig(query, 'ultima_faxina', 3600);
         if (ultimaFaxina !== hoje) {
             console.log('🧹 Registrando Faxina Diária Automática para hoje...', hoje);
             if (isPostgres) {
@@ -1929,13 +1929,22 @@ async function checkAndNotifyDelayedOrders() {
   lastDelayedCheckMemory = agoraMem;
   try {
     const agora = Date.now();
-    const rCheck = await query("SELECT valor FROM sistema_config WHERE chave = 'last_delayed_check'");
-    const lastCheckTime = rCheck.rows && rCheck.rows.length > 0 ? parseInt(rCheck.rows[0].valor) || 0 : 0;
-    
+    const gateRes = await query(`
+      SELECT
+        (SELECT valor FROM sistema_config WHERE chave = 'last_delayed_check' LIMIT 1) as last_chk,
+        (SELECT 1 FROM fluxo_caixa WHERE status = 'aberto' LIMIT 1) as caixa_aberto,
+        (SELECT 1 FROM pedidos WHERE status NOT IN ('entregue', 'cancelado', 'rascunho', 'servido') LIMIT 1) as tem_pedido_ativo,
+        (SELECT 1 FROM codigos_acesso WHERE status = 'ativo' LIMIT 1) as tem_codigo_ativo
+    `);
+    const gate = (gateRes.rows && gateRes.rows[0]) || {};
+    const lastCheckTime = parseInt(gate.last_chk, 10) || 0;
     if (agora - lastCheckTime < 180000) { // Checa no máximo 1 vez a cada 3 minutos globalmente
       return;
     }
-    
+    if (!gate.caixa_aberto && !gate.tem_pedido_ativo && !gate.tem_codigo_ativo) {
+      return;
+    }
+
     if (isPostgres) {
       await query("INSERT INTO sistema_config (chave, valor) VALUES ('last_delayed_check', ?) ON CONFLICT(chave) DO UPDATE SET valor = EXCLUDED.valor", [String(agora)]);
     } else {
@@ -2507,7 +2516,7 @@ async function checkAndNotifyDelayedOrders() {
 async function checkAndSendScheduledFCM() {
   // Verifica rapidamente via cache se há algum evento agendado vencido antes de adquirir lock no banco
   try {
-    const rawEvents = await getCachedSistemaConfig(query, 'fcm_custom_events', 60);
+    const rawEvents = await getCachedSistemaConfig(query, 'fcm_custom_events', 120);
     if (!rawEvents) return;
     const preLista = JSON.parse(rawEvents);
     if (!Array.isArray(preLista) || preLista.length === 0) return;
@@ -2764,7 +2773,7 @@ async function purgarHistoricoAntigo30Dias(forcar = false) {
   try {
     const hoje = new Date().toISOString().substring(0, 10);
     if (!forcar) {
-      const ultimaPurga = await getCachedSistemaConfig(query, 'ultima_purga_30d', 3600);
+      const ultimaPurga = await getCachedSistemaConfig(query, 'ultima_purga_30d', 21600);
       if (ultimaPurga === hoje) {
         lastPurgaHistoricoMemoryMs = agoraMs;
         return { removidos: 0, skipped: true };
@@ -4059,13 +4068,37 @@ async function lazyInitDb() {
   dbInitializationPromise = (async () => {
     try {
       console.log('🔄 Inicializando banco de dados (lazy)...');
+      const SCHEMA_MIG_VERSION = '2026-12-09-v1';
+      let fastBootOk = false;
+
+      if (isPostgres) {
+        try {
+          const fastRes = await retryWithDelay(
+            () => db.query("SELECT valor FROM sistema_config WHERE chave = 'schema_mig_version' LIMIT 1"),
+            3,
+            1000
+          );
+          if (fastRes.rows && fastRes.rows[0] && fastRes.rows[0].valor === SCHEMA_MIG_VERSION) {
+            fastBootOk = true;
+          }
+        } catch (fastErr) {
+          // Fallback para verificação completa abaixo se tabela não existir ou erro de schema
+        }
+      }
+
+      if (fastBootOk) {
+        console.log('⚡ Schema já validado. Cold start em 1 query.');
+        dbInitialized = true;
+        return true;
+      }
+
       await retryWithDelay(async () => {
         if (isPostgres) await db.query('SELECT 1');
       }, 5, 2000);
 
       let tablesExist = false;
       try {
-        await db.query(isPostgres ? 'SELECT 1 FROM mesas LIMIT 1' : 'SELECT 1 FROM mesas LIMIT 1');
+        await db.query('SELECT 1 FROM mesas LIMIT 1');
         tablesExist = true;
       } catch (err) {
         // Tabela mesas não existe, precisa inicializar
@@ -4078,7 +4111,6 @@ async function lazyInitDb() {
         }, 3, 1000);
       } else {
         console.log('⚡ Tabelas já existentes. DDL ignorado para acelerar cold start.');
-        const SCHEMA_MIG_VERSION = '2026-12-09-v1';
         let schemaMigrado = false;
         if (isPostgres) {
           try {
@@ -6021,7 +6053,7 @@ app.get('/api/pedidos/ativos-detalhado', ensureDbInitialized, isAuthenticated, a
       }
       return p;
     });
-    if (pedidos.length === 0) return res.json([]);
+    if (pedidos.length === 0) return sendJsonWithEtag(req, res, [], { cacheControl: 'private, no-cache' });
 
     const pedidoIds = pedidos.map(p => p.id);
     const placeholders = pedidoIds.map(() => '?').join(',');
@@ -6286,7 +6318,7 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
       vistosHistIds.add(k);
       return true;
     });
-    if (pedidos.length === 0) return res.json([]);
+    if (pedidos.length === 0) return sendJsonWithEtag(req, res, [], { cacheControl: 'private, no-cache' });
 
     const ids = pedidos.map(p => p.id);
     const idList = ids.join(',');
@@ -6315,7 +6347,7 @@ app.get('/api/pedidos/historico-detalhado', ensureDbInitialized, isAuthenticated
       pagamentos: pagamentosMap[p.id] || []
     }));
 
-    res.json(resultado);
+    return sendJsonWithEtag(req, res, resultado, { cacheControl: 'private, no-cache' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
