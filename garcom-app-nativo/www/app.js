@@ -636,32 +636,57 @@ function fecharOpcoesOuResumo() {
   }
 }
 
-// Helper para travar/destravar o scroll do fundo de forma robusta
-function atualizarBloqueioScroll() {
-  const modais = ['.modal', '.modal-opcoes', '.modal-carrinho'];
-  const algumAberto = modais.some(seletor => {
-    const elementos = document.querySelectorAll(seletor);
-    return Array.from(elementos).some(el => el.style.display !== 'none' && el.style.display !== '');
-  });
-
+let _garcomModalRefs = null;
+function getGarcomModalRefs() {
+  if (_garcomModalRefs && _garcomModalRefs.modalOpcoes && document.contains(_garcomModalRefs.modalOpcoes)) {
+    return _garcomModalRefs;
+  }
   const modalOpcoes = document.getElementById('modal-opcoes');
-  const modalResumo = document.getElementById('modal-resumo-mesa');
-  const opcoesAberto = (modalOpcoes && modalOpcoes.style.display !== 'none' && modalOpcoes.style.display !== '') ||
-                       (modalResumo && modalResumo.style.display !== 'none' && modalResumo.style.display !== '');
-  const backdrop = document.getElementById('modal-opcoes-backdrop');
-  if (backdrop) {
-    backdrop.style.display = opcoesAberto ? 'block' : 'none';
+  _garcomModalRefs = {
+    modalOpcoes,
+    modalResumo: document.getElementById('modal-resumo-mesa'),
+    modalFechamento: document.getElementById('modal-fechamento-garcom'),
+    modalSistema: document.getElementById('modal-sistema'),
+    modalCarrinho: document.getElementById('modal-carrinho'),
+    backdrop: document.getElementById('modal-opcoes-backdrop'),
+    screenFechado: document.getElementById('closed-screen'),
+    tituloOpcoes: document.getElementById('modal-mesa-titulo'),
+    bannerTransf: document.getElementById('banner-transferencia-garcom'),
+    btnRascunho: document.getElementById('btn-opcoes-rascunho'),
+    btnConfirmarEntrega: document.getElementById('btn-opcoes-confirmar-entrega'),
+    btnVerItens: modalOpcoes ? modalOpcoes.querySelector('.btn-ver-itens') : null,
+    btnFecharConta: modalOpcoes ? modalOpcoes.querySelector('.btn-fechar-conta') : null,
+    btnAdd: modalOpcoes ? modalOpcoes.querySelector('.btn-adicionar') : null,
+    btnGerarCodigo: modalOpcoes ? modalOpcoes.querySelector('.btn-gerar-codigo') : null,
+    btnCancelarCodigo: modalOpcoes ? modalOpcoes.querySelector('.btn-cancelar-codigo') : null,
+    btnGerarQr: modalOpcoes ? modalOpcoes.querySelector('.btn-gerar-qr') : null,
+    btnExpandir: document.getElementById('btn-opcoes-expandir'),
+    btnCriarComanda: document.getElementById('btn-opcoes-criar-comanda'),
+    btnTransferirMesa: document.getElementById('btn-opcoes-transferir-mesa')
+  };
+  return _garcomModalRefs;
+}
+
+// Helper para travar/destravar o scroll do fundo de forma leve e sem reflow pesado
+function atualizarBloqueioScroll() {
+  const refs = getGarcomModalRefs();
+  const isVisivel = (el) => Boolean(el && el.style.display !== 'none' && el.style.display !== '');
+
+  const opcoesAberto = isVisivel(refs.modalOpcoes) || isVisivel(refs.modalResumo);
+  if (refs.backdrop) {
+    const targetDisplay = opcoesAberto ? 'block' : 'none';
+    if (refs.backdrop.style.display !== targetDisplay) {
+      refs.backdrop.style.display = targetDisplay;
+    }
   }
 
-  const screenFechado = document.getElementById('closed-screen');
-  const estaFechado = screenFechado && screenFechado.style.display === 'flex';
+  const algumAberto = opcoesAberto || isVisivel(refs.modalFechamento) || isVisivel(refs.modalSistema) || isVisivel(refs.modalCarrinho);
+  const estaFechado = Boolean(refs.screenFechado && refs.screenFechado.style.display === 'flex');
+  const precisaTravar = algumAberto || estaFechado;
 
-  if (algumAberto || estaFechado) {
-    document.body.classList.add('modal-open');
-    document.documentElement.classList.add('modal-open');
-  } else {
-    document.body.classList.remove('modal-open');
-    document.documentElement.classList.remove('modal-open');
+  if (document.body.classList.contains('modal-open') !== precisaTravar) {
+    document.body.classList.toggle('modal-open', precisaTravar);
+    document.documentElement.classList.toggle('modal-open', precisaTravar);
   }
 }
 
@@ -2128,12 +2153,13 @@ async function configurarPusher() {
             alterou = true;
           }
         });
-        if (alterou) {
-          const pedidoScreen = document.getElementById('pedido');
-          if (pedidoScreen && !pedidoScreen.classList.contains('hidden')) {
-            exibirMenu(categoriaAtual);
-          }
+      if (alterou) {
+        _menuVersionSeq++;
+        const pedidoScreen = document.getElementById('pedido');
+        if (pedidoScreen && !pedidoScreen.classList.contains('hidden')) {
+          exibirMenu(categoriaAtual);
         }
+      }
         return;
       }
       carregarMenu();
@@ -2551,12 +2577,16 @@ function fecharToast(el) {
   setTimeout(() => { if (el.parentNode) el.remove(); }, 400);
 }
 
+let _menuVersionSeq = 0;
+let _lastMenuGridSignature = '';
+
 async function carregarMenu() {
   try {
     const res = await fetch('/api/menu?garcom=true');
     if (!res.ok) return; // Evita crash se não autenticado
     menu = await res.json();
     if (Array.isArray(menu)) {
+      _menuVersionSeq++;
       // Verifica se a categoria atual ainda existe
       const categoriasExistentes = ['todas', ...new Set(menu.map(i => i.categoria))];
       if (!categoriasExistentes.includes(categoriaAtual)) {
@@ -3333,27 +3363,37 @@ function exibirMesas() {
     `;
   }).join('');
 
-  document.querySelectorAll('.mesa').forEach(mesaEl => {
-    mesaEl.onclick = async () => {
-      if (window.foiGestoSwipeRecente) return;
-      if (!caixaAberto) {
-        mostrarToast("O CAIXA ESTÁ FECHADO!", "error", "🔒 AVISO");
+  configurarCliqueMesasDelegado(grid);
+}
+
+let _gridMesasDelegadoConfigurado = null;
+function configurarCliqueMesasDelegado(gridEl) {
+  const grid = gridEl || document.getElementById('mesas-grid');
+  if (!grid || _gridMesasDelegadoConfigurado === grid) return;
+  _gridMesasDelegadoConfigurado = grid;
+
+  grid.addEventListener('click', async (event) => {
+    const mesaEl = event.target && event.target.closest ? event.target.closest('.mesa') : null;
+    if (!mesaEl) return;
+    if (window.foiGestoSwipeRecente) return;
+    if (!caixaAberto) {
+      mostrarToast("O CAIXA ESTÁ FECHADO!", "error", "🔒 AVISO");
+      return;
+    }
+    const mesaSelecionada = (mesas || []).find(m => m.id == mesaEl.dataset.id);
+    if (!mesaSelecionada) return;
+    mesaAtual = mesaSelecionada;
+
+    if (mesaSelecionada.status === 'ocupada' || mesaSelecionada.status === 'fechando') {
+      const eMeuPedido = garcomLogado ? mesaSelecionada.garcom_id === garcomLogado.usuario : false;
+      // BLOQUEIO REFORÇADO: Se a mesa tem um garçom e não é você, bloqueia o clique (a menos que a opção de liberar para todos esteja ativa)
+      if (!eMeuPedido && mesaSelecionada.garcom_id && !mesasCompartilhadasAtivas) {
+        await mostrarAlerta(`🔒 MESA BLOQUEADA\nO garçom selecionado na fila (${mesaSelecionada.garcom_id}) deve atender esta mesa.`, "Acesso Negado", "🚫");
         return;
       }
-      const mesaSelecionada = mesas.find(m => m.id == mesaEl.dataset.id);
-      mesaAtual = mesaSelecionada;
-      
-      if (mesaSelecionada.status === 'ocupada' || mesaSelecionada.status === 'fechando') {
-        const eMeuPedido = garcomLogado ? mesaSelecionada.garcom_id === garcomLogado.usuario : false;
-        // BLOQUEIO REFORÇADO: Se a mesa tem um garçom e não é você, bloqueia o clique (a menos que a opção de liberar para todos esteja ativa)
-        if (!eMeuPedido && mesaSelecionada.garcom_id && !mesasCompartilhadasAtivas) {
-          await mostrarAlerta(`🔒 MESA BLOQUEADA\nO garçom selecionado na fila (${mesaSelecionada.garcom_id}) deve atender esta mesa.`, "Acesso Negado", "🚫");
-          return;
-        }
-      }
-      
-      mostrarOpcoesMesa(mesaSelecionada);
-    };
+    }
+
+    mostrarOpcoesMesa(mesaSelecionada);
   });
 }
 
@@ -3366,11 +3406,12 @@ function alternarExpansaoOpcoes() {
   }
 }
 
-async function mostrarOpcoesMesa(mesa) {
+function mostrarOpcoesMesa(mesa) {
   mesaAtual = mesa;
   opcoesExpandidas = false;
   pedidoAbertoNaMesa = mesa.pedido_id ? { id: mesa.pedido_id } : null;
 
+  const refs = getGarcomModalRefs();
   atualizarVisibilidadeOpcoesMesa(mesa);
 
   // Lógica de exibição do código ativo no título
@@ -3384,10 +3425,10 @@ async function mostrarOpcoesMesa(mesa) {
     tituloModal = `${nomeFormatado} [Código: ${mesa.codigo_acesso}]`;
   }
 
-  document.getElementById('modal-mesa-titulo').textContent = tituloModal;
+  if (refs.tituloOpcoes) refs.tituloOpcoes.textContent = tituloModal;
 
   // Banner de transferência / unificação de mesa (visível exclusivamente dentro do modal de opções)
-  const bannerTransf = document.getElementById('banner-transferencia-garcom');
+  const bannerTransf = refs.bannerTransf;
   if (bannerTransf) {
     const textoTransf = mesa.transferencia_origem || (pedidoAbertoNaMesa && pedidoAbertoNaMesa.transferencia_origem);
     if (textoTransf) {
@@ -3404,11 +3445,12 @@ async function mostrarOpcoesMesa(mesa) {
       bannerTransf.style.display = 'block';
     } else {
       bannerTransf.style.display = 'none';
-      bannerTransf.innerHTML = '';
+      if (bannerTransf.innerHTML) bannerTransf.innerHTML = '';
     }
   }
 
-  document.getElementById('modal-opcoes').style.display = 'block';
+  if (refs.backdrop) refs.backdrop.style.display = 'block';
+  if (refs.modalOpcoes) refs.modalOpcoes.style.display = 'block';
   atualizarBloqueioScroll();
 }
 
@@ -3417,16 +3459,18 @@ function isMesaFuncionario(m) {
 }
 
 function atualizarVisibilidadeOpcoesMesa(mesa) {
-  const btnRascunho = document.getElementById('btn-opcoes-rascunho');
-  const btnConfirmarEntrega = document.getElementById('btn-opcoes-confirmar-entrega');
-  const btnVerItens = document.querySelector('.btn-ver-itens');
-  const btnFecharConta = document.querySelector('.btn-fechar-conta');
-  const btnAdd = document.querySelector('.btn-adicionar');
-  const btnGerarCodigo = document.querySelector('.btn-gerar-codigo');
-  const btnCancelarCodigo = document.querySelector('.btn-cancelar-codigo');
-  const btnGerarQr = document.querySelector('.btn-gerar-qr');
-  const btnExpandir = document.getElementById('btn-opcoes-expandir');
-  const btnCriarComanda = document.getElementById('btn-opcoes-criar-comanda');
+  const refs = getGarcomModalRefs();
+  const btnRascunho = refs.btnRascunho;
+  const btnConfirmarEntrega = refs.btnConfirmarEntrega;
+  const btnVerItens = refs.btnVerItens;
+  const btnFecharConta = refs.btnFecharConta;
+  const btnAdd = refs.btnAdd;
+  const btnGerarCodigo = refs.btnGerarCodigo;
+  const btnCancelarCodigo = refs.btnCancelarCodigo;
+  const btnGerarQr = refs.btnGerarQr;
+  const btnExpandir = refs.btnExpandir;
+  const btnCriarComanda = refs.btnCriarComanda;
+  const btnTransferirMesa = refs.btnTransferirMesa;
 
   const estaFechando = mesa.solicitou_fechamento || mesa.status === 'fechando';
   const isBalcao = (mesa.tipo === 'balcao' || mesa.mesa_tipo === 'balcao' || String(mesa.numero || '').toLowerCase().includes('balc'));
@@ -3529,7 +3573,6 @@ function atualizarVisibilidadeOpcoesMesa(mesa) {
 
     // Opções secundárias (visíveis apenas se expandido)
     const dispSecundario = opcoesExpandidas ? 'block' : 'none';
-    const btnTransferirMesa = document.getElementById('btn-opcoes-transferir-mesa');
     if (btnTransferirMesa) {
       btnTransferirMesa.style.display = (pedidoAbertoNaMesa && mesa.status !== 'fechando') ? dispSecundario : 'none';
     }
@@ -3545,7 +3588,6 @@ function atualizarVisibilidadeOpcoesMesa(mesa) {
     if (btnExpandir) btnExpandir.style.display = 'none';
     if (btnRascunho) btnRascunho.style.display = 'none';
     if (btnVerItens) btnVerItens.style.display = 'none';
-    const btnTransferirMesa = document.getElementById('btn-opcoes-transferir-mesa');
     if (btnTransferirMesa) btnTransferirMesa.style.display = 'none';
     if (btnAdd) {
       btnAdd.style.display = 'block';
@@ -4559,7 +4601,8 @@ async function entregarItemIndividualGarcom(itemId) {
 }
 
 function fecharOpcoes() {
-  document.getElementById('modal-opcoes').style.display = 'none';
+  const refs = getGarcomModalRefs();
+  if (refs.modalOpcoes) refs.modalOpcoes.style.display = 'none';
   atualizarBloqueioScroll();
 }
 
@@ -4569,7 +4612,10 @@ function abrirCardapioAdicionar() {
 }
 
 function abrirCardapio() {
-  showLoading(true, "Carregando Cardápio Digital...");
+  const menuJaCarregado = Array.isArray(menu) && menu.length > 0;
+  if (!menuJaCarregado) {
+    showLoading(true, "Carregando Cardápio Digital...");
+  }
   try {
     const mesaTxt = document.getElementById('mesa-atual');
     
@@ -4621,7 +4667,11 @@ function abrirCardapio() {
     exibirResumoPedido();
     exibirMenu('todas');
   } finally {
-    setTimeout(() => showLoading(false), 200);
+    if (!menuJaCarregado) {
+      setTimeout(() => showLoading(false), 150);
+    } else {
+      showLoading(false);
+    }
   }
 }
 
@@ -5010,6 +5060,13 @@ async function exibirMenu(categoria, queryTexto = '') {
     const elAtivo = document.querySelector('.categoria.ativa');
     categoria = elAtivo ? elAtivo.dataset.categoria : 'todas';
   }
+
+  const cartSig = (pedidoAtual || []).map(p => `${p.menu_id}:${p.quantidade}`).join(',');
+  const renderSig = `${categoria}|${queryTexto}|${_menuVersionSeq}|${cartSig}`;
+  if (renderSig === _lastMenuGridSignature && grid.children.length > 0) {
+    return;
+  }
+  _lastMenuGridSignature = renderSig;
 
   let itens = menu;
   if (queryTexto) {

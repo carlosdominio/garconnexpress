@@ -24,8 +24,6 @@ html.modal-open, body.modal-open {
 
   overflow: hidden !important;
 
-  height: 100dvh !important;
-
   overscroll-behavior: none;
 
 }
@@ -389,7 +387,11 @@ main {
 
   cursor: pointer;
 
-  transition: 0.3s;
+  touch-action: manipulation;
+
+  transition: transform 0.12s ease;
+
+  will-change: transform;
 
   /* Padronização rigorosa */
 
@@ -712,7 +714,10 @@ main {
 
 
 
-.mesa:hover { transform: translateY(-5px); box-shadow: 0 10px 20px rgba(0,0,0,0.1); }
+@media (hover: hover) and (pointer: fine) {
+  .mesa:hover { transform: translateY(-5px); box-shadow: 0 10px 20px rgba(0,0,0,0.1); }
+}
+.mesa:active { transform: scale(0.97); }
 
 
 
@@ -727,19 +732,18 @@ main {
   }
 }
 
-/* Backdrop real bloqueador para o Modal de Opções e Resumo */
+/* Backdrop real bloqueador para o Modal de Opções e Resumo (sem blur para evitar travamento no 1º frame do Android) */
 .modal-opcoes-backdrop {
   display: none;
   position: fixed;
   inset: 0;
   width: 100vw;
   height: 100dvh;
-  background-color: rgba(15, 23, 42, 0.7);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
+  background-color: rgba(15, 23, 42, 0.72);
   z-index: 9999;
   touch-action: none;
   pointer-events: auto;
+  will-change: opacity;
 }
 
 .modal-opcoes {
@@ -764,7 +768,7 @@ main {
 
   border-radius: 20px 20px 0 0;
 
-  box-shadow: 0 -10px 30px rgba(0,0,0,0.35); 
+  box-shadow: 0 -4px 16px rgba(0,0,0,0.22); 
 
   z-index: 10000;
 
@@ -780,7 +784,11 @@ main {
 
   margin-bottom: 0;
 
-  animation: slide-up-options 0.22s cubic-bezier(0.1, 0.76, 0.55, 0.94) forwards;
+  will-change: transform;
+
+  contain: layout style;
+
+  animation: slide-up-options 0.14s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 
 }
 
@@ -788,7 +796,7 @@ main {
 
 .modal-opcoes h2 { margin-bottom: 1.5rem; color: #333; }
 
-.btn-opcoes { margin-bottom: 1rem; padding: clamp(0.75rem, 3.5vw, 1rem); font-size: clamp(0.95rem, 3.6vw, 1.1rem); transition: transform 0.1s ease, filter 0.1s ease; }
+.btn-opcoes { margin-bottom: 1rem; padding: clamp(0.75rem, 3.5vw, 1rem); font-size: clamp(0.95rem, 3.6vw, 1.1rem); touch-action: manipulation; transition: transform 0.1s ease, filter 0.1s ease; }
 .btn-opcoes:active { transform: scale(0.97); filter: brightness(0.9); }
 
 .btn-fechar-conta { background-color: #e74c3c; }
@@ -1486,7 +1494,9 @@ main {
 
   flex-direction: column;
 
-  animation: slideUp 0.3s ease-out;
+  will-change: transform;
+
+  animation: slideUp 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 
 }
 
@@ -2316,9 +2326,11 @@ button:active {
   border: 1px solid rgba(0,0,0,0.03);
 }
 
-.mesa:hover {
-  transform: translateY(-5px);
-  box-shadow: 0 10px 20px rgba(0,0,0,0.1);
+@media (hover: hover) and (pointer: fine) {
+  .mesa:hover {
+    transform: translateY(-5px);
+    box-shadow: 0 10px 20px rgba(0,0,0,0.1);
+  }
 }
 /* === HEADER PREMIUM V2 (FIX) === */
 header {
