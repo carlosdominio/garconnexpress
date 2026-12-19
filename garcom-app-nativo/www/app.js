@@ -857,28 +857,118 @@ async function requestWakeLock() {
 }
 
 // --- VISIBILITY & RESUME SYNC (Reconexão Agressiva ao voltar ao app) ---
+const RESUME_LOADING_TEXTO = 'Conectando ao servidor...';
+const RESUME_SYNC_TIMEOUT_MS = 6000;
+const RESUME_MIN_VISUAL_MS = 280;
+const RESUME_MIN_BLIP_MS = 400;
+
 let lastSyncTime = 0;
-function sincronizarAoRetomarFoco() {
+let _appEsteveEmSegundoPlano = false;
+let _foiParaHiddenSegundoPlano = false;
+let _segundoPlanoDesdeAt = 0;
+let _resumeSyncInFlight = null;
+let _resumeLoadingSeq = 0;
+
+/** Marca que o aplicativo foi para segundo plano para exibir o modal na retomada. */
+function marcarSaidaParaSegundoPlano(viaHidden = false) {
   if (!garcomLogado || !localStorage.getItem('garcom_token')) return;
-  requestWakeLock();
-  const now = Date.now();
-  if (now - lastSyncTime > 4000) {
-    lastSyncTime = now;
-    console.log('👀 App voltou ao foco! Sincronizando dados e caixa...');
-    if (typeof atualizarStatusCaixa === 'function') {
-      atualizarStatusCaixa(false, true);
-    }
-    carregarMesas(true);
-    if (pusherInstancia && pusherInstancia.connection.state !== 'connected') {
-      console.log('🔌 Reconectando Pusher...');
-      pusherInstancia.connect();
-    }
+  if (!_appEsteveEmSegundoPlano) {
+    _appEsteveEmSegundoPlano = true;
+    _segundoPlanoDesdeAt = Date.now();
+  }
+  if (viaHidden) {
+    _foiParaHiddenSegundoPlano = true;
   }
 }
 
+/** Garante que o modal rápido só apareça quando a tela inicial/boot não estiver ativa e houver rede. */
+function podeExibirModalLoadingRetomada() {
+  if (!navigator.onLine || typeof showLoading !== 'function') return false;
+  const initialLoader = document.getElementById('initial-loading-screen');
+  if (initialLoader && initialLoader.style.display !== 'none') return false;
+  const bootOverlay = document.getElementById('screen-loading-overlay');
+  if (bootOverlay && bootOverlay.style.display !== 'none') return false;
+  const loadingAtual = document.getElementById('loading-rapido');
+  if (loadingAtual && loadingAtual.style.display === 'flex') return false;
+  return true;
+}
+
+/** Sincroniza caixa, mesas e Pusher ao retomar o app, exibindo modal durante a comunicação com o servidor. */
+async function sincronizarAoRetomarFoco(origem = 'focus') {
+  if (!garcomLogado || !localStorage.getItem('garcom_token')) return;
+  requestWakeLock();
+  if (_resumeSyncInFlight) return _resumeSyncInFlight;
+
+  const now = Date.now();
+  const retornouDeSegundoPlano = _appEsteveEmSegundoPlano;
+  const viaHidden = _foiParaHiddenSegundoPlano;
+  const tempoEmSegundoPlano = _segundoPlanoDesdeAt ? (now - _segundoPlanoDesdeAt) : 0;
+
+  _appEsteveEmSegundoPlano = false;
+  _foiParaHiddenSegundoPlano = false;
+  _segundoPlanoDesdeAt = 0;
+
+  const foiSaidaReal = retornouDeSegundoPlano && (viaHidden || tempoEmSegundoPlano >= RESUME_MIN_BLIP_MS);
+  if (!foiSaidaReal && (now - lastSyncTime <= 4000)) return;
+  if (foiSaidaReal && (now - lastSyncTime <= 1200)) return;
+
+  lastSyncTime = now;
+  console.log(`👀 App voltou ao foco (${origem})! Sincronizando dados e caixa...`);
+
+  const exibirModal = foiSaidaReal && podeExibirModalLoadingRetomada();
+  const syncToken = exibirModal ? ++_resumeLoadingSeq : 0;
+  if (exibirModal) {
+    showLoading(true, RESUME_LOADING_TEXTO);
+  }
+
+  _resumeSyncInFlight = (async () => {
+    try {
+      if (pusherInstancia && pusherInstancia.connection && pusherInstancia.connection.state !== 'connected') {
+        console.log('🔌 Reconectando Pusher...');
+        pusherInstancia.connect();
+      }
+
+      const tarefasSync = [carregarMesas(true)];
+      if (typeof atualizarStatusCaixa === 'function') {
+        tarefasSync.push(atualizarStatusCaixa(false, true));
+      }
+
+      const syncPromise = Promise.allSettled(tarefasSync);
+      if (exibirModal) {
+        let timeoutId = null;
+        const timeoutPromise = new Promise(resolve => {
+          timeoutId = setTimeout(resolve, RESUME_SYNC_TIMEOUT_MS);
+        });
+        const minVisualPromise = new Promise(resolve => setTimeout(resolve, RESUME_MIN_VISUAL_MS));
+        await Promise.race([
+          Promise.all([syncPromise, minVisualPromise]),
+          timeoutPromise
+        ]);
+        if (timeoutId) clearTimeout(timeoutId);
+      } else {
+        await syncPromise;
+      }
+    } finally {
+      _resumeSyncInFlight = null;
+      if (exibirModal && _resumeLoadingSeq === syncToken) {
+        const loadingEl = document.getElementById('loading-rapido');
+        const loadingTxt = document.getElementById('loading-rapido-texto');
+        const textoAtual = loadingTxt ? (loadingTxt.innerText || loadingTxt.textContent) : '';
+        if (loadingEl && loadingEl.style.display === 'flex' && (!loadingTxt || textoAtual === RESUME_LOADING_TEXTO)) {
+          showLoading(false);
+        }
+      }
+    }
+  })();
+
+  return _resumeSyncInFlight;
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') {
-    sincronizarAoRetomarFoco();
+  if (document.visibilityState === 'hidden') {
+    marcarSaidaParaSegundoPlano(true);
+  } else if (document.visibilityState === 'visible') {
+    sincronizarAoRetomarFoco('visibilitychange');
   }
 });
 
@@ -886,9 +976,11 @@ document.addEventListener('visibilitychange', () => {
 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
   try {
     window.Capacitor.Plugins.App.addListener('appStateChange', (state) => {
-      if (state && state.isActive) {
+      if (state && !state.isActive) {
+        marcarSaidaParaSegundoPlano(false);
+      } else if (state && state.isActive) {
         console.log('📱 Capacitor: App voltou ao primeiro plano (isActive: true)');
-        sincronizarAoRetomarFoco();
+        sincronizarAoRetomarFoco('capacitor-appStateChange');
       }
     });
   } catch (e) {
@@ -2606,52 +2698,59 @@ async function carregarMenu() {
 }
 
 let isFetchingMesas = false;
+let _mesasFetchPromise = null;
 let carregarMesasTimeout = null;
 let _lastMesasLoadedAt = 0;
 
 async function carregarMesas(forcar = false) {
-  if (isFetchingMesas) return;
+  if (_mesasFetchPromise) return _mesasFetchPromise;
   if (document.hidden && !forcar) return;
   isFetchingMesas = true;
   const container = document.getElementById('mesas-grid');
-  const isPrimeiroCarregamento = container && container.children.length === 0;
-  if (isPrimeiroCarregamento && typeof showLoading === 'function') {
+  const isPrimeiroCarregamento = !!(container && container.children.length === 0);
+  const loadingEl = document.getElementById('loading-rapido');
+  const gerenciarLoadingProprio = isPrimeiroCarregamento && typeof showLoading === 'function' && (!loadingEl || loadingEl.style.display !== 'flex');
+  if (gerenciarLoadingProprio) {
     showLoading(true, 'Conectando ao servidor...');
   }
-  try {
-    const res = await fetch('/api/mesas', { cache: 'no-cache' });
-    if (!res.ok) return; 
-    const rawMesas = await res.json();
-    if (Array.isArray(rawMesas)) {
-      _lastMesasLoadedAt = Date.now();
-      balcaoMesaIdsGarcom = new Set(rawMesas.filter(isMesaBalcaoGarcom).map(m => String(m.id)));
-      funcionarioMesaIdsGarcom = new Set(rawMesas.filter(m => !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '')).map(m => String(m.id)));
-      mesas = rawMesas.filter(m => !isMesaBalcaoGarcom(m));
-      exibirMesas();
-      if (mesaAtual) {
-        const mesaAtualizada = mesas.find(m => m.id == mesaAtual.id);
-        if (mesaAtualizada) {
-          mesaAtual = mesaAtualizada;
-          if (mesaAtualizada.pedido_id) {
-            pedidoAbertoNaMesa = { id: mesaAtualizada.pedido_id, status: mesaAtualizada.pedido_status };
-          } else {
-            pedidoAbertoNaMesa = null;
-          }
-          const modalOpcoes = document.getElementById('modal-opcoes');
-          if (modalOpcoes && modalOpcoes.style.display !== 'none') {
-            atualizarVisibilidadeOpcoesMesa(mesaAtualizada);
+  _mesasFetchPromise = (async () => {
+    try {
+      const res = await fetch('/api/mesas', { cache: 'no-cache' });
+      if (!res.ok) return; 
+      const rawMesas = await res.json();
+      if (Array.isArray(rawMesas)) {
+        _lastMesasLoadedAt = Date.now();
+        balcaoMesaIdsGarcom = new Set(rawMesas.filter(isMesaBalcaoGarcom).map(m => String(m.id)));
+        funcionarioMesaIdsGarcom = new Set(rawMesas.filter(m => !!m.is_funcionario || (m.tipo === 'funcionario') || /^(func|staff|f-)/i.test(m.numero || '')).map(m => String(m.id)));
+        mesas = rawMesas.filter(m => !isMesaBalcaoGarcom(m));
+        exibirMesas();
+        if (mesaAtual) {
+          const mesaAtualizada = mesas.find(m => m.id == mesaAtual.id);
+          if (mesaAtualizada) {
+            mesaAtual = mesaAtualizada;
+            if (mesaAtualizada.pedido_id) {
+              pedidoAbertoNaMesa = { id: mesaAtualizada.pedido_id, status: mesaAtualizada.pedido_status };
+            } else {
+              pedidoAbertoNaMesa = null;
+            }
+            const modalOpcoes = document.getElementById('modal-opcoes');
+            if (modalOpcoes && modalOpcoes.style.display !== 'none') {
+              atualizarVisibilidadeOpcoesMesa(mesaAtualizada);
+            }
           }
         }
       }
+    } catch (e) {
+      console.warn('⚠️ Falha temporária de conexão ao carregar mesas:', e.message || e);
+    } finally {
+      isFetchingMesas = false;
+      _mesasFetchPromise = null;
+      if (gerenciarLoadingProprio) {
+        showLoading(false);
+      }
     }
-  } catch (e) {
-    console.warn('⚠️ Falha temporária de conexão ao carregar mesas:', e.message || e);
-  } finally {
-    isFetchingMesas = false;
-    if (isPrimeiroCarregamento && typeof showLoading === 'function') {
-      showLoading(false);
-    }
-  }
+  })();
+  return _mesasFetchPromise;
 }
 
 let serverClockOffset = 0;
