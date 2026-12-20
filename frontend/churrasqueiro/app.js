@@ -68,6 +68,7 @@ if (isNativeApp && 'serviceWorker' in navigator) {
 
 // Interceptador global do fetch para colocar a API_BASE_URL no app nativo e adicionar Authorization Header
 const originalFetch = window.fetch;
+let _encerrandoSessao401Churrasco = false;
 window.fetch = async (...args) => {
     let url = args[0];
     const token = localStorage.getItem('churrasqueiro_token');
@@ -93,13 +94,24 @@ window.fetch = async (...args) => {
     try {
         const response = await originalFetch(...args);
 
-        // Se sessão expirar (401)
+        // Se sessão expirar ou for invalidada pelo servidor (401)
         const reqUrlStr = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
         if (response.status === 401 && !reqUrlStr.includes('/api/login') && !reqUrlStr.includes('/api/admin/login')) {
-            console.warn("⚠️ Sessão expirada (401).");
-            localStorage.removeItem('churrasqueiro_logado');
-            localStorage.removeItem('churrasqueiro_token');
-            window.location.reload();
+            if (!_encerrandoSessao401Churrasco) {
+                _encerrandoSessao401Churrasco = true;
+                let motivo401 = 'Sessão expirada ou encerrada pelo servidor.';
+                try {
+                    const errBody = await response.clone().json();
+                    if (errBody && errBody.error) motivo401 = String(errBody.error);
+                } catch (e) {}
+                console.warn(`⚠️ Sessão encerrada (401) em [${reqUrlStr}]: ${motivo401}`);
+                try {
+                    sessionStorage.setItem('churrasqueiro_ultimo_logout_motivo', motivo401);
+                } catch (e) {}
+                localStorage.removeItem('churrasqueiro_logado');
+                localStorage.removeItem('churrasqueiro_token');
+                window.location.reload();
+            }
         }
         return response;
     } catch (error) {
@@ -1997,6 +2009,24 @@ function verificarSessao() {
         ocultarTelaCarregamentoSistema();
         if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SplashScreen) {
             window.Capacitor.Plugins.SplashScreen.hide();
+        }
+        let motivoSaida = null;
+        try {
+            motivoSaida = sessionStorage.getItem('churrasqueiro_ultimo_logout_motivo');
+            if (motivoSaida) sessionStorage.removeItem('churrasqueiro_ultimo_logout_motivo');
+        } catch (e) {}
+        if (motivoSaida) {
+            if (typeof Swal !== 'undefined') {
+                Swal.fire({
+                    title: '🔒 Sessão Encerrada',
+                    text: motivoSaida,
+                    icon: 'warning',
+                    confirmButtonColor: '#e67e22',
+                    confirmButtonText: 'OK'
+                });
+            } else {
+                alert(motivoSaida);
+            }
         }
     }
 }

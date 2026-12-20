@@ -440,13 +440,36 @@ const App = {
         }
     },
 
-    encerrarSessaoExpirada() {
+    async extrairMotivo401(res) {
+        let motivo = 'Sessão expirada ou encerrada pelo servidor.';
+        try {
+            const errBody = await res.clone().json();
+            if (errBody && errBody.error) motivo = String(errBody.error);
+        } catch (e) {}
+        return motivo;
+    },
+
+    encerrarSessaoExpirada(motivo = null) {
         const hadToken = Boolean(this.state.token || localStorage.getItem('motoboy_token'));
+        const motivoFinal = motivo ? String(motivo) : 'Sessão expirada. Faça login novamente.';
+        if (hadToken) {
+            console.warn(`⚠️ Sessão do Motoboy encerrada (401): ${motivoFinal}`);
+        }
         this.desativarPushAoEncerrarSessao();
         this.limparSessaoLocal();
         this.checkAuth();
-        if (hadToken && this.ui && typeof this.ui.showToast === 'function') {
-            this.ui.showToast('Sessão expirada. Faça login novamente.', 'warning');
+        if (hadToken) {
+            if (typeof Swal !== 'undefined') {
+                Swal.fire({
+                    title: '🔒 Sessão Encerrada',
+                    text: motivoFinal,
+                    icon: 'warning',
+                    confirmButtonColor: '#2980b9',
+                    confirmButtonText: 'OK'
+                });
+            } else if (this.ui && typeof this.ui.showToast === 'function') {
+                this.ui.showToast(motivoFinal, 'warning');
+            }
         }
     },
 
@@ -623,7 +646,7 @@ const App = {
             });
             
             if (res.status === 401) {
-                this.encerrarSessaoExpirada();
+                this.encerrarSessaoExpirada(await this.extrairMotivo401(res));
                 return;
             }
 
@@ -737,7 +760,7 @@ const App = {
                 body: JSON.stringify({ pausado: novoStatusPausado })
             });
             if (res.status === 401) {
-                this.encerrarSessaoExpirada();
+                this.encerrarSessaoExpirada(await this.extrairMotivo401(res));
                 return;
             }
             const data = await res.json();
@@ -761,7 +784,7 @@ const App = {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
             if (res.status === 401) {
-                this.encerrarSessaoExpirada();
+                this.encerrarSessaoExpirada(await this.extrairMotivo401(res));
                 return;
             }
             if (res.ok) {
@@ -1163,7 +1186,7 @@ const App = {
                 });
                 if (!res.ok) this._ultimoTokenSyncAt = 0;
                 if (res.status === 401) {
-                    App.encerrarSessaoExpirada();
+                    App.encerrarSessaoExpirada(await App.extrairMotivo401(res));
                 }
             } catch (e) {
                 this._ultimoTokenSyncAt = 0;
@@ -1863,7 +1886,7 @@ const App = {
                     body: JSON.stringify({ status: 'aguardando_fechamento' })
                 });
                 if (res.status === 401) {
-                    App.encerrarSessaoExpirada();
+                    App.encerrarSessaoExpirada(await App.extrairMotivo401(res));
                     return;
                 }
                 if (res.ok) await App.loadPedidos(); else btn.disabled = false;

@@ -47,6 +47,14 @@ module.exports = (ctx) => {
     } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
+  /** Compacta User-Agents longos/repetidos para manter os logs de auditoria enxutos. */
+  function resumirUserAgent(uaRaw) {
+    const ua = String(uaRaw || '').trim();
+    if (!ua) return 'sem-ua';
+    const compacto = ua.replace(/(\bGarconnExpress\w+\/[\w.]+)(?:\s+\1)+/g, '$1 (repetido)');
+    return compacto.length > 140 ? compacto.slice(0, 140) + '...' : compacto;
+  }
+
   // POST /api/login (Garcom / Equipe)
   router.post('/login', loginLimiter || ((req, res, next) => next()), async (req, res) => {
     try {
@@ -55,6 +63,7 @@ module.exports = (ctx) => {
         return res.status(400).json({ error: 'Usuário e senha são obrigatórios.' });
       }
       const appOrigem = (app || 'garcom').toLowerCase().trim();
+      const uaResumo = resumirUserAgent(req.headers['user-agent']);
 
       let result;
       try {
@@ -77,40 +86,15 @@ module.exports = (ctx) => {
         
         // Validação de bloqueio de conta (compatível com boolean no Postgres e 0/1 no SQLite)
         if (garcom.ativo === false || garcom.ativo === 0 || garcom.ativo === '0' || garcom.ativo === 'false' || garcom.ativo === 'f') {
+          console.log(`🚫 [Login ${appOrigem}] 403 usuario=${garcom.usuario} id=${garcom.id} motivo=bloqueado ua=${uaResumo}`);
           return res.status(403).json({
             error: 'Acesso Bloqueado: Este usuário foi desativado/bloqueado pela gerência. Entre em contato com a administração.'
           });
         }
 
-        // Validação de Sessão Única: Bloqueio de login simultâneo no mesmo usuário
-        const isOnlineJa = Boolean(garcom.is_online === true || garcom.is_online === 1 || garcom.is_online === '1' || garcom.is_online === 't' || garcom.is_online === 'true');
-        const forcarLogin = req.body.forcarLogin === true || req.body.forcarLogin === 'true';
-
-        if (isOnlineJa && !forcarLogin) {
-          return res.status(409).json({
-            error: '🔒 Este usuário já está conectado em outro aparelho! Não é permitido o acesso simultâneo com a mesma conta.',
-            ja_conectado: true,
-            usuario: garcom.usuario
-          });
-        }
-
-        if (isOnlineJa && forcarLogin && typeof safePusherTrigger === 'function') {
-          await removerPushSubscriptionsUsuario(query, {
-            garcomId: garcom.id,
-            usuario: garcom.usuario,
-            appType: appOrigem
-          });
-          // Encerra imediatamente a sessão ativa no outro aparelho via Pusher
-          await safePusherTrigger('garconnexpress', 'garcom-sessao-encerrada', {
-            garcom_id: garcom.id,
-            usuario: garcom.usuario,
-            motivo: 'Login realizado em outro aparelho'
-          }).catch(() => {});
-        }
-
         const cargo = (garcom.cargo || 'garcom').toLowerCase().trim();
 
-        // Validação de acesso por aplicativo vs cargo do usuário
+        // Validação de acesso por aplicativo vs cargo ANTES de checar/derrubar sessão única
         if (cargo !== 'todos') {
           if (appOrigem === 'garcom' && cargo !== 'garcom') {
             const nomesCargos = {
@@ -142,6 +126,19 @@ module.exports = (ctx) => {
           }
         }
 
+        // Validação de Sessão Única: Bloqueio de login simultâneo no mesmo usuário
+        const isOnlineJa = Boolean(garcom.is_online === true || garcom.is_online === 1 || garcom.is_online === '1' || garcom.is_online === 't' || garcom.is_online === 'true');
+        const forcarLogin = req.body.forcarLogin === true || req.body.forcarLogin === 'true';
+
+        if (isOnlineJa && !forcarLogin) {
+          console.log(`🔒 [Login ${appOrigem}] 409 usuario=${garcom.usuario} id=${garcom.id} ja_conectado ua=${uaResumo}`);
+          return res.status(409).json({
+            error: '🔒 Este usuário já está conectado em outro aparelho! Não é permitido o acesso simultâneo com a mesma conta.',
+            ja_conectado: true,
+            usuario: garcom.usuario
+          });
+        }
+
         const novoSessionId = Date.now().toString(36) + Math.random().toString(36).substring(2);
         const token = jwt.sign({ id: garcom.id, nome: garcom.nome, usuario: garcom.usuario, cargo: cargo, role: 'garcom', session_id: novoSessionId }, JWT_SECRET, { expiresIn: '15d' });
         
@@ -154,14 +151,33 @@ module.exports = (ctx) => {
           }
         } catch (e) {}
 
+        if (isOnlineJa && forcarLogin && typeof safePusherTrigger === 'function') {
+          await removerPushSubscriptionsUsuario(query, {
+            garcomId: garcom.id,
+            usuario: garcom.usuario,
+            appType: appOrigem
+          });
+        }
+
         await query("UPDATE garcons SET is_online = ?, session_id = ?, last_assigned_at = ? WHERE id = ?", [isPostgres ? true : 1, novoSessionId, agora, garcom.id]).catch(async () => {
           await query("UPDATE garcons SET is_online = ?, last_assigned_at = ? WHERE id = ?", [isPostgres ? true : 1, agora, garcom.id]).catch(() => {});
         });
         await query("UPDATE push_subscriptions SET pausado = ? WHERE garcom_id = ? OR garcom_id = ?", [estadoPausaReal ? 1 : 0, String(garcom.id), String(garcom.usuario)]).catch(() => {});
         invalidateGarconsCache();
 
+        if (isOnlineJa && forcarLogin && typeof safePusherTrigger === 'function') {
+          // Inclui novo_session_id para que a sessão recém-aberta ignore o próprio evento caso chegue atrasado
+          await safePusherTrigger('garconnexpress', 'garcom-sessao-encerrada', {
+            garcom_id: garcom.id,
+            usuario: garcom.usuario,
+            motivo: 'Login realizado em outro aparelho',
+            novo_session_id: novoSessionId
+          }).catch(() => {});
+        }
+
         garcom.pausado = estadoPausaReal;
         garcom.is_online = true;
+        console.log(`🔐 [Login ${appOrigem}] 200 usuario=${garcom.usuario} id=${garcom.id} forcarLogin=${forcarLogin} onlineAntes=${isOnlineJa} sid=${novoSessionId.slice(-6)} ua=${uaResumo}`);
 
         // Dispara evento Pusher em tempo real para o Painel Admin!
         if (typeof safePusherTrigger === 'function') {

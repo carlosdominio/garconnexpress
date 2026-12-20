@@ -89,6 +89,7 @@ if (isNativeApp && 'serviceWorker' in navigator) {
 
 // Interceptador global do fetch para colocar a API_BASE_URL no app nativo e adicionar Authorization Header
 const originalFetch = window.fetch;
+let _encerrandoSessao401Cozinha = false;
 window.fetch = async (...args) => {
     let url = args[0];
     const token = localStorage.getItem('cozinha_token');
@@ -108,14 +109,26 @@ window.fetch = async (...args) => {
     try {
         const response = await originalFetch(...args);
 
-        // Se sessão expirar (401)
-        if (response.status === 401 && !args[0].includes('/api/login') && !args[0].includes('/api/admin/login')) {
-            console.warn("⚠️ Sessão expirada (401).");
-            localStorage.removeItem('cozinha_logado');
-            localStorage.removeItem('cozinha_token');
-            localStorage.removeItem('cozinha_user_id');
-            localStorage.removeItem('cozinha_user_usuario');
-            window.location.reload();
+        // Se sessão expirar ou for invalidada pelo servidor (401)
+        const reqUrlStr = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : String(args[0] || ''));
+        if (response.status === 401 && !reqUrlStr.includes('/api/login') && !reqUrlStr.includes('/api/admin/login')) {
+            if (!_encerrandoSessao401Cozinha) {
+                _encerrandoSessao401Cozinha = true;
+                let motivo401 = 'Sessão expirada ou encerrada pelo servidor.';
+                try {
+                    const errBody = await response.clone().json();
+                    if (errBody && errBody.error) motivo401 = String(errBody.error);
+                } catch (e) {}
+                console.warn(`⚠️ Sessão encerrada (401) em [${reqUrlStr}]: ${motivo401}`);
+                try {
+                    sessionStorage.setItem('cozinha_ultimo_logout_motivo', motivo401);
+                } catch (e) {}
+                localStorage.removeItem('cozinha_logado');
+                localStorage.removeItem('cozinha_token');
+                localStorage.removeItem('cozinha_user_id');
+                localStorage.removeItem('cozinha_user_usuario');
+                window.location.reload();
+            }
         }
         return response;
     } catch (error) {
@@ -1274,6 +1287,11 @@ async function configurarPusher() {
             const matchesUsuario = meuUsuario && data && data.usuario && String(data.usuario).trim().toLowerCase() === String(meuUsuario).trim().toLowerCase();
             const matchesId = meuId && data && data.garcom_id && String(data.garcom_id) === String(meuId);
             if (data && (matchesUsuario || matchesId)) {
+                const meuSessionId = payload && payload.session_id ? String(payload.session_id) : '';
+                if (meuSessionId && data.novo_session_id && String(data.novo_session_id) === meuSessionId) {
+                    console.log('⚡ [Cozinha] Evento garcom-sessao-encerrada ignorado: pertence à própria sessão atual.');
+                    return;
+                }
                 desativarPushAoEncerrarSessao();
                 localStorage.removeItem('cozinha_logado');
                 localStorage.removeItem('cozinha_token');
@@ -2066,6 +2084,24 @@ function verificarSessao() {
         if (telaLogin) telaLogin.style.display = 'flex';
         if (header) header.style.display = 'none';
         if (container) container.style.display = 'none';
+        let motivoSaida = null;
+        try {
+            motivoSaida = sessionStorage.getItem('cozinha_ultimo_logout_motivo');
+            if (motivoSaida) sessionStorage.removeItem('cozinha_ultimo_logout_motivo');
+        } catch (e) {}
+        if (motivoSaida) {
+            if (typeof Swal !== 'undefined') {
+                Swal.fire({
+                    title: '🔒 Sessão Encerrada',
+                    text: motivoSaida,
+                    icon: 'warning',
+                    confirmButtonColor: '#e74c3c',
+                    confirmButtonText: 'OK'
+                });
+            } else {
+                alert(motivoSaida);
+            }
+        }
     }
 }
 

@@ -758,6 +758,20 @@ console.error = function(...args) {
 // ---------------------------------------------------------
 
 // Interceptador global para redirecionar ao login se a sessão expirar
+  let _encerrandoSessao401 = false;
+  function extrairPayloadTokenGarcom(token) {
+    if (!token || typeof token !== 'string') return null;
+    const partes = token.split('.');
+    if (partes.length !== 3) return null;
+    try {
+      const base64 = partes[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+      return JSON.parse(atob(padded));
+    } catch (e) {
+      return null;
+    }
+  }
+
   const originalFetch = window.fetch;
   window.fetch = async (...args) => {
     let url = args[0];
@@ -804,12 +818,24 @@ console.error = function(...args) {
         }
       }
 
-      // Se a sessão expirar (401)
-      if (response.status === 401 && !args[0].includes('/api/login') && !args[0].includes('/api/admin/login')) {
-        console.warn("⚠️ Sessão expirada (401). Redirecionando para login...");
-        localStorage.removeItem('garcom_logado');
-        localStorage.removeItem('garcom_token');
-        window.location.reload();
+      // Se a sessão expirar ou for invalidada pelo servidor (401)
+      const reqUrlStr = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : String(args[0] || ''));
+      if (response.status === 401 && !reqUrlStr.includes('/api/login') && !reqUrlStr.includes('/api/admin/login')) {
+        if (!_encerrandoSessao401) {
+          _encerrandoSessao401 = true;
+          let motivo401 = 'Sessão expirada ou encerrada pelo servidor.';
+          try {
+            const errBody = await response.clone().json();
+            if (errBody && errBody.error) motivo401 = String(errBody.error);
+          } catch (e) {}
+          console.warn(`⚠️ Sessão encerrada (401) em [${reqUrlStr}]: ${motivo401}`);
+          try {
+            sessionStorage.setItem('garcom_ultimo_logout_motivo', motivo401);
+          } catch (e) {}
+          localStorage.removeItem('garcom_logado');
+          localStorage.removeItem('garcom_token');
+          window.location.reload();
+        }
       }
       return response;
     } catch (error) {
@@ -991,6 +1017,27 @@ if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App
 document.addEventListener('DOMContentLoaded', async () => {
   verificarSessao();
   atualizarInterfacePausa();
+
+  if (!garcomLogado) {
+    let motivoSaida = null;
+    try {
+      motivoSaida = sessionStorage.getItem('garcom_ultimo_logout_motivo');
+      if (motivoSaida) sessionStorage.removeItem('garcom_ultimo_logout_motivo');
+    } catch (e) {}
+    if (motivoSaida) {
+      if (typeof Swal !== 'undefined') {
+        Swal.fire({
+          title: '🔒 Sessão Encerrada',
+          text: motivoSaida,
+          icon: 'warning',
+          confirmButtonColor: '#e74c3c',
+          confirmButtonText: 'OK'
+        });
+      } else if (typeof mostrarAlerta === 'function') {
+        mostrarAlerta(motivoSaida, 'Sessão Encerrada', '🔒');
+      }
+    }
+  }
   
   // Ativa o Wake Lock no primeiro clique do usuário
   document.body.addEventListener('click', () => {
@@ -1780,9 +1827,17 @@ async function configurarPusher() {
 
     channel.bind('garcom-sessao-encerrada', (data) => {
       console.log('🔒 Evento garcom-sessao-encerrada recebido:', data);
-      const meuUsuario = garcomLogado ? (garcomLogado.usuario || '') : '';
-      const meuId = garcomLogado ? garcomLogado.id : null;
-      if (data && (data.usuario === meuUsuario || (data.garcom_id && data.garcom_id == meuId))) {
+      const meuPayload = extrairPayloadTokenGarcom(localStorage.getItem('garcom_token'));
+      const meuSessionId = meuPayload && meuPayload.session_id ? String(meuPayload.session_id) : '';
+      const meuUsuario = garcomLogado ? (garcomLogado.usuario || '') : ((meuPayload && meuPayload.usuario) || '');
+      const meuId = garcomLogado ? garcomLogado.id : (meuPayload ? meuPayload.id : null);
+      const matchesUsuario = meuUsuario && data && data.usuario && String(data.usuario).trim().toLowerCase() === String(meuUsuario).trim().toLowerCase();
+      const matchesId = meuId !== null && meuId !== undefined && data && data.garcom_id && String(data.garcom_id) === String(meuId);
+      if (data && (matchesUsuario || matchesId)) {
+        if (meuSessionId && data.novo_session_id && String(data.novo_session_id) === meuSessionId) {
+          console.log('⚡ [Garçom] Evento garcom-sessao-encerrada ignorado: pertence à própria sessão atual.');
+          return;
+        }
         desativarPushAoEncerrarSessao();
         localStorage.removeItem('garcom_logado');
         localStorage.removeItem('garcom_token');
